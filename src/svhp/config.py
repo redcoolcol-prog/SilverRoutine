@@ -1,0 +1,69 @@
+"""全局配置常量。"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+# 统一识别参考画布（纯客户区，16:9）
+REF_WIDTH = 1920
+REF_HEIGHT = 1080
+ASPECT_TOLERANCE_REL = 0.02
+
+# 游戏窗口识别特征（避免误命中包含中文“白银之城”的编辑器或浏览器）
+GAME_TITLE_KEYWORDS = ("silverpalace", "silver palace")
+GAME_PROCESS_NAMES = (
+    "silverpalaceclient-win64-shipping.exe",
+    "silverpalaceclient.exe",
+)
+
+# 官方启动器识别特征（《白银之城》客户端需经官方启动器拉起）
+LAUNCHER_PROCESS_NAMES = ("silverpalacelaunchercn.exe", "launcher.exe")
+LAUNCHER_EXE_CANDIDATES = ("Launcher.exe", "SilverPalaceLauncherCN.exe")
+LAUNCHER_DISPLAY_KEYWORDS = ("白银之城", "silver palace", "silverpalace")
+
+# 常用按键与默认节拍
+STOP_HOTKEY_VK = 0x77  # VK_F8（全局急停，永久保留）
+BIGMAP_HOTKEY_VK = 0x78  # VK_F9（交互式原生大地图弹窗，纯只读）
+RADAR_MARK_HOTKEY_VK = 0x79  # VK_F10（雷达勾选最近点位 / Ctrl+F10 撤销）
+RADAR_CLICKTHROUGH_HOTKEY_VK = 0x7A  # VK_F11（雷达穿透 ↔ 可交互）
+RADAR_STATE_HOTKEY_VK = 0x7B  # VK_F12（雷达三态循环）
+RADAR_PREVIEW_DIST_PX = 70.0  # 靠近宝箱/追踪目标 <= 70px 自动弹出点位截图预览
+RADAR_FPS_TIERS: dict[str, tuple[str, float]] = {
+    "power": ("省电 (10 FPS)", 0.10),
+    "balanced": ("均衡 (16 FPS)", 0.0625),
+    "smooth": ("流畅 (20 FPS)", 0.05),
+}
+DEFAULT_RADAR_FPS_TIER = "balanced"
+DEFAULT_POLL_INTERVAL_S = 0.25
+DEFAULT_WAIT_TIMEOUT_S = 10.0
+DEFAULT_CLICK_COOLDOWN_S = 0.4
+
+
+def _resolve_app_root() -> Path:
+    """返回应用运行根目录（源码运行取仓库根，PyInstaller 打包后取 exe 所在目录）。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent.parent
+
+
+# 官方开源仓库与发行页（仅用于只读检查更新与用户主动跳转）
+GITHUB_REPO = "redcoolcol-prog/SilverRoutine"
+GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
+GITHUB_RELEASES_URL = f"{GITHUB_REPO_URL}/releases"
+
+# 外部离线地图包开源仓库（仅引导用户自行下载，项目本身不内置第三方地图资源）
+OFFLINE_MAP_GITHUB_URL = "https://github.com/Mercynuonuo/gucia-library-map"
+
+# 运行目录、用户数据、诊断快照与模板目录（仓库不提交 data/、.tmp/ 与游戏原始截图）
+APP_ROOT = _resolve_app_root()
+REPO_ROOT = APP_ROOT
+DATA_DIR = APP_ROOT / "data"
+LAUNCHER_PREFS_PATH = DATA_DIR / "launcher_prefs.json"
+DAILY_PROGRESS_PATH = DATA_DIR / "daily_progress.json"
+DAILY_LEDGER_PATH = DATA_DIR / "daily_ledger.jsonl"
+RADAR_PROGRESS_PATH = DATA_DIR / "radar_progress.json"
+RADAR_ORB_CACHE_PATH = APP_ROOT / ".tmp" / "radar_orb_cache.npz"
+DIAGNOSTICS_DIR = APP_ROOT / ".tmp" / "diagnostics"
+SAMPLES_DIR = APP_ROOT / ".tmp" / "samples"
+TEMPLATES_DIR = APP_ROOT / "assets" / "templates"

@@ -1,0 +1,1096 @@
+from __future__ import annotations
+
+import numpy as np
+
+from svhp.capture import CapturedFrame
+from svhp.coords import CanvasTransform
+from svhp.engine import BotContext, TaskTimeoutError, list_tasks
+from svhp.input import DryRunInput
+from svhp.tasks.nav import ROI_HUD_KEYS
+from svhp.tasks.stamina import (
+    ROI_COMBAT_HINTS,
+    ROI_COMBAT_OBJ,
+    ROI_DEFEND_PROMPT,
+    ROI_HOURGLASS_BANNER,
+    ROI_HUB_STAMINA,
+    ROI_INTERACT,
+    ROI_LEFT_CATS,
+    ROI_MAP_TP,
+    ROI_POPUP_BODY,
+    ROI_POPUP_CONFIRM,
+    ROI_POPUP_STAMINA,
+    ROI_PREP_CARDS,
+    ROI_RESULT_BTNS,
+    ROI_RESULT_TITLE,
+    ROI_REWARD_MARKER,
+    ROI_STAGE_ENTER,
+    ROI_STAGE_STAMINA,
+    STAMINA_TARGETS,
+    _run_combat_loop,
+    _wait_stage_enter_with_retry,
+    _walk_to_hourglass_and_open,
+    _walk_to_reward_and_open,
+    find_defend_prompt,
+    find_reward_marker,
+    inspect_multiplier_popup,
+    parse_combat_progress,
+    parse_stamina,
+    run_stamina_target,
+)
+from svhp.vision import OcrBox
+
+
+class _DummySource:
+    def __init__(self) -> None:
+        self._img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    def grab(self) -> CapturedFrame:
+        return CapturedFrame(self._img, self._img, CanvasTransform((0, 0), (1920, 1080)), "fake")
+
+
+def _fast_clock():
+    now = [0.0]
+
+    def _sleep(dt: float) -> None:
+        now[0] += max(0.0, float(dt))
+
+    return _sleep, (lambda: now[0])
+
+
+def _box(text: str, cx: int, cy: int, conf: float = 0.99) -> OcrBox:
+    return OcrBox(text, conf, ((cx - 30, cy - 12), (cx + 30, cy - 12), (cx + 30, cy + 12), (cx - 30, cy + 12)))
+
+
+def test_stamina_registered_and_parsers():
+    assert "stamina" in {t.id for t in list_tasks()}
+    assert parse_stamina([_box("240/240", 1632, 61)]) == (240, 240)
+    assert parse_stamina([_box("45 / 240", 1632, 61)]) == (45, 240)
+    assert parse_stamina([_box("无关文本", 100, 100)]) is None
+
+    # 只认短距 (<60m)，忽略远处主线 957m
+    class _MarkerOcr:
+        def read(self, _img, *, roi=None):
+            return [_box("957m", 350, 300), _box("15m", 1332, 385)]
+
+    assert find_reward_marker(np.zeros((1080, 1920, 3), dtype=np.uint8), _MarkerOcr()) == (15, 1332, 385)
+
+
+def test_multiplier_popup_blocks_refill_prompt():
+    class _RefillOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_POPUP_BODY:
+                return [_box("精力不足，是否补充精力", 960, 480)]
+            return []
+
+    status, st, btn = inspect_multiplier_popup(np.zeros((1080, 1920, 3), dtype=np.uint8), _RefillOcr())
+    assert status == "refill_blocked" and st is None and btn is None
+
+
+def test_stamina_full_two_round_loop_90_to_0():
+    """模拟 90 精力：第 1 轮打完寻光团选 x2(-60) 点「再来一次」，第 2 轮剩 30 选 x1(-30) 点「退出历练」。"""
+
+    class _SimOcr:
+        def __init__(self) -> None:
+            self.state = "lilian"
+            self.stamina = 90
+            self.combat_ticks = 0
+
+        def read(self, _img, *, roi=None):
+            if self.state == "lilian":
+                if roi == ROI_HUB_STAMINA:
+                    return [_box(f"{self.stamina}/240", 1632, 61)]
+                if roi == ROI_LEFT_CATS:
+                    return [_box("日常筹备", 350, 422)]
+                if roi == ROI_PREP_CARDS:
+                    return [_box("实战锻炼", 848, 325)]
+                if roi == STAMINA_TARGETS[0].card_roi:
+                    return [_box("前往", 870, 460)]
+            elif self.state == "map" and roi == ROI_MAP_TP:
+                return [_box("快速移动", 1626, 988)]
+            elif self.state == "landed_hud":
+                if roi == ROI_HUD_KEYS:
+                    return [_box("跳跃", 1795, 910), _box("功能轮盘", 1780, 1030)]
+                if roi == ROI_HOURGLASS_BANNER:
+                    # 实测越肩视角传送落地沙漏标识偏左 x≈0.385（739px）
+                    return [_box("实战锻炼", 739, 297), _box("日常筹备", 739, 332)]
+            elif self.state == "hourglass" and roi == ROI_INTERACT:
+                return [_box("开启历练", 1102, 564)]
+            elif self.state == "stage":
+                if roi == ROI_STAGE_STAMINA:
+                    return [_box(f"{self.stamina}/240", 1688, 60)]
+                if roi == ROI_STAGE_ENTER:
+                    return [_box("进入历练", 1670, 987)]
+            elif self.state == "combat" and roi == ROI_COMBAT_OBJ:
+                return [_box("击败所有敌人：0/10", 172, 269)]
+            elif self.state == "post_far" and roi == ROI_REWARD_MARKER:
+                return [_box("15m", 1332, 385)]
+            elif self.state == "post_near" and roi == ROI_INTERACT:
+                return [_box("领取奖励", 1102, 563)]
+            elif self.state == "popup":
+                if roi == ROI_POPUP_STAMINA:
+                    return [_box(f"{self.stamina}/240", 1801, 59)]
+                if roi == ROI_POPUP_BODY:
+                    return [
+                        _box("可消耗精力领取对应奖励", 772, 374),
+                        _box("消耗x30获取奖励", 804, 479),
+                        _box("消耗x60获取2倍奖励", 822, 614),
+                    ]
+                if roi == ROI_POPUP_CONFIRM:
+                    return [_box("领取奖励", 1132, 762)]
+            elif self.state == "result":
+                if roi == ROI_RESULT_TITLE:
+                    return [_box("历练成功", 961, 240)]
+                if roi == ROI_RESULT_BTNS:
+                    return [_box("退出历练", 706, 988), _box("再来一次", 1214, 988)]
+            elif self.state == "hud" and roi == ROI_HUD_KEYS:
+                return [_box("跳跃", 1795, 910), _box("功能轮盘", 1780, 1030)]
+            return []
+
+    ocr = _SimOcr()
+
+    class _SimInput(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if ocr.state == "lilian" and 800 <= x <= 940:
+                ocr.state = "map"
+            elif ocr.state == "map" and x >= 1500:
+                ocr.state = "landed_hud"
+            elif ocr.state == "stage" and x >= 1500:
+                ocr.state = "combat"
+                ocr.combat_ticks = 0
+            elif ocr.state == "combat" and button == "left":
+                ocr.combat_ticks += 1
+                if ocr.combat_ticks >= 5:
+                    ocr.state = "post_far"
+            elif ocr.state == "popup" and x >= 1050:
+                ocr.stamina -= 60 if ocr.stamina >= 60 else 30
+                ocr.state = "result"
+            elif ocr.state == "result":
+                if x >= 1100:
+                    ocr.state = "combat"
+                    ocr.combat_ticks = 0
+                elif x <= 800:
+                    ocr.state = "hud"
+
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            k = key.upper()
+            if k == "F" and ocr.state == "hourglass":
+                ocr.state = "stage"
+            elif k == "F" and ocr.state == "post_near":
+                ocr.state = "popup"
+
+        def key_down(self, key: str) -> None:
+            super().key_down(key)
+            if key.upper() == "W" and ocr.state == "landed_hud":
+                ocr.state = "hourglass"
+            elif key.upper() == "W" and ocr.state == "post_far":
+                ocr.state = "post_near"
+
+    inp = _SimInput()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    msg = run_stamina_target(ctx, "实战锻炼")
+    assert "共 2 轮" in msg and "消耗精力约 90" in msg
+    assert ocr.state == "hud"
+    # 落地到按 F 之前应先短步 W，且越肩视角偏左 (0.385) 不应触发甩镜头 move_rel
+    first_f_idx = next(i for i, a in enumerate(inp.actions) if a["kind"] == "press" and a["key"] == "F")
+    approach_actions = inp.actions[:first_f_idx]
+    assert any(a["kind"] == "key_down" and a["key"] == "W" for a in approach_actions)
+    assert not any(a["kind"] == "move_rel" for a in approach_actions)
+    assert any(a["kind"] == "move_rel" and a["dx"] > 0 for a in inp.actions)
+    assert any(a["kind"] == "click" and a["button"] == "middle" for a in inp.actions)
+
+
+def test_walk_to_hourglass_turns_when_off_center_and_retries_f():
+    """标识偏出前方宽带时应微调镜头再短步 W；首次按 F 仍停留在 hud 时应补按一次 F。"""
+
+    class _Ocr:
+        def __init__(self) -> None:
+            self.state = "off_center"
+            self.f_count = 0
+
+        def read(self, _img, *, roi=None):
+            if self.state == "off_center":
+                if roi == ROI_HUD_KEYS:
+                    return [_box("跳跃", 1795, 910), _box("功能轮盘", 1780, 1030)]
+                if roi == ROI_HOURGLASS_BANNER:
+                    # 明显偏右 x=0.80 -> 1536px
+                    return [_box("动机分析", 1536, 300)]
+            elif self.state == "hourglass":
+                if roi == ROI_HUD_KEYS:
+                    return [_box("跳跃", 1795, 910), _box("功能轮盘", 1780, 1030)]
+                if roi == ROI_INTERACT:
+                    return [_box("开启历练", 1102, 564)]
+            elif self.state == "stage" and roi == ROI_STAGE_ENTER:
+                return [_box("进入历练", 1670, 987)]
+            return []
+
+    ocr = _Ocr()
+
+    class _Inp(DryRunInput):
+        def move_rel(self, dx: int, dy: int = 0) -> None:
+            super().move_rel(dx, dy)
+            assert dx > 0  # 目标偏右，应右转拉回
+
+        def key_down(self, key: str) -> None:
+            super().key_down(key)
+            if key.upper() == "W" and ocr.state == "off_center":
+                ocr.state = "hourglass"
+
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if key.upper() == "F":
+                ocr.f_count += 1
+                # 第 1 次 F 被吞，第 2 次补按才进入选阶页
+                if ocr.f_count >= 2:
+                    ocr.state = "stage"
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    _walk_to_hourglass_and_open(ctx, STAMINA_TARGETS[1])
+    _, btn = _wait_stage_enter_with_retry(ctx, timeout_s=8.0, retry_after_s=1.5)
+    assert btn is not None and btn.label == "进入历练"
+    assert ocr.f_count == 2
+    assert any(a["kind"] == "move_rel" and a["dx"] > 0 for a in inp.actions)
+    assert any(a["kind"] == "key_down" and a["key"] == "W" for a in inp.actions)
+
+
+def test_walk_to_hourglass_scan_timeout():
+    """视野内持续找不到沙漏标识时应受限扫描并安全超时。"""
+
+    class _EmptyBannerOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_HUD_KEYS:
+                return [_box("跳跃", 1795, 910), _box("功能轮盘", 1780, 1030)]
+            return []
+
+    inp = DryRunInput()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=_EmptyBannerOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    try:
+        _walk_to_hourglass_and_open(ctx, STAMINA_TARGETS[0], max_scan_turns=3)
+    except TaskTimeoutError as exc:
+        assert "扫描" in str(exc)
+    else:
+        raise AssertionError("预期应抛出 TaskTimeoutError")
+    assert sum(1 for a in inp.actions if a["kind"] == "move_rel") == 3
+
+
+def test_parse_combat_progress_and_ignores_marker_while_fighting():
+    assert parse_combat_progress([_box("击败所有敌人：3/10", 172, 269)]) == (3, 10)
+    assert parse_combat_progress([_box("击败所有敌人：10/10", 172, 269)]) == (10, 10)
+    assert parse_combat_progress([_box("无关文本", 172, 269)]) is None
+
+
+def test_combat_loop_survives_q_cutscene_hidden_hud():
+    """释放 Q 终结技后战斗 HUD 短暂隐藏（动画演出期）不应误判离战，恢复后应继续切到 2 号位。"""
+
+    class _Ocr:
+        def __init__(self) -> None:
+            self.state = "combat"
+            self.hidden_until = 0.0
+            self.q_fired = 0
+
+        def read(self, _img, *, roi=None):
+            if self.state == "cutscene":
+                if c_fn() >= self.hidden_until:
+                    self.state = "combat"
+                else:
+                    return []
+            if self.state == "combat":
+                if roi == ROI_COMBAT_OBJ:
+                    return [_box("击败所有敌人：2/10", 172, 269)]
+                if roi == ROI_REWARD_MARKER:
+                    # 战斗中即使存在短距标记也不得误判结束
+                    return [_box("15m", 1332, 385)]
+            elif self.state == "done" and roi == ROI_COMBAT_OBJ:
+                return [_box("击败所有敌人：10/10", 172, 269)]
+            return []
+
+    ocr = _Ocr()
+    s_fn, c_fn = _fast_clock()
+
+    class _Inp(DryRunInput):
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if key.upper() == "Q":
+                ocr.q_fired += 1
+                if ocr.q_fired == 1:
+                    # 模拟 1 号位开 Q 后 4.5s 全屏特写隐藏 HUD
+                    ocr.state = "cutscene"
+                    ocr.hidden_until = c_fn() + 4.5
+                elif ocr.q_fired >= 2:
+                    # 第 2 位角色开 Q 后战斗真正完成
+                    ocr.state = "done"
+
+    from svhp.tasks.stamina import CombatConfig
+
+    inp = _Inp()
+    ctx = BotContext(_DummySource(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    _run_combat_loop(
+        ctx,
+        q_grace_s=6.0,
+        min_non_combat_s=10.0,
+        min_non_combat_streak=4,
+        combat_config=CombatConfig(mode="rotation"),
+    )
+    pressed_slots = [a["key"] for a in inp.actions if a["kind"] == "press" and a["key"] in ("1", "2", "3", "4")]
+    assert pressed_slots == ["1", "2"]
+    assert ocr.q_fired == 2
+
+
+def test_walk_to_reward_returns_combat_when_enemies_remain():
+    """寻光团途中若重新检测到战斗 HUD，应立即返回 'combat' 以便续战而非干等 35s 超时。"""
+
+    class _BackToCombatOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_COMBAT_OBJ:
+                return [_box("击败所有敌人：4/10", 172, 269)]
+            return []
+
+    inp = DryRunInput()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=_BackToCombatOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    assert _walk_to_reward_and_open(ctx, timeout_s=10.0) == "combat"
+    assert inp.actions == []
+
+
+def test_walk_to_reward_blind_push_when_close_marker_disappears():
+    """靠近光团（如 6m）后光效遮挡导致数字消失时，应先直行短步避免甩飞正对的光团。"""
+
+    class _CloseOcr:
+        def __init__(self) -> None:
+            self.stage = 0
+
+        def read(self, _img, *, roi=None):
+            if self.stage == 0 and roi == ROI_REWARD_MARKER:
+                return [_box("6m", 1094, 385)]  # 偏移约 0.07（不转镜头）
+            if self.stage >= 2 and roi == ROI_INTERACT:
+                return [_box("领取奖励", 1102, 564)]
+            return []
+
+    ocr = _CloseOcr()
+
+    class _Inp(DryRunInput):
+        def key_down(self, key: str) -> None:
+            super().key_down(key)
+            if key.upper() == "W":
+                ocr.stage += 1
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    assert _walk_to_reward_and_open(ctx, timeout_s=20.0) == "opened"
+    assert not any(a["kind"] == "move_rel" for a in inp.actions)
+    assert sum(1 for a in inp.actions if a["kind"] == "key_down" and a["key"] == "W") == 2
+    assert any(a["kind"] == "press" and a["key"] == "F" for a in inp.actions)
+
+
+def test_combat_config_main_carry_with_sub_q_rotation():
+    """主C站场 + 队友放Q：应先切主C输出，到间隔后切队友放 E/Q 再立刻切回主C。"""
+    from svhp.tasks.stamina import CombatConfig, normalize_combat_config
+
+    cfg = normalize_combat_config({"mode": "main_carry", "main_slot": 3, "sub_q_slots": [1, 2, 3, 4], "sub_q_interval_s": 2.0})
+    assert cfg.sub_q_slots == (1, 2, 4)
+
+    class _Ocr:
+        def __init__(self) -> None:
+            self.done = False
+
+        def read(self, _img, *, roi=None):
+            if roi == ROI_COMBAT_OBJ:
+                return [_box("击败所有敌人：10/10" if self.done else "击败所有敌人：1/10", 172, 269)]
+            return []
+
+    ocr = _Ocr()
+    s_fn, c_fn = _fast_clock()
+    q_count = [0]
+
+    class _Inp(DryRunInput):
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if key.upper() == "Q":
+                q_count[0] += 1
+                if q_count[0] >= 1:
+                    ocr.done = True
+
+    inp = _Inp()
+    ctx = BotContext(_DummySource(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    _run_combat_loop(ctx, combat_config=cfg)
+    slots = [a["key"] for a in inp.actions if a["kind"] == "press" and a["key"] in ("1", "2", "3", "4")]
+    assert slots == ["3", "1", "3"]  # 先主C(3)，到间隔切队友(1)放 E/Q 后立刻切回主C(3)
+    assert isinstance(cfg, CombatConfig)
+
+
+def _synth_reward_glow_frame(cx: int, cy: int, *, halo_bgr=(245, 130, 150), rx: int = 44, ry: int = 18) -> np.ndarray:
+    import cv2
+
+    img = np.full((1080, 1920, 3), 25, dtype=np.uint8)
+    cv2.ellipse(img, (cx, cy), (rx * 2, ry * 2), 0, 0, 360, halo_bgr, -1)
+    cv2.ellipse(img, (cx, cy), (rx, ry), 0, 0, 360, (255, 255, 255), -1)
+    return img
+
+
+def test_find_reward_glow_detects_blue_violet_ring_and_rejects_noise():
+    from svhp.tasks.stamina import find_reward_glow
+
+    pos = _synth_reward_glow_frame(1280, 420)
+    hit = find_reward_glow(pos)
+    assert hit is not None
+    est_dist, cx, cy, area = hit
+    assert abs(cx - 1280) <= 5 and abs(cy - 420) <= 5
+    assert est_dist in (4, 9, 16) and area >= 120
+
+    # 暖黄路灯光晕不得误检为奖励光团
+    lamp = _synth_reward_glow_frame(1280, 420, halo_bgr=(60, 190, 240))
+    assert find_reward_glow(lamp) is None
+
+    # 空图不得误检
+    assert find_reward_glow(np.zeros((1080, 1920, 3), dtype=np.uint8)) is None
+
+
+def test_walk_to_reward_uses_glow_fallback_without_ocr_distance():
+    """无 OCR 距离数字时，必须先通过闭环 move_rel 将发光环转到画面中央，再按 W 前进直至「领取奖励」。"""
+
+    class _GlowSource:
+        def __init__(self) -> None:
+            self.cx = 1600  # 初始偏右 x≈0.83（偏移 +0.33）
+            self.near = False
+
+        def grab(self) -> CapturedFrame:
+            img = np.zeros((1080, 1920, 3), dtype=np.uint8) if self.near else _synth_reward_glow_frame(self.cx, 420)
+            return CapturedFrame(img, img, CanvasTransform((0, 0), (1920, 1080)), "fake")
+
+    src = _GlowSource()
+
+    class _NoDistOcr:
+        def read(self, _img, *, roi=None):
+            if src.near and roi == ROI_INTERACT:
+                return [_box("领取奖励", 1102, 564)]
+            return []
+
+    class _Inp(DryRunInput):
+        def move_rel(self, dx: int, dy: int = 0) -> None:
+            super().move_rel(dx, dy)
+            # 模拟右转视角后，画面中光团向左移动
+            src.cx = max(200, min(1720, src.cx - int(round(dx * 0.72))))
+
+        def key_down(self, key: str) -> None:
+            super().key_down(key)
+            if key.upper() == "W":
+                # 严格断言：首次迈步前进时，光团必须已经转入中心死区 |dx| <= 0.14
+                assert abs((src.cx / 1920.0) - 0.50) <= 0.14, f"未居中就迈步前进: cx={src.cx}"
+                src.near = True
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(src, ocr=_NoDistOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    assert _walk_to_reward_and_open(ctx, timeout_s=20.0) == "opened"
+    first_w_idx = next(i for i, a in enumerate(inp.actions) if a["kind"] == "key_down" and a["key"] == "W")
+    assert all(a["kind"] == "move_rel" and a["dx"] > 0 for a in inp.actions[:first_w_idx])
+    assert any(a["kind"] == "press" and a["key"] == "F" for a in inp.actions)
+
+
+def test_walk_to_reward_unstucks_when_frame_unchanged():
+    """带纹理场景下前进后画面几乎未变化时，应自动判定被地形卡住并触发跳跃脱困。"""
+    import cv2
+
+    rng = np.random.default_rng(7)
+    base = rng.integers(15, 70, size=(1080, 1920, 3), dtype=np.uint8)
+    cv2.ellipse(base, (960, 420), (88, 36), 0, 0, 360, (245, 130, 150), -1)
+    cv2.ellipse(base, (960, 420), (44, 18), 0, 0, 360, (255, 255, 255), -1)
+
+    class _StuckSource:
+        def __init__(self) -> None:
+            self.freed = False
+
+        def grab(self) -> CapturedFrame:
+            return CapturedFrame(base, base, CanvasTransform((0, 0), (1920, 1080)), "fake")
+
+    src = _StuckSource()
+
+    class _Ocr:
+        def read(self, _img, *, roi=None):
+            if src.freed and roi == ROI_INTERACT:
+                return [_box("领取奖励", 1102, 564)]
+            return []
+
+    class _Inp(DryRunInput):
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if key.upper() == "SPACE":
+                src.freed = True
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(src, ocr=_Ocr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    assert _walk_to_reward_and_open(ctx, timeout_s=20.0) == "opened"
+    assert any(a["kind"] == "press" and a["key"] == "SPACE" for a in inp.actions)
+    assert any(a["kind"] == "press" and a["key"] == "F" for a in inp.actions)
+
+
+def test_claim_waits_for_result_buttons_before_deciding():
+    """结算页标题先出现而按钮尚未淡入时，应继续等待直至按钮出现，避免误点兜底退出。"""
+    from svhp.tasks.stamina import _claim_and_step_next
+
+    class _FadeInOcr:
+        def __init__(self) -> None:
+            self.state = "popup"
+            self.res_ticks = 0
+
+        def read(self, _img, *, roi=None):
+            if self.state == "popup":
+                if roi == ROI_POPUP_STAMINA:
+                    return [_box("103/240", 1801, 59)]
+                if roi == ROI_POPUP_BODY:
+                    return [_box("消耗x60获取2倍奖励", 822, 614)]
+                if roi == ROI_POPUP_CONFIRM:
+                    return [_box("领取奖励", 1132, 762)]
+            elif self.state == "result":
+                if roi == ROI_RESULT_TITLE:
+                    return [_box("历练成功", 961, 240)]
+                if roi == ROI_RESULT_BTNS:
+                    self.res_ticks += 1
+                    if self.res_ticks >= 3:
+                        return [_box("退出历练", 706, 988), _box("再来一次", 1214, 988)]
+            return []
+
+    ocr = _FadeInOcr()
+
+    class _Inp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if ocr.state == "popup" and x >= 1050:
+                ocr.state = "result"
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    cont, spent, remain = _claim_and_step_next(ctx, 103, 1)
+    assert cont is True and spent == 60 and remain == 43
+    assert ocr.res_ticks >= 3
+    assert any(a["kind"] == "click" and a["x"] >= 1150 and a["y"] >= 950 for a in inp.actions)
+
+
+def test_find_defend_prompt_priority():
+    class _Ocr:
+        def __init__(self, lines):
+            self._lines = lines
+
+        def read(self, _img, *, roi=None):
+            return self._lines if roi == ROI_DEFEND_PROMPT else []
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    assert find_defend_prompt(img, _Ocr([_box("化解", 960, 680)])) == "parry"
+    assert find_defend_prompt(img, _Ocr([_box("闪避", 960, 680)])) == "dodge"
+    assert find_defend_prompt(img, _Ocr([_box("化解", 960, 680), _box("闪避", 960, 640)])) == "dodge"
+    assert find_defend_prompt(img, _Ocr([])) is None
+
+
+def test_simplified_combat_mode_parry_dodge_and_no_manual_q():
+    """简化模式应仅响应黄光化解(右键)、红光闪避(Shift)和左键连击，不手动按 1~4/E/Q。"""
+
+    class _SimpOcr:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def read(self, _img, *, roi=None):
+            if roi == ROI_COMBAT_HINTS:
+                return [_box("简化模式", 1810, 510), _box("锁定", 1810, 550), _box("闪避", 1810, 635)]
+            if roi == ROI_COMBAT_OBJ:
+                return [_box("击败所有敌人：10/10" if self.step >= 3 else "击败所有敌人：5/10", 172, 269)]
+            if roi == ROI_DEFEND_PROMPT:
+                if self.step == 0:
+                    return [_box("化解", 960, 680)]
+                if self.step == 1:
+                    return [_box("闪避", 960, 680)]
+            return []
+
+    ocr = _SimpOcr()
+
+    class _Inp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if ocr.step == 0 and button == "right":
+                ocr.step = 1
+            elif ocr.step == 2 and button == "left":
+                ocr.step = 3
+
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if ocr.step == 1 and key.upper() == "SHIFT":
+                ocr.step = 2
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    _run_combat_loop(ctx)
+
+    pressed_keys = [a["key"].upper() for a in inp.actions if a["kind"] == "press"]
+    assert "SHIFT" in pressed_keys
+    assert not any(k in pressed_keys for k in ("1", "2", "3", "4", "E", "Q"))
+    assert any(a["kind"] == "click" and a["button"] == "right" for a in inp.actions)
+    assert any(a["kind"] == "click" and a["button"] == "left" for a in inp.actions)
+
+
+def test_stamina_skips_when_under_30():
+    class _LowOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_HUB_STAMINA:
+                return [_box("18/240", 1632, 61)]
+            if roi == ROI_LEFT_CATS:
+                return [_box("日常筹备", 350, 422)]
+            return []
+
+    inp = DryRunInput()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=_LowOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    msg = run_stamina_target(ctx, "资金筹集")
+    assert "不足 30" in msg
+    assert inp.actions == []
+
+
+def test_stamina_queue_normalize_and_format():
+    from svhp.tasks.stamina import StaminaPlanItem, format_stamina_queue, normalize_stamina_queue
+
+    raw = [
+        {"target": "实战锻炼", "rounds": 1},
+        {"target": "不存在副本", "rounds": 2},
+        {"target": "动机分析", "rounds": 0},
+        {"target": "动机分析", "rounds": 2},
+        StaminaPlanItem("资金筹集", 99),
+    ]
+    q = normalize_stamina_queue(raw)
+    assert q == (
+        StaminaPlanItem("实战锻炼", 1),
+        StaminaPlanItem("动机分析", 2),
+        StaminaPlanItem("资金筹集", 10),
+    )
+    assert format_stamina_queue(q) == "实战锻炼×1 → 动机分析×2 → 资金筹集×10"
+    assert format_stamina_queue(()) == "未配置"
+
+
+def test_stamina_queue_switches_targets_and_stops_under_30(monkeypatch):
+    """验证排班跨副本切换、强制退出配额完成项、剩余精力 <30 提前终止队列。"""
+    from svhp.tasks import stamina as st_mod
+    from svhp.tasks.stamina import StaminaPlanItem, run_stamina_queue
+
+    calls: list[tuple[str, int, bool]] = []
+    reopens = [0]
+
+    def _fake_core(_ctx, spec, _cfg, *, max_rounds=10, force_exit_on_cap=False):
+        calls.append((spec.name, max_rounds, force_exit_on_cap))
+        if spec.name == "实战锻炼":
+            return 1, 60, 90, False
+        if spec.name == "动机分析":
+            # 刷完 1 轮剩 15（<30），应触发整个排班提前终止
+            return 1, 60, 15, False
+        return 1, 30, 0, False
+
+    def _fake_reopen(_ctx):
+        reopens[0] += 1
+
+    monkeypatch.setattr(st_mod, "_run_stamina_target_core", _fake_core)
+    monkeypatch.setattr(st_mod, "_reopen_todo_or_lilian", _fake_reopen)
+
+    inp = DryRunInput()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=None, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    msg = run_stamina_queue(
+        ctx,
+        [StaminaPlanItem("实战锻炼", 1), StaminaPlanItem("动机分析", 2), StaminaPlanItem("资金筹集", 1)],
+    )
+    assert calls == [("实战锻炼", 1, True), ("动机分析", 2, True)]
+    assert reopens[0] == 1
+    assert "实战锻炼1轮 / 动机分析1轮" in msg
+    assert "消耗精力约 120" in msg
+    assert "剩余约 15" in msg
+    assert inp.actions == []
+
+
+def test_stamina_queue_empty_falls_back_to_single_target(monkeypatch):
+    from svhp.tasks import stamina as st_mod
+    from svhp.tasks.stamina import run_stamina_queue
+
+    hit: list[str] = []
+
+    def _fake_single(_ctx, target_name, combat_config=None):
+        hit.append(target_name)
+        return "single-ok"
+
+    monkeypatch.setattr(st_mod, "run_stamina_target", _fake_single)
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=None, input_backend=DryRunInput(), dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    assert run_stamina_queue(ctx, [], default_target="资金筹集") == "single-ok"
+    assert hit == ["资金筹集"]
+
+
+def test_stamina_queue_force_exit_on_quota_even_when_stamina_high():
+    """配额已满且仍有剩余精力时，结算页必须点击「退出历练」而非「再来一次」。"""
+    from svhp.tasks.stamina import _claim_and_step_next
+
+    state = {"phase": "popup"}
+
+    class _QuotaOcr:
+        def read(self, _img, *, roi=None):
+            if state["phase"] == "popup":
+                if roi == ROI_POPUP_BODY:
+                    return [_box("获取2倍奖励", 820, 615), _box("消耗精力", 960, 480)]
+                if roi == ROI_POPUP_CONFIRM:
+                    return [_box("领取奖励", 1180, 760)]
+                if roi == ROI_POPUP_STAMINA:
+                    return [_box("180/240", 1740, 60)]
+            elif state["phase"] == "result":
+                if roi == ROI_RESULT_TITLE:
+                    return [_box("历练成功", 960, 240)]
+                if roi == ROI_RESULT_BTNS:
+                    return [_box("退出历练", 706, 988), _box("再来一次", 1214, 988)]
+            return []
+
+    class _Inp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if state["phase"] == "popup" and x > 1050 and y > 700:
+                state["phase"] = "result"
+            elif state["phase"] == "result" and x < 900:
+                state["phase"] = "hud"
+
+    class _HudWrapOcr(_QuotaOcr):
+        def read(self, img, *, roi=None):
+            if state["phase"] == "hud" and roi == ROI_HUD_KEYS:
+                return [_box("跳跃", 1795, 910), _box("功能轮盘", 1780, 1030)]
+            return super().read(img, roi=roi)
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=_HudWrapOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    cont, spent, remain = _claim_and_step_next(ctx, 180, 1, force_exit=True)
+    assert cont is False
+    assert spent == 60
+    assert remain == 120
+    # 最后一次点击必须是左侧「退出历练」(x < 900)
+    clicks = [a for a in inp.actions if a["kind"] == "click"]
+    assert clicks[-1]["x"] < 900
+
+
+def test_walk_to_reward_overshoot_backs_up_with_s_and_retries_f():
+    """实机回归：走到光团旁因惯性走过头导致首次按 F 没弹窗且提示消失，应自动按 S 后退半步重新按 F 打开弹窗。"""
+    state = {"phase": "overshot_after_first_f", "f_count": 0, "backed": False}
+
+    class _OvershootOcr:
+        def read(self, _img, *, roi=None):
+            if state["phase"] == "popup":
+                if roi == ROI_POPUP_BODY:
+                    return [_box("获取2倍奖励", 820, 615), _box("消耗精力", 960, 480)]
+                if roi == ROI_POPUP_CONFIRM:
+                    return [_box("领取奖励", 1180, 760)]
+                if roi == ROI_POPUP_STAMINA:
+                    return [_box("120/240", 1740, 60)]
+                return []
+            if state["phase"] == "overshot_after_first_f":
+                # 首次在交互区可见，按完第 1 次 F 后因惯性走过头交互提示消失
+                if roi == ROI_INTERACT and state["f_count"] == 0:
+                    return [_box("领取奖励", 1102, 564)]
+                return []
+            if state["phase"] == "back_in_range":
+                if roi == ROI_INTERACT:
+                    return [_box("领取奖励", 1102, 564)]
+                return []
+            return []
+
+    class _Inp(DryRunInput):
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if key.upper() == "F":
+                state["f_count"] += 1
+                if state["phase"] == "back_in_range":
+                    state["phase"] = "popup"
+
+        def key_up(self, key: str) -> None:
+            super().key_up(key)
+            if key.upper() == "S" and state["phase"] == "overshot_after_first_f":
+                state["backed"] = True
+                state["phase"] = "back_in_range"
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=_OvershootOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    assert _walk_to_reward_and_open(ctx, timeout_s=20.0) == "opened"
+    assert state["backed"] is True
+    assert state["f_count"] == 2
+    assert any(a["kind"] == "key_down" and a["key"].upper() == "S" for a in inp.actions)
+
+
+def test_walk_to_reward_adaptive_turn_gain_and_brake_on_interact():
+    """实机回归：低灵敏度下自适应放大转向增益快速居中，并在按住 W 期间检测到「领取奖励」瞬间急刹车按 F。"""
+    # 模拟低灵敏度游戏：每 7000px 鼠标移动仅转 1.0 屏宽（与实机图2日志一致）
+    sim = {"dx": 0.37, "dist": 18, "walk_ticks": 0, "opened": False}
+
+    class _AdaptiveOcr:
+        def read(self, _img, *, roi=None):
+            if sim["opened"]:
+                if roi == ROI_POPUP_BODY:
+                    return [_box("获取2倍奖励", 820, 615), _box("消耗精力", 960, 480)]
+                if roi == ROI_POPUP_CONFIRM:
+                    return [_box("领取奖励", 1180, 760)]
+                if roi == ROI_POPUP_STAMINA:
+                    return [_box("120/240", 1740, 60)]
+                return []
+            # 按住 W 期间第 2 拍（仅走了 0.24s，远早于 1.40s）就出现「领取奖励」，应立刻急刹车
+            if roi == ROI_INTERACT and sim["walk_ticks"] >= 2:
+                return [_box("领取奖励", 1102, 564)]
+            if roi == ROI_REWARD_MARKER:
+                cx = int(round((0.50 + sim["dx"]) * 1920))
+                return [_box(f"{sim['dist']}m", cx, 385)]
+            return []
+
+    class _Inp(DryRunInput):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w_down = False
+            self.turn_events: list[int] = []
+
+        def move_rel(self, dx: int, dy: int) -> None:
+            super().move_rel(dx, dy)
+            self.turn_events.append(dx)
+            sim["dx"] -= dx / 7000.0
+
+        def key_down(self, key: str) -> None:
+            super().key_down(key)
+            if key.upper() == "W":
+                self.w_down = True
+
+        def key_up(self, key: str) -> None:
+            super().key_up(key)
+            if key.upper() == "W":
+                self.w_down = False
+
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if key.upper() == "F" and sim["walk_ticks"] >= 2:
+                sim["opened"] = True
+
+    inp = _Inp()
+    now = [0.0]
+
+    def _sleep(dt: float) -> None:
+        now[0] += max(0.0, float(dt))
+        if inp.w_down:
+            sim["walk_ticks"] += 1
+
+    ctx = BotContext(_DummySource(), ocr=_AdaptiveOcr(), input_backend=inp, dry_run=False, sleep_fn=_sleep, clock_fn=lambda: now[0])
+    assert _walk_to_reward_and_open(ctx, timeout_s=20.0) == "opened"
+    # 必须自适应完成居中（abs(dx) <= 0.14），且在 0.24s 附近提前急刹车（远小于原 1.40s）
+    assert abs(sim["dx"]) <= 0.15
+    assert sim["walk_ticks"] <= 3
+    assert inp.w_down is False
+    assert sum(inp.turn_events) >= 1500
+
+
+def test_stamina_queue_second_target_clicks_daily_prep_before_finding_card():
+    """排班切到第二个目标（如动机分析）前若当前未在「日常筹备」卡片页，应先补点左栏「日常筹备」再定位卡片。"""
+    from svhp.tasks.nav import ROI_MENU_LEFT, ROI_MENU_REP, ROI_MENU_UNSTUCK
+    from svhp.tasks.stamina import StaminaPlanItem, _enter_lilian_and_teleport, run_stamina_queue
+
+    state = {"phase": "lilian_other_tab", "prep_clicks": 0, "go_targets": []}
+
+    class _PrepSwitchOcr:
+        def read(self, _img, *, roi=None):
+            if state["phase"] == "hud" and roi == ROI_HUD_KEYS:
+                return [_box("跳跃", 1795, 910), _box("功能轮盘", 1780, 1030)]
+            if state["phase"] == "menu":
+                if roi == ROI_MENU_REP:
+                    return [_box("声望", 960, 275)]
+                if roi == ROI_MENU_UNSTUCK:
+                    return [_box("脱离卡死", 1560, 670)]
+                if roi == ROI_MENU_LEFT:
+                    return [_box("待办事项", 560, 480)]
+            if state["phase"] in ("lilian_other_tab", "lilian_prep"):
+                if roi == ROI_HUB_STAMINA:
+                    return [_box("120/240", 1632, 61)]
+                if roi == ROI_LEFT_CATS:
+                    return [_box("日常筹备", 350, 422), _box("潜质探索", 350, 520)]
+                if state["phase"] == "lilian_other_tab" and roi == ROI_PREP_CARDS:
+                    return [_box("潜质探索·异闻", 848, 325)]
+                if state["phase"] == "lilian_prep":
+                    if roi == ROI_PREP_CARDS:
+                        return [_box("实战锻炼", 760, 325), _box("动机分析", 1140, 325), _box("资金筹集", 1520, 325)]
+                    if roi == STAMINA_TARGETS[1].card_roi:
+                        return [_box("前往", 1250, 460)]
+            if state["phase"] == "map" and roi == ROI_MAP_TP:
+                return [_box("快速移动", 1626, 988)]
+            if state["phase"] == "hourglass" and roi == ROI_INTERACT:
+                return [_box("开启历练", 1102, 564)]
+            if state["phase"] == "stage":
+                if roi == ROI_STAGE_STAMINA:
+                    return [_box("120/240", 1688, 60)]
+                if roi == ROI_STAGE_ENTER:
+                    return [_box("进入历练", 1670, 987)]
+            return []
+
+    class _Inp(DryRunInput):
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            k = key.upper()
+            if k == "ESC" and state["phase"] == "hud":
+                state["phase"] = "menu"
+            elif k == "F" and state["phase"] == "hourglass":
+                state["phase"] = "stage"
+
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if state["phase"] == "menu" and 500 <= x <= 620:
+                state["phase"] = "lilian_other_tab"
+            elif state["phase"] == "lilian_other_tab" and 300 <= x <= 420 and 380 <= y <= 460:
+                state["prep_clicks"] += 1
+                state["phase"] = "lilian_prep"
+            elif state["phase"] == "lilian_prep" and 1150 <= x <= 1350:
+                state["go_targets"].append("动机分析")
+                state["phase"] = "map"
+            elif state["phase"] == "map" and x >= 1500:
+                state["phase"] = "hourglass"
+            elif state["phase"] == "stage" and x >= 1500:
+                state["phase"] = "combat"
+
+    ocr = _PrepSwitchOcr()
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+
+    # 1) 直接验证 _enter_lilian_and_teleport 会补点左栏「日常筹备」再点「动机分析」卡片的「前往」
+    st = _enter_lilian_and_teleport(ctx, STAMINA_TARGETS[1])
+    assert st == 120
+    assert state["prep_clicks"] == 1
+    assert state["go_targets"] == ["动机分析"]
+    assert state["phase"] == "combat"
+
+    # 2) 串联验证排班队列第 1 目标结束后回到 hud -> _reopen_todo_or_lilian 打开到非日常筹备页 -> 第 2 目标安全补点日常筹备
+    from svhp.tasks import stamina as st_mod
+
+    orig_core = st_mod._run_stamina_target_core
+    seen_second: list[str] = []
+
+    def _patched_core(c, spec, cfg, *, max_rounds=10, force_exit_on_cap=False):
+        if spec.name == "实战锻炼":
+            state["phase"] = "hud"
+            return 1, 60, 120, False
+        seen_second.append(spec.name)
+        st2 = _enter_lilian_and_teleport(c, spec)
+        return 1, 60, max(0, st2 - 60), False
+
+    state["prep_clicks"] = 0
+    state["go_targets"] = []
+    st_mod._run_stamina_target_core = _patched_core  # type: ignore[assignment]
+    try:
+        msg = run_stamina_queue(ctx, [StaminaPlanItem("实战锻炼", 1), StaminaPlanItem("动机分析", 1)])
+    finally:
+        st_mod._run_stamina_target_core = orig_core  # type: ignore[assignment]
+    assert seen_second == ["动机分析"]
+    assert state["prep_clicks"] == 1
+    assert state["go_targets"] == ["动机分析"]
+    assert "实战锻炼1轮 / 动机分析1轮" in msg
+
+
+def test_claim_single_mode_spends_30_even_when_stamina_over_60():
+    """设置 claim_mode='single'（prefer_double=False）时，即使精力>=60 也必须选择单倍消耗 30。"""
+    from svhp.tasks.stamina import _claim_and_step_next, normalize_combat_config
+
+    assert normalize_combat_config().claim_mode == "double"
+    assert normalize_combat_config({"claim_mode": "single"}).claim_mode == "single"
+    assert normalize_combat_config({"claim_mode": "invalid"}).claim_mode == "double"
+
+    state = {"phase": "popup", "clicked_x1": False}
+
+    class _SingleOcr:
+        def read(self, _img, *, roi=None):
+            if state["phase"] == "popup":
+                if roi == ROI_POPUP_BODY:
+                    return [
+                        _box("消耗精力", 960, 400),
+                        _box("消耗x30获取奖励", 804, 479),
+                        _box("消耗x60获取2倍奖励", 822, 614),
+                    ]
+                if roi == ROI_POPUP_CONFIRM:
+                    return [_box("领取奖励", 1180, 760)]
+                if roi == ROI_POPUP_STAMINA:
+                    return [_box("180/240", 1740, 60)]
+            elif state["phase"] == "result":
+                if roi == ROI_RESULT_TITLE:
+                    return [_box("历练成功", 960, 240)]
+                if roi == ROI_RESULT_BTNS:
+                    return [_box("退出历练", 706, 988), _box("再来一次", 1214, 988)]
+            elif state["phase"] == "hud" and roi == ROI_HUD_KEYS:
+                return [_box("跳跃", 1795, 910), _box("功能轮盘", 1780, 1030)]
+            return []
+
+    class _Inp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if state["phase"] == "popup":
+                if 760 <= x <= 860 and 450 <= y <= 510:
+                    state["clicked_x1"] = True
+                elif x > 1050 and y > 700:
+                    state["phase"] = "result"
+            elif state["phase"] == "result" and x < 900:
+                state["phase"] = "hud"
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=_SingleOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    cont, spent, remain = _claim_and_step_next(ctx, 180, 1, force_exit=True, prefer_double=False)
+    assert cont is False
+    assert state["clicked_x1"] is True
+    assert spent == 30
+    assert remain == 150
+
+
+def test_exit_result_waits_for_settled_button_and_retries_if_swallowed():
+    """实机回归：结算页「退出历练」按钮滑入落稳后再取最终中心，且首次点击未退出时自动补点。"""
+    from svhp.tasks.stamina import _claim_and_step_next
+
+    state = {"phase": "popup", "res_reads": 0, "exit_clicks": 0, "click_ys": []}
+
+    class _SlideOcr:
+        def read(self, _img, *, roi=None):
+            if state["phase"] == "popup":
+                if roi == ROI_POPUP_BODY:
+                    return [_box("消耗精力", 960, 400), _box("消耗x30获取奖励", 804, 479)]
+                if roi == ROI_POPUP_CONFIRM:
+                    return [_box("领取奖励", 1180, 760)]
+                if roi == ROI_POPUP_STAMINA:
+                    return [_box("30/240", 1740, 60)]
+            elif state["phase"] == "result":
+                if roi == ROI_RESULT_TITLE:
+                    return [_box("历练成功", 960, 240)]
+                if roi == ROI_RESULT_BTNS:
+                    state["res_reads"] += 1
+                    # 前 1 帧模拟按钮正在底部滑入（偏低 y=1032），落稳后为实测中心 y=988
+                    y = 1032 if state["res_reads"] == 1 else 988
+                    return [_box("退出历练", 706, y), _box("再来一次", 1214, y)]
+            elif state["phase"] == "hud" and roi == ROI_HUD_KEYS:
+                return [_box("跳跃", 1795, 910), _box("功能轮盘", 1780, 1030)]
+            return []
+
+    class _Inp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if state["phase"] == "popup" and x > 1050 and y > 700:
+                state["phase"] = "result"
+            elif state["phase"] == "result" and x < 900:
+                state["exit_clicks"] += 1
+                state["click_ys"].append(y)
+                # 模拟第 1 次点击被吞，第 2 次补点才退出到大世界
+                if state["exit_clicks"] >= 2:
+                    state["phase"] = "hud"
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=_SlideOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    cont, spent, remain = _claim_and_step_next(ctx, 30, 1)
+    assert cont is False and spent == 30 and remain == 0
+    assert state["exit_clicks"] == 2
+    # 所有点击均命中落稳后的真实中心 y=988，绝未点到滑入半路 y=1032
+    assert state["click_ys"] == [988, 988]
+    assert state["phase"] == "hud"

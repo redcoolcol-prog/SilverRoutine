@@ -1,0 +1,341 @@
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from svhp.capture import BlackFrameError, CapturedFrame, ImageFileSource
+from svhp.coords import CanvasTransform
+from svhp.engine import BotContext, StopRequested, TaskTimeoutError, get_task, list_tasks
+from svhp.input import DryRunInput
+from svhp.tasks.battle_pass import (
+    ROI_CHRONICLE_CAP,
+    ROI_CHRONICLE_CLAIM,
+    ROI_CHRONICLE_TABS,
+    ROI_PAGE_TITLE,
+    ROI_TRACKS,
+    ROI_WEEKLY_CAP,
+)
+from svhp.tasks.daily import run_daily_steps
+from svhp.tasks.estate import ROI_CLAIM_PANEL, ROI_DISTRICT, ROI_PHASE
+from svhp.tasks.nav import ROI_HUD_KEYS, ROI_MENU_LEFT, ROI_MENU_REP, ROI_MENU_RIGHT, ROI_MENU_UNSTUCK
+from svhp.vision import OcrBox
+
+
+class FakeDailyOcr:
+    """根据当前模拟页面返回对应 ROI 的 OCR 文本。"""
+
+    def __init__(self, page: str) -> None:
+        self.page = page
+
+    def read(self, image: np.ndarray, *, roi=None) -> list[OcrBox]:
+        if self.page == "hud":
+            if roi == ROI_HUD_KEYS:
+                return [
+                    OcrBox("跳跃", 1.0, ((1770, 898), (1822, 898), (1822, 922), (1770, 922))),
+                    OcrBox("功能轮盘", 1.0, ((1740, 1024), (1816, 1024), (1816, 1048), (1740, 1048))),
+                ]
+        elif self.page in ("menu", "menu_p2"):
+            if roi == ROI_MENU_REP:
+                return [OcrBox("声望", 1.0, ((940, 265), (980, 265), (980, 290), (940, 290)))]
+            if roi == ROI_MENU_UNSTUCK:
+                return [OcrBox("脱离卡死", 1.0, ((1520, 658), (1610, 658), (1610, 686), (1520, 686)))]
+            if self.page == "menu" and roi == ROI_MENU_LEFT:
+                return [
+                    OcrBox("城中大事", 1.0, ((400, 470), (476, 470), (476, 492), (400, 492))),
+                    OcrBox("待办事项", 1.0, ((520, 470), (596, 470), (596, 492), (520, 492))),
+                ]
+            if self.page == "menu" and roi == ROI_MENU_RIGHT:
+                return [
+                    OcrBox("地产", 1.0, ((1330, 588), (1382, 588), (1382, 612), (1330, 612))),
+                    OcrBox("侦探行令", 1.0, ((1420, 470), (1512, 470), (1512, 492), (1420, 492))),
+                ]
+        elif self.page == "estate":
+            if roi == ROI_PHASE:
+                return [OcrBox("计划阶段", 0.9, ((920, 144), (1000, 144), (1000, 172), (920, 172)))]
+            if roi == ROI_DISTRICT:
+                return [OcrBox("购买率：100%", 1.0, ((1610, 980), (1726, 980), (1726, 1008), (1610, 1008)))]
+            if roi == ROI_CLAIM_PANEL:
+                return [
+                    OcrBox("当前可领取", 1.0, ((310, 100), (426, 100), (426, 128), (310, 128))),
+                    OcrBox("231", 1.0, ((180, 142), (220, 142), (220, 170), (180, 170))),
+                ]
+        elif self.page == "battle_pass":
+            if roi == ROI_WEEKLY_CAP:
+                return [OcrBox("本周经验上限:9200/12000", 0.99, ((1050, 250), (1260, 250), (1260, 280), (1050, 280)))]
+            if roi == ROI_TRACKS:
+                return [OcrBox("真相的行迹", 1.0, ((64, 510), (180, 510), (180, 538), (64, 538)))]
+        elif self.page == "chronicle":
+            if roi == ROI_PAGE_TITLE:
+                return [OcrBox("纪事", 1.0, ((106, 61), (163, 61), (163, 97), (106, 97)))]
+            if roi == ROI_CHRONICLE_TABS:
+                return [OcrBox("当日纪事", 1.0, ((143, 435), (249, 435), (249, 468), (143, 468)))]
+            if roi == ROI_CHRONICLE_CAP:
+                return [OcrBox("本周经验上限:9200/12000", 0.99, ((1427, 252), (1652, 252), (1652, 278), (1427, 278)))]
+            if roi == ROI_CHRONICLE_CLAIM:
+                return [OcrBox("一键收取", 1.0, ((1361, 976), (1455, 976), (1455, 1008), (1361, 1008)))]
+        return []
+
+
+class ReactiveInput(DryRunInput):
+    """根据点击/按键驱动模拟页面切换，用于端到端串联单测。"""
+
+    def __init__(self, ocr: FakeDailyOcr) -> None:
+        super().__init__()
+        self.ocr = ocr
+
+    def press(self, key: str, *, hold_s: float = 0.05) -> None:
+        super().press(key, hold_s=hold_s)
+        if key.upper() == "ESC":
+            self.ocr.page = "menu" if self.ocr.page == "hud" else "hud"
+
+    def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+        super().click(x, y, button=button, hold_s=hold_s)
+        if self.ocr.page == "menu_p2" and x < 300:
+            self.ocr.page = "menu"
+        elif self.ocr.page == "menu" and 1300 <= x <= 1400:
+            self.ocr.page = "estate"
+        elif self.ocr.page == "menu" and 1400 < x <= 1520:
+            self.ocr.page = "battle_pass"
+        elif self.ocr.page == "battle_pass" and 840 <= x <= 930 and y <= 110:
+            self.ocr.page = "chronicle"
+        elif self.ocr.page == "chronicle" and 760 <= x <= 840 and y <= 110:
+            self.ocr.page = "battle_pass"
+
+
+class LiveDummySource:
+    def __init__(self) -> None:
+        self._img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    def grab(self) -> CapturedFrame:
+        return CapturedFrame(image=self._img, client_image=self._img, transform=CanvasTransform((0, 0), (1920, 1080)), source="fake")
+
+
+def _blank() -> np.ndarray:
+    return np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+
+def test_daily_registered():
+    assert "daily" in {t.id for t in list_tasks()}
+
+
+def test_daily_dry_run_hud_menu_p2_and_unknown():
+    img = _blank()
+    dry1 = DryRunInput()
+    msg1 = get_task("daily").fn(BotContext(ImageFileSource(img), ocr=FakeDailyOcr("hud"), input_backend=dry1))
+    assert "[演练]" in msg1 and "历练清体力" in msg1
+    assert [a["key"] for a in dry1.actions] == ["ESC"]
+
+    msg2 = get_task("daily").fn(BotContext(ImageFileSource(img), ocr=FakeDailyOcr("menu"), input_backend=DryRunInput()))
+    assert "路由核对通过" in msg2 and "城市地产收益(1356,600)" in msg2
+
+    dry3 = DryRunInput()
+    msg3 = get_task("daily").fn(BotContext(ImageFileSource(img), ocr=FakeDailyOcr("menu_p2"), input_backend=dry3))
+    assert "第 2 页" in msg3 and len(dry3.actions) == 1
+
+    with pytest.raises(RuntimeError):
+        get_task("daily").fn(BotContext(ImageFileSource(img), ocr=FakeDailyOcr("unknown"), input_backend=DryRunInput()))
+
+
+def _make_fast_time():
+    now = [0.0]
+
+    def _sleep(dt: float) -> None:
+        now[0] += max(0.0, float(dt))
+
+    return _sleep, (lambda: now[0])
+
+
+def test_daily_live_flow_and_stop_hotkey():
+    ocr = FakeDailyOcr("hud")
+    backend = ReactiveInput(ocr)
+    s_fn, c_fn = _make_fast_time()
+    ctx = BotContext(LiveDummySource(), ocr=ocr, input_backend=backend, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    summary = run_daily_steps(ctx, step_ids=("estate", "battle_pass"))
+    assert "[实机] 日常一条龙完成" in summary
+    assert "estate:" in summary and "battle_pass:" in summary
+    assert ocr.page == "hud"
+
+    # F8 急停必须立即中止
+    ctx_stop = BotContext(
+        LiveDummySource(),
+        ocr=FakeDailyOcr("hud"),
+        input_backend=DryRunInput(),
+        dry_run=False,
+        stop_check=lambda: True,
+    )
+    with pytest.raises(StopRequested):
+        run_daily_steps(ctx_stop)
+
+
+def test_black_frame_loading_tolerated_and_times_out_safely():
+    class LoadingSource(LiveDummySource):
+        def __init__(self, black_before_page: int) -> None:
+            super().__init__()
+            self.remaining_black = black_before_page
+
+        def grab(self) -> CapturedFrame:
+            if self.remaining_black > 0:
+                self.remaining_black -= 1
+                raise BlackFrameError("捕获画面接近全黑")
+            return super().grab()
+
+    ocr = FakeDailyOcr("estate")
+    src = LoadingSource(black_before_page=3)
+    s_fn, c_fn = _make_fast_time()
+    ctx = BotContext(src, ocr=ocr, input_backend=DryRunInput(), dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    _, ok = ctx.wait_for(lambda f: True if ocr.page == "estate" else None, timeout_s=5.0, poll_s=0.1, desc="地产")
+    assert ok is True
+    assert src.remaining_black == 0
+
+    # 持续全黑超过 timeout_s 必须抛 TaskTimeoutError
+    ticks = iter([0.0, 0.5, 1.5, 3.0])
+    ctx_timeout = BotContext(
+        LoadingSource(black_before_page=99),
+        ocr=ocr,
+        input_backend=DryRunInput(),
+        dry_run=False,
+        sleep_fn=lambda _: None,
+        clock_fn=lambda: next(ticks, 10.0),
+    )
+    with pytest.raises(TaskTimeoutError, match="持续黑屏"):
+        ctx_timeout.wait_for(lambda f: True, timeout_s=1.0, poll_s=0.1, desc="地产")
+
+
+def test_open_menu_and_step_entry_retry_when_first_input_swallowed():
+    ocr = FakeDailyOcr("hud")
+
+    class FlakyFirstInput(ReactiveInput):
+        def __init__(self, target_ocr: FakeDailyOcr) -> None:
+            super().__init__(target_ocr)
+            self.swallowed_esc = False
+            self.swallowed_click = False
+
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            if key.upper() == "ESC" and not self.swallowed_esc:
+                self.swallowed_esc = True
+                DryRunInput.press(self, key, hold_s=hold_s)
+                return
+            super().press(key, hold_s=hold_s)
+
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            if self.ocr.page == "menu" and not self.swallowed_click:
+                self.swallowed_click = True
+                DryRunInput.click(self, x, y, button=button, hold_s=hold_s)
+                return
+            super().click(x, y, button=button, hold_s=hold_s)
+
+    backend = FlakyFirstInput(ocr)
+    s_fn, c_fn = _make_fast_time()
+    ctx = BotContext(LiveDummySource(), ocr=ocr, input_backend=backend, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    summary = run_daily_steps(ctx, step_ids=("estate",))
+    assert "[实机] 日常一条龙完成" in summary
+    assert backend.swallowed_esc and backend.swallowed_click
+    assert ocr.page == "hud"
+
+
+def test_estate_long_black_loading_over_5s_continues_waiting():
+    ocr = FakeDailyOcr("menu")
+
+    class SlowLoadSource(LiveDummySource):
+        def __init__(self) -> None:
+            super().__init__()
+            self.black_left = 0
+
+        def grab(self) -> CapturedFrame:
+            if self.black_left > 0:
+                self.black_left -= 1
+                raise BlackFrameError("3D 场景加载黑屏")
+            return super().grab()
+
+    src = SlowLoadSource()
+
+    class EstateSlowInput(ReactiveInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            was_menu = self.ocr.page == "menu"
+            super().click(x, y, button=button, hold_s=hold_s)
+            if was_menu and self.ocr.page == "estate":
+                # 模拟 16 帧（约 6.4s > 5.0s）持续黑屏过场
+                src.black_left = 16
+
+    backend = EstateSlowInput(ocr)
+    s_fn, c_fn = _make_fast_time()
+    ctx = BotContext(src, ocr=ocr, input_backend=backend, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    summary = run_daily_steps(ctx, step_ids=("estate",))
+    assert "[实机] 日常一条龙完成" in summary
+    assert "estate:" in summary
+    assert src.black_left == 0
+
+
+def test_daily_records_ledger_entries(tmp_path):
+    from svhp.ledger import load_ledger_entries
+
+    ledger_path = tmp_path / "daily_ledger.jsonl"
+    ocr = FakeDailyOcr("hud")
+    backend = ReactiveInput(ocr)
+    s_fn, c_fn = _make_fast_time()
+    ctx = BotContext(LiveDummySource(), ocr=ocr, input_backend=backend, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    summary = run_daily_steps(ctx, step_ids=("estate", "battle_pass"), ledger_path=ledger_path)
+    assert "[实机] 日常一条龙完成" in summary
+    entries = load_ledger_entries(ledger_path)
+    assert [e.task_id for e in entries] == ["estate", "battle_pass", "daily"]
+
+
+def test_dismiss_benign_popup_clears_safe_and_blocks_payment_risk(caplog):
+    import logging
+
+    from svhp.tasks.nav import ROI_POPUP_SCAN, back_to_hud, dismiss_benign_popup
+
+    # 1) 进入日常前偶发「点击空白处继续」安全弹层 -> 自动点击空白区清障并跑通日常
+    ocr = FakeDailyOcr("popup_tap")
+
+    class _PopupOcr(FakeDailyOcr):
+        def read(self, image: np.ndarray, *, roi=None) -> list[OcrBox]:
+            if self.page == "popup_tap" and roi == ROI_POPUP_SCAN:
+                return [OcrBox("点击空白处继续", 0.98, ((800, 920), (1120, 920), (1120, 960), (800, 960)))]
+            if self.page == "popup_risk" and roi == ROI_POPUP_SCAN:
+                return [
+                    OcrBox("公告", 0.99, ((880, 220), (1040, 220), (1040, 260), (880, 260))),
+                    OcrBox("立即充值购买晶体", 0.99, ((820, 560), (1120, 560), (1120, 600), (820, 600))),
+                ]
+            return super().read(image, roi=roi)
+
+    p_ocr = _PopupOcr("popup_tap")
+
+    class _PopupInput(ReactiveInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if self.ocr.page == "popup_tap":
+                self.ocr.page = "hud"
+
+    inp = _PopupInput(p_ocr)
+    s_fn, c_fn = _make_fast_time()
+    ctx = BotContext(LiveDummySource(), ocr=p_ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    summary = run_daily_steps(ctx, step_ids=("estate",))
+    assert "[实机] 日常一条龙完成" in summary
+    assert inp.actions[0]["kind"] == "click"
+
+    # 2) back_to_hud() 遇到 ESC 关不掉的「点击空白处继续」弹层 -> 兜底点空白区回到 hud
+    p_ocr.page = "popup_tap"
+
+    class _EscIgnoredInput(_PopupInput):
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            DryRunInput.press(self, key, hold_s=hold_s)  # 模拟 ESC 对点击继续弹层无效
+
+    inp2 = _EscIgnoredInput(p_ocr)
+    s_fn2, c_fn2 = _make_fast_time()
+    ctx2 = BotContext(LiveDummySource(), ocr=p_ocr, input_backend=inp2, dry_run=False, sleep_fn=s_fn2, clock_fn=c_fn2)
+    res = back_to_hud(ctx2, max_esc=2)
+    assert res.page == "hud"
+    assert any(a["kind"] == "click" for a in inp2.actions)
+
+    # 3) 命中付费风险词（即使同时含「公告」字样）-> 硬拦截绝不点击、记录告警并中止
+    p_ocr.page = "popup_risk"
+    inp3 = DryRunInput()
+    s_fn3, c_fn3 = _make_fast_time()
+    ctx3 = BotContext(LiveDummySource(), ocr=p_ocr, input_backend=inp3, dry_run=False, sleep_fn=s_fn3, clock_fn=c_fn3)
+    with caplog.at_level(logging.WARNING, logger="svhp"):
+        assert dismiss_benign_popup(ctx3) is False
+    assert inp3.actions == []
+    assert any("硬拦截" in rec.message for rec in caplog.records)
+    with pytest.raises(RuntimeError):
+        run_daily_steps(ctx3, step_ids=("estate",))

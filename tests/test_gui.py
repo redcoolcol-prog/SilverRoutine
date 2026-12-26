@@ -1,0 +1,452 @@
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+
+from svhp.cli import build_parser
+from svhp.gui import (
+    load_launcher_prefs,
+    load_selected_steps,
+    log_to_html,
+    save_selected_steps,
+    validate_launch_options,
+)
+from svhp.tasks.daily import DAILY_STEPS
+
+
+def test_gui_and_run_cli_subcommands():
+    parser = build_parser()
+    assert parser.parse_args(["gui"]).cmd == "gui"
+    run_args = parser.parse_args(["run", "daily"])
+    assert run_args.cmd == "run" and run_args.task == "daily" and not run_args.no_launch
+
+
+def test_gui_validate_launch_options():
+    assert validate_launch_options([]) is not None
+    assert validate_launch_options(["stamina"]) is None
+
+
+def test_gui_log_to_html_colors():
+    assert "#F4D47A" in log_to_html("13:44:04 === 完成 邮件领取 ===")
+    assert "#F09B86" in log_to_html("13:44:05 [实机] 点击 领取")
+    assert "#F06A5A" in log_to_html("13:44:06 已停止: 触发急停")
+
+
+def test_gui_prefs_persistence_and_fallback():
+    with tempfile.TemporaryDirectory() as td:
+        prefs = Path(td) / "launcher_prefs.json"
+        valid = [s.id for s in DAILY_STEPS]
+        assert valid == ["stamina", "estate", "battle_pass", "todo"]
+        # 缺失文件回退全选、不自动关游戏
+        loaded0 = load_launcher_prefs(valid, prefs)
+        assert loaded0.selected_steps == valid
+        assert loaded0.close_game_after is False
+        assert loaded0.launcher_path == ""
+        # 保存并精准恢复，自动过滤未知旧 ID
+        save_selected_steps(["todo", "battle_pass", "obsolete_step"], prefs)
+        assert load_selected_steps(valid, prefs) == ["battle_pass", "todo"]
+        # 损坏 JSON 安全回退全选
+        prefs.write_text("{broken", encoding="utf-8")
+        assert load_selected_steps(valid, prefs) == valid
+
+        # 旧版 launcher_prefs.json（含已移除的 mail/activity 与已迁移雷达字段）宽容忽略且向后兼容
+        prefs.write_text(
+            '{"selected_steps":["mail","stamina","activity"],"stamina_target":"动机分析","external_map_dir":"E:/maps","radar_hotkeys":{"bigmap":"Alt+M"}}',
+            encoding="utf-8",
+        )
+        legacy = load_launcher_prefs(valid, prefs)
+        assert legacy.selected_steps == ["stamina"]
+        assert legacy.stamina_target == "动机分析"
+        assert legacy.stamina_schedule_enabled is False
+        assert legacy.stamina_queue == ()
+        assert not hasattr(legacy, "external_map_dir")
+        assert not hasattr(legacy, "radar_hotkeys")
+
+
+def test_gui_window_constructs_offscreen():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from svhp.gui import LauncherWindow
+
+    with tempfile.TemporaryDirectory() as td:
+        prefs = Path(td) / "prefs.json"
+        progress = Path(td) / "daily_progress.json"
+        app = QApplication.instance() or QApplication([])
+        win = LauncherWindow(prefs_path=prefs, progress_path=progress, ledger_path=Path(td) / "ledger.jsonl")
+        try:
+            assert not hasattr(win, "mode_switch")
+            assert not hasattr(win, "cb_risk")
+            assert win.btn_auto_launcher.text() == "自动探查"
+            assert win.btn_manual_launcher.text() == "手动选择"
+            assert win.btn_start.text() == "开始日常"
+            assert win.btn_open_diag.text() == "打开诊断目录"
+            assert not win.cb_close_after.isChecked()
+            assert not win.cb_liquid_glass.isChecked()
+            assert win._skip_disclaimer is False
+            assert win._simplified_combat_checked is False
+            assert win.selected_stamina_target() == "实战锻炼"
+            assert not win.resume_bar.isVisible()
+            assert len(win.step_cards) == 4
+            # 待办事项已排在最后 04 号位，确保清体力与领地产后再统一收满活跃度
+            assert win.step_cards["todo"].index == 4
+            assert win.selected_step_ids()[-1] == "todo"
+
+            # 模拟当天中断失败 -> 显示断点续跑提示条
+            from svhp.progress import record_step_progress
+
+            record_step_progress("stamina", "done", progress)
+            record_step_progress("estate", "failed", progress)
+            win.refresh_resume_banner()
+            assert not win.resume_bar.isHidden()
+            assert "城市地产收益" in win.lbl_resume.text()
+            win.reset_today_progress()
+            assert win.resume_bar.isHidden()
+
+            # 取消勾选行程 & 勾选完成后关闭游戏 & 切换历练副本，持久化到 prefs_path
+            win.step_cards["stamina"].setChecked(False)
+            win.step_cards["battle_pass"].setChecked(False)
+            win.cb_close_after.setChecked(True)
+            win.combo_stamina.setCurrentIndex(2)
+            assert win.selected_stamina_target() == "资金筹集"
+            expected = win.selected_step_ids()
+            assert "stamina" not in expected and "battle_pass" not in expected
+
+            # 行程卡状态切换联动
+            win._on_step_state("estate", "done", "ok")
+            assert win.step_cards["estate"].state == "done"
+            win._on_step_state("todo", "failed", "err")
+            assert win.step_cards["todo"].state == "failed"
+
+            assert win.pages.count() == 5
+            # 本体不再持有雷达旧内部属性或设置中心雷达分类
+            assert not hasattr(win, "settings_stack")
+            assert not hasattr(win, "_radar_thread")
+            assert not hasattr(win, "_radar_hk_timer")
+            assert not hasattr(win, "btn_open_bigmap")
+            assert not hasattr(win, "card_entry_radar_keys")
+            # 城中玩法已预热挂载 map_radar，停留在今日行程时热键定时器即已就绪
+            assert "map_radar" in win._activities_page.activity_ids
+            radar_panel = win._activities_page.get_panel("map_radar")
+            assert radar_panel is not None
+            assert radar_panel.controller.is_hotkey_timer_active
+            # 设置页直接展示战斗策略配置切换与持久化
+            win.pages.setCurrentIndex(3)
+            idx_main_carry = win.combo_combat_mode.findData("main_carry")
+            win.combo_combat_mode.setCurrentIndex(idx_main_carry)
+            win.combo_main_slot.setCurrentIndex(win.combo_main_slot.findData(3))
+            win.combo_claim_mode.setCurrentIndex(win.combo_claim_mode.findData("single"))
+            win.sub_q_checks[1].setChecked(True)
+            win.sub_q_checks[2].setChecked(False)
+            win.spin_sub_q_interval.setValue(20)
+            win.cb_auto_defend.setChecked(False)
+            win.spin_reward_timeout.setValue(80)
+            win.cb_liquid_glass.setChecked(True)
+            win._on_simplified_combat_checked()
+            assert win._simplified_combat_checked is True
+            cc = win.selected_combat_config()
+            assert cc.mode == "main_carry" and cc.main_slot == 3 and cc.claim_mode == "single"
+            assert cc.sub_q_slots == (1, 4) and cc.sub_q_interval_s == 20.0
+            assert cc.auto_defend is False and cc.reward_timeout_s == 80.0
+            # 雷达热键与面板交互联动（在独立玩法面板内）
+            from svhp.copilot.hotkeys import HotkeyBinding
+
+            radar_panel._on_hotkey_captured("bigmap", HotkeyBinding.from_str("Alt+M"))
+            assert radar_panel.btn_open_bigmap.text() == "全城地图 (Alt+M)"
+            assert radar_panel.controller.radar_hotkeys.bigmap.display_text() == "Alt+M"
+            # P2-1 排班模式展开、配置与持久化
+            assert win.stamina_queue_bar.isHidden()
+            win.cb_stamina_schedule.setChecked(True)
+            assert not win.stamina_queue_bar.isHidden()
+            win.queue_spins["实战锻炼"].setValue(1)
+            win.queue_spins["动机分析"].setValue(2)
+            win.queue_spins["资金筹集"].setValue(1)
+            assert len(win.selected_stamina_queue()) == 3
+            assert "排班" in win.step_cards["stamina"].desc
+        finally:
+            win.close()
+            app.processEvents()
+
+        # 第二次启动：精准恢复勾选行程、完成后关闭游戏、历练副本目标、战斗策略与排班
+        win2 = LauncherWindow(prefs_path=prefs, progress_path=progress, ledger_path=Path(td) / "ledger.jsonl")
+        try:
+            assert win2.selected_step_ids() == expected
+            assert win2.cb_close_after.isChecked()
+            assert win2.selected_stamina_target() == "资金筹集"
+            assert win2.cb_stamina_schedule.isChecked()
+            assert [(x.target, x.rounds) for x in win2.selected_stamina_queue()] == [
+                ("实战锻炼", 1),
+                ("动机分析", 2),
+                ("资金筹集", 1),
+            ]
+            cc2 = win2.selected_combat_config()
+            assert cc2.mode == "main_carry" and cc2.main_slot == 3 and cc2.claim_mode == "single"
+            assert cc2.sub_q_slots == (1, 4) and cc2.sub_q_interval_s == 20.0
+            assert cc2.auto_defend is False and cc2.reward_timeout_s == 80.0
+            assert win2.cb_liquid_glass.isChecked() is True
+            assert win2._simplified_combat_checked is True
+            win2._reset_simplified_combat_check()
+            assert win2._simplified_combat_checked is False
+            radar_panel2 = win2._activities_page.get_panel("map_radar")
+            assert radar_panel2 is not None
+            assert radar_panel2.controller.radar_hotkeys.bigmap.display_text() == "Alt+M"
+            assert radar_panel2.btn_open_bigmap.text() == "全城地图 (Alt+M)"
+        finally:
+            win2.close()
+            app.processEvents()
+
+
+def test_dark_gold_theme_and_activity_panels_scroll_wrapped():
+    """验证全局暗金 QSS 覆盖复选框/输入框/下拉/微调箭头，且三个玩法面板均具备无框 QScrollArea 防裁切。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QScrollArea
+
+    from svhp.gui import LauncherWindow, theme as T
+
+    app = QApplication.instance() or QApplication([])
+    qss = T.stylesheet()
+    for selector in (
+        "QCheckBox::indicator:checked",
+        "QLineEdit:focus",
+        "QComboBox::down-arrow",
+        "QSpinBox::up-button",
+        "QSpinBox::down-button",
+        "QSpinBox::up-arrow",
+        "QSpinBox::down-arrow",
+    ):
+        assert selector in qss, f"全局暗金 QSS 缺少 {selector}"
+
+    with tempfile.TemporaryDirectory() as td:
+        win = LauncherWindow(
+            prefs_path=Path(td) / "prefs.json",
+            progress_path=Path(td) / "progress.json",
+            ledger_path=Path(td) / "ledger.jsonl",
+        )
+        try:
+            for aid in ("redvine", "coffee", "map_radar"):
+                panel = win._activities_page.open_activity(aid)
+                scrolls = panel.findChildren(QScrollArea)
+                assert scrolls, f"玩法面板 {aid} 缺少防裁切 QScrollArea"
+                assert scrolls[0].widgetResizable() is True
+                assert scrolls[0].frameShape() == QScrollArea.Shape.NoFrame
+
+            # 行动卷宗已移除旧今日/7天精力汇总，替换为实时精力与回满倒计时
+            assert not hasattr(win, "tile_ledger_today")
+            assert not hasattr(win, "tile_ledger_week")
+            assert "尚无清体力记录" in win.tile_stamina_full.value
+
+            # 今日行程卡片与底部开关无多余全角括号说明
+            assert "（" not in win.step_cards["stamina"].desc
+            assert "（" not in win.step_cards["todo"].title
+            assert "（" not in win.cb_close_after.text()
+
+            # 主页面栈与城中玩法页栈均使用 AnimatedStackedWidget，且原创矢量图标绘制全覆盖无异常
+            from PySide6.QtCore import QRectF
+            from PySide6.QtGui import QImage, QPainter
+            from svhp.gui.widgets import AnimatedStackedWidget, paint_feature_icon
+
+            assert isinstance(win.pages, AnimatedStackedWidget)
+            assert isinstance(win._activities_page.stack, AnimatedStackedWidget)
+            assert T.is_liquid_glass() is False
+
+            # 启动免责声明弹窗：默认未勾选「不再弹出」，勾选后可持久化
+            from svhp.gui.window import DisclaimerDialog
+
+            dlg = DisclaimerDialog(skip_checked=False, parent=win)
+            try:
+                assert dlg.dont_show_again is False
+                dlg.chk_dont_show.setChecked(True)
+                assert dlg.dont_show_again is True
+            finally:
+                dlg.close()
+
+            img = QImage(32, 32, QImage.Format.Format_ARGB32)
+            painter = QPainter(img)
+            try:
+                for icon_id in ("itinerary", "activities", "dossier", "settings", "codex", "map_radar", "redvine", "coffee", "hybrid"):
+                    paint_feature_icon(painter, QRectF(4, 4, 24, 24), icon_id, T.qc(T.GOLD_HI), active=True)
+            finally:
+                painter.end()
+        finally:
+            win.close()
+            app.processEvents()
+
+
+def test_app_version_icon_and_meipass_resolution(monkeypatch):
+    """验证 v1.0.0 版本号、多尺寸原创罗盘图标加载、_MEIPASS 优先解析与缺失静默回退。"""
+    import sys
+
+    from PIL import Image
+    from PySide6.QtWidgets import QApplication
+
+    import svhp
+    from svhp.gui.window import (
+        DisclaimerDialog,
+        LauncherWindow,
+        load_app_icon,
+        resolve_app_icon_path,
+        set_windows_app_user_model_id,
+    )
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    assert svhp.__version__ == "1.0.0"
+
+    # 1) 原创 .ico 文件存在且含完整多尺寸
+    icon_path = resolve_app_icon_path()
+    assert icon_path is not None and icon_path.name == "silver_routine.ico"
+    with Image.open(icon_path) as ico:
+        sizes = sorted(ico.info.get("sizes", set()))
+    for expected_sz in (16, 24, 32, 48, 64, 128, 256):
+        assert (expected_sz, expected_sz) in sizes
+
+    # 2) 模拟 PyInstaller 冻结目录 _MEIPASS 优先解析
+    with tempfile.TemporaryDirectory() as td:
+        fake_ico = Path(td) / "assets" / "icon" / "silver_routine.ico"
+        fake_ico.parent.mkdir(parents=True, exist_ok=True)
+        fake_ico.write_bytes(icon_path.read_bytes())
+        monkeypatch.setattr(sys, "_MEIPASS", td, raising=False)
+        assert resolve_app_icon_path() == fake_ico
+
+    # 3) 图标缺失时静默回退空 QIcon，不抛异常
+    missing_icon = load_app_icon(Path("nonexistent_dir/missing_silver_routine.ico"))
+    assert missing_icon.isNull()
+
+    # 4) Windows AppUserModelID 设置调用安全不崩溃
+    assert isinstance(set_windows_app_user_model_id(), bool)
+
+    # 5) 主窗口与免责声明弹窗均已挂载原创罗盘图标且标题含 v1.0.0
+    app = QApplication.instance() or QApplication([])
+    assert not load_app_icon().isNull()
+    with tempfile.TemporaryDirectory() as td:
+        win = LauncherWindow(
+            prefs_path=Path(td) / "prefs.json",
+            progress_path=Path(td) / "progress.json",
+            ledger_path=Path(td) / "ledger.jsonl",
+        )
+        dlg = DisclaimerDialog(skip_checked=False, parent=win)
+        try:
+            assert "v1.0.0" in win.windowTitle()
+            assert not win.windowIcon().isNull()
+            assert not dlg.windowIcon().isNull()
+            # 雷达面板与侦探守则双入口离线地图 GitHub 按钮均就绪
+            from PySide6.QtGui import QDesktopServices
+            from svhp.config import OFFLINE_MAP_GITHUB_URL
+
+            opened_urls: list[str] = []
+            monkeypatch.setattr(QDesktopServices, "openUrl", lambda u: (opened_urls.append(u.toString()), True)[1])
+            radar_panel = win._activities_page.get_panel("map_radar")
+            assert radar_panel is not None
+            assert radar_panel.btn_download_map.text() == "下载离线地图"
+            assert win.btn_download_offline_map.text() == "下载离线地图 (GitHub)"
+            assert win.btn_check_update.text() == "检查更新"
+            assert win.btn_open_github.text() == "项目主页 (GitHub)"
+            radar_panel.open_offline_map_download_page()
+            win.open_offline_map_download_page()
+            win.open_github_repo_page()
+            from svhp.config import GITHUB_REPO_URL
+
+            assert opened_urls == [OFFLINE_MAP_GITHUB_URL, OFFLINE_MAP_GITHUB_URL, GITHUB_REPO_URL]
+        finally:
+            dlg.close()
+            win.close()
+            app.processEvents()
+
+
+def test_gui_update_banner_ignore_and_manual_check_offline(monkeypatch):
+    """验证顶部更新提示条、忽略此版持久化、手动检查三态反馈与断网静默（全程离线 mock）。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtWidgets import QApplication
+
+    import svhp.gui.window as win_mod
+    from svhp.config import GITHUB_RELEASES_URL
+    from svhp.gui.window import LauncherWindow
+    from svhp.updater import UpdateCheckResult
+
+    app = QApplication.instance() or QApplication([])
+    opened_urls: list[str] = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda u: (opened_urls.append(u.toString()), True)[1])
+
+    with tempfile.TemporaryDirectory() as td:
+        prefs = Path(td) / "prefs.json"
+        win = LauncherWindow(
+            prefs_path=prefs,
+            progress_path=Path(td) / "progress.json",
+            ledger_path=Path(td) / "ledger.jsonl",
+        )
+        try:
+            assert win.update_banner.isHidden()
+            assert win._update_timer.interval() == 1500
+
+            # 1) 后台静默检查失败：完全静默，不展示提示条也不改状态文本
+            win._on_update_checked(
+                UpdateCheckResult(ok=False, current_version="1.0.0", error="offline"),
+                manual=False,
+            )
+            assert win.update_banner.isHidden()
+            assert "当前版本 v1.0.0" in win.lbl_update_status.text()
+
+            # 2) 后台静默检查发现新版本：展示温和提示条，点击前往下载打开 Release URL
+            new_res = UpdateCheckResult(
+                ok=True,
+                current_version="1.0.0",
+                latest_version="v1.0.1",
+                has_update=True,
+                release_url=f"{GITHUB_RELEASES_URL}/tag/v1.0.1",
+                summary="修复若干识别问题",
+                source="api",
+            )
+            win._on_update_checked(new_res, manual=False)
+            assert not win.update_banner.isHidden()
+            assert "v1.0.1" in win.lbl_update_banner.text()
+            win.open_update_release_page()
+            assert opened_urls == [f"{GITHUB_RELEASES_URL}/tag/v1.0.1"]
+
+            # 3) 点击「忽略此版」：隐藏并持久化，后续同版本静默检查不再打扰
+            win.ignore_pending_update()
+            assert win.update_banner.isHidden()
+            assert load_launcher_prefs([s.id for s in DAILY_STEPS], prefs).ignored_update_version == "1.0.1"
+            win._on_update_checked(new_res, manual=False)
+            assert win.update_banner.isHidden()
+
+            # 4) 手动检查三种反馈态：已是最新 / 发现新版本 / 无法连接
+            win._on_update_checked(
+                UpdateCheckResult(ok=True, current_version="1.0.0", latest_version="v1.0.0", has_update=False, source="api"),
+                manual=True,
+            )
+            assert win.lbl_update_status.text() == "已是最新版本 v1.0.0"
+
+            win._on_update_checked(new_res, manual=True)
+            assert win.lbl_update_status.text() == "发现新版本 v1.0.1"
+            assert not win.update_banner.isHidden()
+
+            win._on_update_checked(
+                UpdateCheckResult(ok=False, current_version="1.0.0", error="timeout"),
+                manual=True,
+            )
+            assert win.lbl_update_status.text() == "当前无法连接 GitHub，请稍后重试"
+
+            # 5) 验证手动触发后台线程走 mock check_for_updates，绝不触发真实网络
+            called = []
+            monkeypatch.setattr(
+                win_mod,
+                "check_for_updates",
+                lambda cur: (
+                    called.append(cur),
+                    UpdateCheckResult(ok=True, current_version=cur, latest_version=f"v{cur}", has_update=False, source="api"),
+                )[1],
+            )
+            assert win.start_update_check(manual=True) is True
+            # 等待极短后台 mock 线程回调信号并处理事件
+            import time
+
+            for _ in range(40):
+                app.processEvents()
+                if not win._update_checking:
+                    break
+                time.sleep(0.01)
+            assert called == ["1.0.0"]
+            assert win.lbl_update_status.text() == "已是最新版本 v1.0.0"
+        finally:
+            win.close()
+            app.processEvents()

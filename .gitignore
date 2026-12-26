@@ -1,0 +1,22 @@
+# local environments and caches
+.venv/
+.tmp/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# runtime data & external map packs (never commit)
+data/
+Gucia-Library-*.zip
+Gucia-Library-Web/
+site/
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

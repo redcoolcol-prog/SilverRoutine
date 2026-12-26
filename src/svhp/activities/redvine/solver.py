@@ -1,0 +1,1196 @@
+"""「红藤秘弈」毫秒级算牌、弃牌期望决策与商店购买参谋。"""
+
+from __future__ import annotations
+
+import itertools
+import math
+import random
+import re
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+
+from svhp.activities.redvine.rules import (
+    HAND_FREQUENCY_WEIGHT,
+    HAND_TYPE_NAMES_ZH,
+    Card,
+    DeckTracker,
+    InformantEffect,
+    ScoreBreakdown,
+    ShopOffer,
+    TableState,
+    _HAND_KEYWORDS,
+    classify_shop_offer_kind,
+    parse_informant_effect,
+    rank_label,
+    score_hand,
+    score_owned_informant,
+)
+
+# 浮窗与状态栏推荐牌显示风格：牌序+花色点数 / 仅花色点数 / 仅简洁点数(Q A J) / 仅槽位牌序
+ADVISOR_DISPLAY_MODES: tuple[str, ...] = ("both", "card", "rank", "slot")
+
+
+@dataclass(frozen=True)
+class PlayCandidate:
+    """一组可打出的手牌候选及其得分估算。"""
+
+    indices: tuple[int, ...]
+    cards: tuple[Card, ...]
+    breakdown: ScoreBreakdown
+
+    @property
+    def slots_1based(self) -> tuple[int, ...]:
+        return tuple(i + 1 for i in self.indices)
+
+
+@dataclass(frozen=True)
+class ActionRecommendation:
+    """单次手牌决策推荐输出。"""
+
+    action: str  # "play" | "discard" | "wait"
+    indices: tuple[int, ...]  # 0-indexed 待选牌槽位
+    cards: tuple[Card, ...]
+    hand_type: str
+    hand_name: str
+    estimated_score: int
+    reason: str
+    win_now: bool = False
+    discard_draw_prob: float = 0.0
+    expected_after_discard: float = 0.0
+    alternatives: tuple[PlayCandidate, ...] = ()
+
+    @property
+    def slots(self) -> tuple[int, ...]:
+        """1-indexed 槽位序号（自左向右），便于浮窗阅读。"""
+        return tuple(i + 1 for i in self.indices)
+
+    def format_targets(self, display_mode: str = "both") -> str:
+        """按用户偏好格式化推荐出牌/弃牌目标（支持牌序、花色点数、简洁点数 Q A J 或组合）。"""
+        slots_str = f"[{','.join(str(s) for s in self.slots)}]" if self.slots else ""
+        cards_str = " ".join(c.label for c in self.cards)
+        ranks_str = " ".join("混沌" if c.is_stone else rank_label(c.rank) for c in self.cards)
+        mode = display_mode if display_mode in ADVISOR_DISPLAY_MODES else "both"
+        if mode == "slot":
+            return slots_str or cards_str
+        if mode == "card":
+            return cards_str or slots_str
+        if mode == "rank":
+            return ranks_str or slots_str
+        # "both": 牌序 + 具体花色点数
+        if slots_str and cards_str:
+            return f"{slots_str} {cards_str}"
+        return slots_str or cards_str
+
+    def summary_text(self, display_mode: str = "both") -> str:
+        target = self.format_targets(display_mode)
+        if self.action == "play":
+            tag = "斩杀出牌" if self.win_now else "推荐出牌"
+            return f"{tag} {target} · {self.hand_name} 预计 {self.estimated_score} 分"
+        if self.action == "discard":
+            prob_pct = int(round(self.discard_draw_prob * 100))
+            return f"推荐弃牌 {target} · {self.hand_name} (成牌率 {prob_pct}%)"
+        return self.reason
+
+
+@dataclass(frozen=True)
+class ScoredOffer:
+    """单个商店商品的性价比评估结果。"""
+
+    offer: ShopOffer
+    score: float
+    value_per_clue: float
+    reason: str
+    recommended: bool
+
+
+@dataclass(frozen=True)
+class ShopRecommendation:
+    """商店购买策略输出。"""
+
+    buy_order: tuple[ShopOffer, ...]
+    scored_offers: tuple[ScoredOffer, ...]
+    keep_reserve: int
+    expected_interest: int
+    should_reroll: bool
+    reason: str
+
+
+def _best_play_from_hand(
+    hand: Sequence[Card],
+    state: TableState,
+    informants: Sequence[InformantEffect] | None = None,
+    *,
+    top_k: int = 3,
+    hold_indices: set[int] | None = None,
+    prefer_play_indices: set[int] | None = None,
+) -> tuple[PlayCandidate | None, list[PlayCandidate]]:
+    """枚举手牌 1~5 张全部组合，结合留手触发倍率（如蛰伏 ×1.5）与火漆强化优先级返回最优与前 K 名候选。"""
+    n = len(hand)
+    if n == 0:
+        return None, []
+    max_k = min(5, n)
+    hold_set = hold_indices or set()
+    pref_set = prefer_play_indices or set()
+    best: PlayCandidate | None = None
+    best_key: tuple[int, int, int, int] | None = None
+    top: list[tuple[tuple[int, int, int, int], PlayCandidate]] = []
+    for k in range(1, max_k + 1):
+        for idxs in itertools.combinations(range(n), k):
+            cards = tuple(hand[i] for i in idxs)
+            bd = score_hand(cards, state, informants=informants)
+            idx_set = set(idxs)
+            # 留在手牌中未打出的蛰伏/留手倍率牌（每留 1 张给 ×1.5 加权）
+            kept_mult = 1.0
+            for j in range(n):
+                if j in idx_set:
+                    continue
+                hm = hand[j].hold_mult if hand[j].hold_mult > 1.0 else (1.5 if j in hold_set else 1.0)
+                kept_mult *= hm
+            eff_score = int(round(bd.total_score * kept_mult))
+            pref_hit = sum(1 for i in idxs if i in pref_set)
+            # 同分/相近分时优先打出刚贴过打出强化火漆的牌，且不浪费多余好牌
+            key = (eff_score, pref_hit, -len(cards), sum(c.chip_value for c in cards))
+            cand = PlayCandidate(indices=idxs, cards=cards, breakdown=bd)
+            if best_key is None or key > best_key:
+                best_key = key
+                best = cand
+            top.append((key, cand))
+    top.sort(key=lambda item: item[0], reverse=True)
+    return best, [c for _, c in top[: max(1, int(top_k))]]
+
+
+def _cand_sort_key(cand: PlayCandidate) -> tuple[int, int, int]:
+    """同分优先选择牌数更少（省好牌）或核心牌更大的出法。"""
+    return (
+        int(cand.breakdown.total_score),
+        -len(cand.cards),
+        sum(c.rank for c in cand.cards),
+    )
+
+
+def _hypergeom_at_least(pop: int, successes: int, draws: int, need: int) -> float:
+    """计算超几何分布 P(X >= need)，用于冲同花/四条/葫芦精准成牌概率。"""
+    if need <= 0:
+        return 1.0
+    if draws < need or successes < need or pop < draws:
+        return 0.0
+    total = math.comb(pop, draws)
+    if total <= 0:
+        return 0.0
+    prob = 0.0
+    max_x = min(draws, successes)
+    for x in range(need, max_x + 1):
+        if pop - successes >= draws - x:
+            prob += math.comb(successes, x) * math.comb(pop - successes, draws - x)
+    return prob / total
+
+
+def _quick_eval_score(cards: Sequence[Card], state: TableState, informants: Sequence[InformantEffect] | None) -> int:
+    """在弃牌模拟时快速评估一组手牌的最高成牌得分（正确剥离并附带无面混沌牌 +50 传闻，绝不把混沌牌错当常规牌凑同花）。"""
+    if not cards:
+        return 0
+    regular = [c for c in cards if not c.is_stone]
+    stones = tuple(c for c in cards if c.is_stone)
+    if not regular:
+        return score_hand(stones[:5], state, informants=informants).total_score
+
+    # 加速策略：先检查同花、顺子、葫芦/四条/三条/两对/成对的代表性常规子集
+    candidates: list[tuple[Card, ...]] = []
+    # 同花/同花顺/同花葫芦/同花五条候选
+    by_suit: dict[str, list[Card]] = {}
+    for c in regular:
+        by_suit.setdefault(c.suit, []).append(c)
+    for grp in by_suit.values():
+        if len(grp) >= 5:
+            candidates.append(tuple(sorted(grp, key=lambda x: x.rank, reverse=True)[:5]))
+            # 同花组内检查同花五条 / 同花葫芦 / 同花顺
+            g_by_rank: dict[int, list[Card]] = {}
+            for c in grp:
+                g_by_rank.setdefault(c.rank, []).append(c)
+            g_groups = sorted(g_by_rank.values(), key=lambda g: (len(g), g[0].rank), reverse=True)
+            if len(g_groups[0]) >= 5:
+                candidates.append(tuple(g_groups[0][:5]))
+            if len(g_groups) >= 2 and len(g_groups[0]) >= 3 and len(g_groups[1]) >= 2:
+                candidates.append(tuple(g_groups[0][:3] + g_groups[1][:2]))
+            g_uniq = {c.rank: c for c in grp}
+            g_ranks = sorted(g_uniq)
+            if len(g_ranks) >= 5:
+                for i in range(len(g_ranks) - 4):
+                    w5 = g_ranks[i : i + 5]
+                    if w5[-1] - w5[0] == 4:
+                        candidates.append(tuple(g_uniq[r] for r in w5))
+                if {14, 2, 3, 4, 5}.issubset(g_uniq):
+                    candidates.append(tuple(g_uniq[r] for r in (2, 3, 4, 5, 14)))
+    # 同点组合（五条/四条/三二互补/三条/两对/成对/单牌）
+    by_rank: dict[int, list[Card]] = {}
+    for c in regular:
+        by_rank.setdefault(c.rank, []).append(c)
+    rank_groups = sorted(by_rank.values(), key=lambda g: (len(g), g[0].rank), reverse=True)
+    if rank_groups:
+        top1 = rank_groups[0]
+        if len(top1) >= 5:
+            candidates.append(tuple(top1[:5]))
+        if len(top1) >= 4:
+            candidates.append(tuple(top1[:4]))
+        if len(rank_groups) >= 2 and len(top1) >= 3 and len(rank_groups[1]) >= 2:
+            candidates.append(tuple(top1[:3] + rank_groups[1][:2]))
+        if len(top1) >= 3:
+            candidates.append(tuple(top1[:3]))
+        if len(rank_groups) >= 2 and len(top1) >= 2 and len(rank_groups[1]) >= 2:
+            candidates.append(tuple(top1[:2] + rank_groups[1][:2]))
+        if len(top1) >= 2:
+            candidates.append(tuple(top1[:2]))
+        candidates.append((max(regular, key=lambda x: x.rank),))
+    # 顺子候选
+    unique_by_rank: dict[int, Card] = {}
+    for c in regular:
+        if c.rank not in unique_by_rank:
+            unique_by_rank[c.rank] = c
+    uniq_ranks = sorted(unique_by_rank)
+    if len(uniq_ranks) >= 5:
+        for i in range(len(uniq_ranks) - 4):
+            window = uniq_ranks[i : i + 5]
+            if window[-1] - window[0] == 4:
+                candidates.append(tuple(unique_by_rank[r] for r in window))
+        if {14, 2, 3, 4, 5}.issubset(unique_by_rank):
+            candidates.append(tuple(unique_by_rank[r] for r in (2, 3, 4, 5, 14)))
+
+    best_score = 0
+    for combo in candidates:
+        full_combo = combo + stones[: 5 - len(combo)] if (stones and len(combo) < 5) else combo
+        sc = score_hand(full_combo, state, informants=informants).total_score
+        if sc > best_score:
+            best_score = sc
+    return best_score
+
+
+def _evaluate_discard_options(
+    hand: Sequence[Card],
+    remaining_deck: Sequence[Card],
+    state: TableState,
+    informants: Sequence[InformantEffect] | None,
+    *,
+    samples: int = 36,
+    protected_indices: set[int] | None = None,
+) -> tuple[tuple[int, ...], str, float, float] | None:
+    """生成高价值弃牌骨架并结合剩余牌库计算期望得分与成牌率（自动避开刚贴过火漆强化与混沌增强牌）。
+
+    返回 (弃牌下标, 目标方向中文名, 成牌率, 预期弃牌后得分)。
+    """
+    n = len(hand)
+    if n < 2 or not remaining_deck:
+        return None
+
+    protected = set(protected_indices or ())
+    # 混沌/石刻增强牌与留手强化牌默认不作为垃圾弃掉
+    for i, c in enumerate(hand):
+        if c.is_stone or c.hold_mult > 1.0:
+            protected.add(i)
+
+    def _filter_disc(raw_idxs: Sequence[int]) -> tuple[int, ...]:
+        filtered = [i for i in raw_idxs if i not in protected]
+        return tuple(sorted(filtered[:5]))
+
+    plans: list[tuple[tuple[int, ...], str, float]] = []
+    pop = len(remaining_deck)
+    suit_rem = Counter(c.suit for c in remaining_deck)
+    rank_rem = Counter(c.rank for c in remaining_deck)
+
+    # 1) 冲同花：仅在 3~4 张常规同花尚未成型（need > 0）时弃杂牌冲 5 张同花
+    suit_idxs: dict[str, list[int]] = {}
+    for i, c in enumerate(hand):
+        if c.is_stone:
+            continue
+        suit_idxs.setdefault(c.suit, []).append(i)
+    for suit, keep in suit_idxs.items():
+        if 3 <= len(keep) <= 4 and len(keep) < n:
+            need = 5 - len(keep)
+            disc = _filter_disc([i for i in range(n) if i not in keep])
+            if disc:
+                prob = _hypergeom_at_least(pop, suit_rem.get(suit, 0), len(disc), need)
+                plans.append((disc, "冲同花", prob))
+
+    # 2) 冲顺子：找出窗口 [start, start+4] 内命中 >= 3 个不同点数的骨架
+    best_straight_keep: tuple[list[int], int, set[int]] | None = None
+    windows = [set(range(start, start + 5)) for start in range(2, 11)] + [{14, 2, 3, 4, 5}]
+    for win in windows:
+        used_r: set[int] = set()
+        keep: list[int] = []
+        for i, c in enumerate(hand):
+            if c.is_stone:
+                continue
+            if c.rank in win and c.rank not in used_r:
+                used_r.add(c.rank)
+                keep.append(i)
+        if len(used_r) >= 3:
+            missing = win - used_r
+            if best_straight_keep is None or len(used_r) > len(best_straight_keep[0]):
+                best_straight_keep = (keep, len(missing), missing)
+    if best_straight_keep is not None:
+        keep, need, missing = best_straight_keep
+        disc = _filter_disc([i for i in range(n) if i not in keep])
+        if disc and need > 0:
+            outs = sum(rank_rem.get(r, 0) for r in missing)
+            prob = _hypergeom_at_least(pop, outs, len(disc), need)
+            if need >= 2:
+                prob *= 0.45
+            plans.append((disc, "冲顺子", prob))
+
+    # 3) 冲三二互补（葫芦）/四条/三条：精确区分「两对冲葫芦」「三条冲葫芦/四条」「一对冲三条/两对」
+    rank_idxs: dict[int, list[int]] = {}
+    for i, c in enumerate(hand):
+        if c.is_stone:
+            continue
+        rank_idxs.setdefault(c.rank, []).append(i)
+    pair_groups = sorted(
+        (idxs for idxs in rank_idxs.values() if len(idxs) >= 2),
+        key=lambda g: (len(g), hand[g[0]].rank),
+        reverse=True,
+    )
+    if pair_groups:
+        top_two = pair_groups[:2]
+        keep_set: set[int] = set()
+        for grp in top_two:
+            keep_set.update(grp)
+        disc_candidates = _filter_disc(
+            sorted((i for i in range(n) if i not in keep_set), key=lambda i: hand[i].rank)
+        )
+        if disc_candidates:
+            if len(top_two) >= 2 and len(top_two[0]) == 2 and len(top_two[1]) == 2:
+                outs = rank_rem.get(hand[top_two[0][0]].rank, 0) + rank_rem.get(hand[top_two[1][0]].rank, 0)
+                prob = _hypergeom_at_least(pop, outs, len(disc_candidates), 1)
+                plans.append((disc_candidates, "冲三二互补", prob))
+            else:
+                max_len = len(top_two[0])
+                main_rank = hand[top_two[0][0]].rank
+                outs = rank_rem.get(main_rank, 0)
+                prob = _hypergeom_at_least(pop, outs, len(disc_candidates), 1)
+                label = "冲四条/三二互补" if max_len >= 3 else "冲三二互补/三条"
+                plans.append((disc_candidates, label, prob))
+
+    # 4) 兜底：保留最高的 1~2 张常规牌（且避开强化保护牌），尽量多换低牌凑大牌
+    sorted_by_rank = sorted((i for i in range(n) if not hand[i].is_stone), key=lambda i: hand[i].rank, reverse=True)
+    keep_n = max(1, min(2 if n >= 6 else 3, max(1, len(sorted_by_rank) - 1)))
+    keep_top = set(sorted_by_rank[:keep_n])
+    disc_low = _filter_disc([i for i in range(n) if i not in keep_top])
+    if disc_low:
+        plans.append((disc_low, "换牌凑大牌", 0.38))
+
+    if not plans:
+        return None
+
+    # 去重弃牌集合（保留成牌率最高的描述）
+    dedup: dict[tuple[int, ...], tuple[str, float]] = {}
+    for disc, label, prob in plans:
+        prev = dedup.get(disc)
+        if prev is None or prob > prev[1]:
+            dedup[disc] = (label, prob)
+
+    rng = random.Random(20261224 + len(remaining_deck) * 17 + sum(c.rank for c in hand))
+    best_plan: tuple[tuple[int, ...], str, float, float] | None = None
+    sample_n = max(12, int(samples))
+
+    for disc, (label, prob) in dedup.items():
+        kept = [hand[i] for i in range(n) if i not in disc]
+        draw_k = min(len(disc), pop)
+        total_score = 0.0
+        for _ in range(sample_n):
+            drawn = rng.sample(list(remaining_deck), draw_k)
+            sim_hand = kept + drawn
+            total_score += _quick_eval_score(sim_hand, state, informants)
+        exp_score = total_score / sample_n
+        if best_plan is None or exp_score > best_plan[3]:
+            best_plan = (disc, label, prob, exp_score)
+
+    return best_plan
+
+
+def _straight_skeleton_indices(hand: Sequence[Card], allowed_idxs: Sequence[int]) -> set[int]:
+    """找出候选下标中构成 4 连两头顺（如 10-9-8-7，两头 8 张 outs）的强顺子听牌骨架，垫牌时严禁拆毁。"""
+    if len(allowed_idxs) < 4:
+        return set()
+    by_rank: dict[int, int] = {}
+    for i in allowed_idxs:
+        r = hand[i].rank
+        if r not in by_rank:
+            by_rank[r] = i
+    # 仅保护严格连续的 4 张高价值两头顺（如 3-4-5-6 .. J-Q-K-A），卡张低散牌不死保
+    best: set[int] = set()
+    for start in range(2, 12):
+        seq = (start, start + 1, start + 2, start + 3)
+        if all(r in by_rank for r in seq):
+            best = {by_rank[r] for r in seq}
+    return best
+
+
+def _pad_weak_play_with_junk(
+    hand: Sequence[Card],
+    base_play: PlayCandidate,
+    state: TableState,
+    informants: Sequence[InformantEffect] | None = None,
+    *,
+    protected_indices: set[int] | None = None,
+) -> PlayCandidate:
+    """被迫打单牌/一对且还剩 >=2 次出牌、且当前分明显不足以过关时，附带垫出无用低牌换牌。
+
+    严格约束：
+    - 绝不降低本手得分；
+    - 绝不拆掉手里已有 >=3 张同花骨架、4 连两头顺骨架、对子/三条，以及火漆强化/留手牌；
+    - 若剩余出牌靠正常高牌即可打够目标分，不画蛇添足乱垫牌；
+    - 仅垫出绝对无用的低点废牌。
+    """
+    if len(base_play.indices) >= 5 or base_play.breakdown.hand_type not in ("high_card", "one_pair"):
+        return base_play
+    # 若当前目标缺口不大（连打当前牌型即可轻松过关），无需冒险垫牌
+    if state.score_gap > 0 and base_play.breakdown.total_score * max(1, state.plays_left) >= state.score_gap * 1.15:
+        return base_play
+
+    base_set = set(base_play.indices)
+    prot_set = set(protected_indices or ())
+    # 保护剩余手牌中的全部潜在成牌骨架（>=3 张同花、>=2 张对子/三条、4 连两头顺听牌、留手/强化牌）
+    rem_idxs = [i for i in range(len(hand)) if i not in base_set]
+    suit_cnt = Counter(hand[i].suit for i in rem_idxs if not hand[i].is_stone)
+    rank_cnt = Counter(hand[i].rank for i in rem_idxs if not hand[i].is_stone)
+    protected_suits = {s for s, cnt in suit_cnt.items() if cnt >= 3}
+    protected_ranks = {r for r, cnt in rank_cnt.items() if cnt >= 2}
+    protected_straight = _straight_skeleton_indices(hand, [i for i in rem_idxs if not hand[i].is_stone])
+
+    junk = [
+        i
+        for i in rem_idxs
+        if i not in prot_set
+        and not hand[i].is_stone
+        and hand[i].hold_mult <= 1.0
+        and hand[i].suit not in protected_suits
+        and hand[i].rank not in protected_ranks
+        and i not in protected_straight
+    ]
+    junk.sort(key=lambda i: hand[i].rank)
+
+    need = min(5 - len(base_play.indices), len(junk))
+    if need <= 0:
+        return base_play
+
+    picked = list(base_play.indices)
+    base_score = base_play.breakdown.total_score
+    for idx in junk[:need]:
+        trial_idxs = tuple(sorted(picked + [idx]))
+        trial_cards = tuple(hand[i] for i in trial_idxs)
+        trial_bd = score_hand(trial_cards, state, informants=informants)
+        if trial_bd.total_score >= base_score:
+            picked = list(trial_idxs)
+            base_score = trial_bd.total_score
+
+    final_idxs = tuple(sorted(picked))
+    if final_idxs == base_play.indices:
+        return base_play
+    final_cards = tuple(hand[i] for i in final_idxs)
+    final_bd = score_hand(final_cards, state, informants=informants)
+    return PlayCandidate(indices=final_idxs, cards=final_cards, breakdown=final_bd)
+
+
+def recommend_action(
+    hand: Sequence[Card],
+    deck_tracker: DeckTracker | None = None,
+    state: TableState | None = None,
+    *,
+    informants: Sequence[InformantEffect] | None = None,
+    discard_gain_ratio: float = 1.25,
+    protected_discard_keys: set[tuple[int, str]] | None = None,
+    hold_keys: set[tuple[int, str]] | None = None,
+) -> ActionRecommendation:
+    """结合精算得分、火漆强化/留手保护与 52 张记牌器剩余牌库分布，给出最优出牌或弃牌建议。"""
+    st = state or TableState()
+    if not hand:
+        return ActionRecommendation(
+            action="wait",
+            indices=(),
+            cards=(),
+            hand_type="high_card",
+            hand_name="无手牌",
+            estimated_score=0,
+            reason="当前未识别到手牌，等待发牌或校准区域",
+        )
+
+    hold_key_set = set(hold_keys or ())
+    prot_key_set = set(protected_discard_keys or ())
+    hold_idxs = {i for i, c in enumerate(hand) if c.key in hold_key_set or c.hold_mult > 1.0}
+    pref_play_idxs = {i for i, c in enumerate(hand) if c.key in prot_key_set and i not in hold_idxs}
+    no_discard_idxs = hold_idxs | pref_play_idxs
+
+    best_play, top_plays = _best_play_from_hand(
+        hand,
+        st,
+        informants,
+        top_k=3,
+        hold_indices=hold_idxs,
+        prefer_play_indices=pref_play_idxs,
+    )
+    assert best_play is not None
+    bd = best_play.breakdown
+    gap = st.score_gap
+    alts = tuple(top_plays)
+
+    if st.plays_left <= 0:
+        return ActionRecommendation(
+            action="wait",
+            indices=(),
+            cards=(),
+            hand_type=bd.hand_type,
+            hand_name=bd.hand_name,
+            estimated_score=bd.total_score,
+            reason="当前剩余出牌次数为 0，等待回合结算",
+            alternatives=alts,
+        )
+
+    # 一击斩杀：直接推荐最优出牌，绝不浪费弃牌
+    if gap > 0 and bd.total_score >= gap:
+        return ActionRecommendation(
+            action="play",
+            indices=best_play.indices,
+            cards=best_play.cards,
+            hand_type=bd.hand_type,
+            hand_name=bd.hand_name,
+            estimated_score=bd.total_score,
+            reason=f"一击斩杀！预计 {bd.total_score} ≥ 差额 {gap}",
+            win_now=True,
+            alternatives=alts,
+        )
+
+    # 无剩余弃牌次数时：直接打出最高分（若还剩多次出牌且仅单牌/一对，顺带垫出无用低牌换牌）
+    if st.discards_left <= 0:
+        play_cand = (
+            _pad_weak_play_with_junk(hand, best_play, st, informants, protected_indices=no_discard_idxs)
+            if st.plays_left >= 2
+            else best_play
+        )
+        extra = len(play_cand.indices) - len(best_play.indices)
+        why = (
+            f"无剩余弃牌次数，打出{play_cand.breakdown.hand_name}并顺带垫掉 {extra} 张低牌换牌"
+            if extra > 0
+            else "无剩余弃牌次数，打出最高分"
+        )
+        return ActionRecommendation(
+            action="play",
+            indices=play_cand.indices,
+            cards=play_cand.cards,
+            hand_type=play_cand.breakdown.hand_type,
+            hand_name=play_cand.breakdown.hand_name,
+            estimated_score=play_cand.breakdown.total_score,
+            reason=why,
+            alternatives=alts,
+        )
+
+    # 构建记牌器剩余牌库视图
+    tracker = deck_tracker or DeckTracker()
+    tracker.observe_hand(hand)
+    rem_deck = tracker.remaining_cards()
+
+    # 若当前手牌已成型顶级大牌型：
+    # - 四条/同花顺及以上直接出牌；
+    # - 三二互补/同花/顺子：当其得分足以支撑本关均需分（>= 0.75×均需）时直接稳健出牌省弃牌；
+    #   若因并非本局主攻流派而得分远低于均需分（如主攻 4500 分同花流时凑巧摸到 320 分 1 级顺子），
+    #   允许继续评估弃牌——一旦弃牌冲主攻核弹流派期望分高出 1.45 倍以上，果断弃杂牌冲主攻大牌！
+    needed_per_play = gap / max(1, st.plays_left) if gap > 0 else 0.0
+    if bd.hand_type in ("flush_five", "flush_house", "five_of_a_kind", "straight_flush", "four_of_a_kind"):
+        return ActionRecommendation(
+            action="play",
+            indices=best_play.indices,
+            cards=best_play.cards,
+            hand_type=bd.hand_type,
+            hand_name=bd.hand_name,
+            estimated_score=bd.total_score,
+            reason=f"已成{bd.hand_name}（预计 {bd.total_score} 分），直接出牌拿高分并省弃牌",
+            alternatives=alts,
+        )
+    if bd.hand_type in ("full_house", "flush", "straight") and (gap <= 0 or bd.total_score >= needed_per_play * 0.75):
+        return ActionRecommendation(
+            action="play",
+            indices=best_play.indices,
+            cards=best_play.cards,
+            hand_type=bd.hand_type,
+            hand_name=bd.hand_name,
+            estimated_score=bd.total_score,
+            reason=f"已成{bd.hand_name}（预计 {bd.total_score} 分），直接出牌拿高分并省弃牌",
+            alternatives=alts,
+        )
+
+    # 04 边沁专属机制：回合结束剩余出牌/弃牌直接换秘密线索且无利息；
+    # 若当前任意牌型已足额达到本关均需分（>= 1.05×均需）且至少还能稳出 2 手，优先直接出牌省弃牌赚线索！
+    if st.character_index == 4 and gap > 0 and bd.total_score >= needed_per_play * 1.05:
+        return ActionRecommendation(
+            action="play",
+            indices=best_play.indices,
+            cards=best_play.cards,
+            hand_type=bd.hand_type,
+            hand_name=bd.hand_name,
+            estimated_score=bd.total_score,
+            reason=f"边沁机制省弃牌赚线索：当前{bd.hand_name}预计 {bd.total_score} 分 ≥ 均需 {int(needed_per_play)}，直接出牌",
+            alternatives=alts,
+        )
+
+    disc_eval = _evaluate_discard_options(hand, rem_deck, st, informants, protected_indices=no_discard_idxs)
+    if disc_eval is not None:
+        disc_idxs, disc_label, prob, exp_after = disc_eval
+        # 若当前已成三二互补/同花/顺子但得分严重偏低，仅在冲主攻流派期望显著更高（>=1.45x 且成牌率 >=30%）时才弃牌拆改
+        if bd.hand_type in ("full_house", "flush", "straight") and not (exp_after >= bd.total_score * 1.45 and prob >= 0.30):
+            return ActionRecommendation(
+                action="play",
+                indices=best_play.indices,
+                cards=best_play.cards,
+                hand_type=bd.hand_type,
+                hand_name=bd.hand_name,
+                estimated_score=bd.total_score,
+                reason=f"已成{bd.hand_name}（预计 {bd.total_score} 分），直接出牌拿高分并省弃牌",
+                alternatives=alts,
+            )
+        # 1) 最后 1 次出牌且当前手牌打不穿目标分：只要还有免费弃牌，拼大牌翻盘（绝不打烂牌自杀）
+        last_chance_draw = st.plays_left == 1 and gap > 0 and bd.total_score < gap and (exp_after > bd.total_score or bd.hand_type in ("high_card", "one_pair"))
+        # 2) 仅剩垃圾单牌且明显低于均需分：坚决弃掉杂牌换牌，绝不白白浪费出牌次数打 1 张单牌
+        weak_high_card = bd.hand_type == "high_card" and gap > 0 and bd.total_score < needed_per_play
+        # 3) 常规期望显著提升或追分压力大
+        strong_ev = exp_after >= bd.total_score * discard_gain_ratio and prob >= 0.25
+        urgent_draw = bd.total_score < needed_per_play * 0.85 and exp_after > bd.total_score * 1.08 and prob >= 0.22
+        if last_chance_draw or weak_high_card or strong_ev or urgent_draw:
+            disc_cards = tuple(hand[i] for i in disc_idxs)
+            if last_chance_draw:
+                reason = f"仅剩 1 次出牌且当前 {bd.total_score} < 差额 {gap}，利用免费弃牌{disc_label}拼翻盘"
+            elif weak_high_card:
+                reason = f"当前仅单牌 {bd.total_score} 分（均需 {int(needed_per_play)}），优先弃牌{disc_label}"
+            else:
+                reason = f"{disc_label}成牌率 {int(round(prob * 100))}%，预期 {int(round(exp_after))} 分 > 当前 {bd.total_score} 分"
+            return ActionRecommendation(
+                action="discard",
+                indices=disc_idxs,
+                cards=disc_cards,
+                hand_type=bd.hand_type,
+                hand_name=disc_label,
+                estimated_score=int(round(exp_after)),
+                reason=reason,
+                discard_draw_prob=prob,
+                expected_after_discard=exp_after,
+                alternatives=alts,
+            )
+
+    play_cand = (
+        _pad_weak_play_with_junk(hand, best_play, st, informants, protected_indices=no_discard_idxs)
+        if st.plays_left >= 2
+        else best_play
+    )
+    return ActionRecommendation(
+        action="play",
+        indices=play_cand.indices,
+        cards=play_cand.cards,
+        hand_type=play_cand.breakdown.hand_type,
+        hand_name=play_cand.breakdown.hand_name,
+        estimated_score=play_cand.breakdown.total_score,
+        reason=f"综合收益最优，打出{play_cand.breakdown.hand_name}预计 {play_cand.breakdown.total_score} 分",
+        alternatives=alts,
+    )
+
+
+def _interest_for_clues(clues: int) -> int:
+    """计算当前线索可获得的额外利息（每 5 线索 +1，25 吃满 5 利息）。"""
+    return min(5, max(0, int(clues)) // 5)
+
+
+def _score_single_offer(
+    offer: ShopOffer,
+    state: TableState,
+    *,
+    keep_interest: bool = True,
+    budget: int | None = None,
+) -> tuple[float, str]:
+    """按 T0→T4 通用词条语义体系评估商店单张商品卡价值（零第三方名称库依赖，全面覆盖乘算/规则破壁/成长/汽水/火漆）。"""
+    if offer.sold_out:
+        return 0.0, "已售罄"
+    effective_clues = state.clues if budget is None else max(0, int(budget))
+    kind = offer.kind if offer.kind != "unknown" else classify_shop_offer_kind(offer.name, offer.text)
+    combo = f"{offer.name} {offer.text}"
+    norm = combo.replace("×", "x").replace("✕", "x").replace("X", "x").replace("*", "x").replace(" ", "")
+    score = 0.0
+    reasons: list[str] = []
+
+    if kind == "informant":
+        eff = parse_informant_effect(offer.name, offer.text)
+        if state.informants_used >= state.informants_cap:
+            return 1.5, f"知情者槽位已满({state.informants_used}/{state.informants_cap})"
+
+        # T0 核心特征：独立乘算 / 成长叠加乘算 / 重触发 / 规则破壁
+        is_xmult_scaling = bool(re.search(r"获得x\d|x0\.\d|xk可信度|每[^\s]{1,12}x\d", norm))
+        is_retrigger = any(kw in norm for kw in ("额外触发", "再次触发", "重新触发", "复制"))
+        is_rule_breaker = any(
+            kw in norm
+            for kw in ("4张传闻组成", "视作同花色", "相隔一个点数", "都会被计分", "视为人物")
+        )
+        # T1 核心特征：永久成长加算 / 自动升牌型 / 前中期经济与扩容
+        is_scaling = any(
+            kw in norm
+            for kw in ("这名知情者获得", "等级总和", "比完整牌组少", "每回合", "每次打出", "每弃", "每摧毁", "每删除", "每饮用", "永久", "叠加", "成长", "提升打出的", "随机印记")
+        )
+        is_econ = any(kw in norm for kw in ("线索", "出牌次数", "弃牌次数", "手牌上限"))
+
+        if eff.mult_cred > 1.0:
+            # 独立乘算（如 ×3 / ×7 / ×8）：T0 绝对最高优先
+            bonus = min(55.0, 26.0 + (eff.mult_cred - 1.0) * 14.0)
+            score += bonus
+            reasons.append(f"T0乘算x{eff.mult_cred:g}")
+        elif is_xmult_scaling:
+            score += 30.0
+            reasons.append("T0成长乘算")
+        if is_retrigger:
+            score += 26.0
+            reasons.append("T0重触发")
+        if is_rule_breaker:
+            score += 26.0
+            reasons.append("T0规则破壁")
+
+        if eff.add_cred > 0:
+            bonus = eff.add_cred * (1.3 if eff.trigger_scope == "per_card" else 0.9)
+            score += min(15.0, bonus)
+            reasons.append(f"+{eff.add_cred:g}可信度")
+        if eff.add_rumor > 0:
+            bonus = eff.add_rumor * (0.20 if eff.trigger_scope == "per_card" else 0.14)
+            score += min(10.0, bonus)
+            reasons.append(f"+{eff.add_rumor}传闻")
+        if is_scaling and not is_xmult_scaling:
+            score += 14.0 if state.round_index <= 10 else 9.0
+            reasons.append("T1成长/引擎")
+        if is_econ:
+            if state.round_index <= 8:
+                score += 13.0
+                reasons.append("T1前期经济/扩容")
+            else:
+                score += 4.0
+                reasons.append("后期经济降权")
+        if eff.required_hand is None and eff.required_suit is None and score > 0:
+            score += 2.5
+            reasons.append("泛用")
+        if score <= 0:
+            score = 5.0
+            reasons.append("知情者被动")
+
+        # 角色专属机制精准避坑与天选加权（03 劳伦无人物牌 / 06 库拉蒂仅月羽双花色）：
+        if state.character_index == 3 and (
+            eff.face_only or (eff.required_ranks and all(r in (11, 12, 13) for r in eff.required_ranks))
+        ):
+            return 2.0, "03劳伦牌库无人物牌(J/Q/K)，此知情者失效避坑"
+        if state.character_index == 6:
+            if eff.required_suit in ("star", "rose"):
+                return 2.0, "06库拉蒂牌库仅有月亮与羽毛，雪花/蔷薇专属知情者避坑"
+            if eff.required_hand == "flush" or eff.required_suit in ("moon", "feather"):
+                score += 6.0
+                reasons.append("06库拉蒂双花色天选同花核心")
+
+        is_tier0_or_1 = eff.mult_cred > 1.0 or is_xmult_scaling or is_retrigger or is_rule_breaker or is_scaling or (is_econ and state.round_index <= 8)
+        is_fated = "宿命" in norm or "无法卖出" in norm
+        is_useful_starter = is_tier0_or_1 or eff.add_cred >= 4.0 or eff.add_rumor >= 40
+        # 宿命词条精细分级避坑：
+        # - 高难房间（02~06）商店自带大量「宿命」知情者，绝不能在 0 知情者空城计时一刀切全拒买导致 R5 空手暴毙！
+        # - 0 张知情者且为实用加分卡（+4可信度/+40传闻以上）或 1 张知情者遇到高实值过渡卡（+6可信度/+50传闻且>=5槽）：仅轻扣；
+        # - 其余弱宿命卡或已有 >=2 张战力后遇到的普通宿命卡：严厉扣 6 分，绝不锁死中后期槽位！
+        if is_fated and not is_tier0_or_1:
+            if state.informants_used == 0 and is_useful_starter:
+                score = max(1.0, score - 1.5)
+                reasons.append("0槽空城容忍实用宿命起步")
+            elif state.informants_used == 1 and state.informants_cap >= 5 and (eff.add_cred >= 6.0 or eff.add_rumor >= 50):
+                score = max(1.0, score - 2.0)
+                reasons.append("前期大槽容忍高实值宿命过渡")
+            else:
+                score = max(1.0, score - 6.0)
+                reasons.append("宿命弱卡避坑")
+
+        # 三段式经济与留槽大局观：
+        # 1) 前期存钱期 (R1~R2，有存款利息)：优先攒钱滚 5/10/15/20/25 利息；
+        #    仅在遇到 T0/T1 神卡，或手头宽裕 (>=12 线索如 01 红蔷薇开局) 且 0 槽时买 1 张实用起步卡；
+        #    手头紧 (<12 线索) 或已有 >=1 张知情者时，R1~R2 坚决不买平庸过渡卡！
+        # 2) 中期过渡期 (R3~R8)：适当买入可卖出的实用过渡知情者（优先非宿命，方便后期卖弱换强）稳住 R4~R8 战力；
+        #    若仍为 0 张知情者空城计，优先买下第 1 张保命（哪怕带宿命），绝不空手死在 R5！
+        # 3) 中后期换代期：剩 <=2 个活槽时拒买低效普通卡；若满槽在商店遇到更高权重神卡，则走「现卖现买」以旧换新！
+        save_slot_threshold = max(2, int(state.informants_cap) - 2)
+        in_early_save = state.round_index <= 2 and state.character_index != 4 and keep_interest
+        if state.informants_used >= save_slot_threshold and not is_tier0_or_1 and eff.add_cred < 8.0:
+            score = min(score, 4.0)
+            reasons.append("留槽等T0乘算")
+        elif in_early_save and not is_tier0_or_1 and (state.informants_used >= 1 or effective_clues < 12):
+            score = min(score, 4.0)
+            reasons.append("前期R1-R2存钱滚利息")
+        elif state.round_index <= 4 and state.informants_used >= 2 and not is_tier0_or_1 and eff.add_cred < 6.0 and eff.add_rumor < 50:
+            score = min(score, 4.2)
+            reasons.append("已有起步战力，前期省钱冲满息")
+        elif state.informants_used == 0 and (is_tier0_or_1 or eff.add_cred >= 3.0 or eff.add_rumor >= 25):
+            score += 3.5
+            reasons.append("0槽保命起步常驻战力")
+        elif state.informants_used == 1 and not is_fated and (is_tier0_or_1 or eff.add_cred >= 3.0 or eff.add_rumor >= 30):
+            score += 3.0
+            reasons.append("中期可卖过渡常驻战力")
+
+    elif kind == "drink":
+        score = 7.5
+        matched_htype: str | None = None
+        for kw, htype in _HAND_KEYWORDS:
+            if kw in combo:
+                matched_htype = htype
+                break
+        if matched_htype is not None:
+            w = HAND_FREQUENCY_WEIGHT.get(matched_htype, 1.0)
+            score *= w
+            inf_hands = {e.required_hand for e in state.informants if e.required_hand}
+            upgraded_hands = {
+                ht
+                for ht, lvl in state.hand_levels.items()
+                if lvl > 1 or state.hand_bonus_rumor.get(ht, 0) > 0 or state.hand_bonus_cred.get(ht, 0.0) > 0
+            }
+            # 困难/难抽牌型（四家族/四条、同花顺、五条、同花葫芦、同花五条、散证）：无对应知情者支撑时坚决拒买省钱！
+            hard_hands = {"four_of_a_kind", "straight_flush", "five_of_a_kind", "flush_house", "flush_five", "high_card"}
+            if matched_htype in hard_hands and matched_htype not in inf_hands:
+                score = min(score, 3.0)
+                reasons.append(f"冷门难抽牌型({HAND_TYPE_NAMES_ZH[matched_htype]})跳过省钱")
+            elif matched_htype in inf_hands:
+                score *= 1.65
+                reasons.append(f"契合知情者强化{HAND_TYPE_NAMES_ZH[matched_htype]}")
+            elif matched_htype in upgraded_hands:
+                score *= 1.35
+                reasons.append(f"主攻连升{HAND_TYPE_NAMES_ZH[matched_htype]}")
+            else:
+                reasons.append(f"强化常用{HAND_TYPE_NAMES_ZH[matched_htype]}")
+            if state.character_index == 6 and matched_htype == "flush":
+                score *= 1.45
+                reasons.append("06库拉蒂必出同花优先升级")
+        else:
+            reasons.append("拉格汽水升级")
+
+    elif kind == "wax":
+        if state.wax_used >= state.wax_cap:
+            return 1.0, f"火漆槽位已满({state.wax_used}/{state.wax_cap})"
+        is_clue_double = any(kw in norm for kw in ("线索数量加倍", "线索加倍", "线索翻倍", "溢流"))
+        # T1 必买火漆（12.5~15.0）：倍率强化 / 线索加倍 / 3 张永久染色
+        if any(kw in norm for kw in ("献身", "x2可信度", "愉悦", "取悦", "x1.5可信度", "蛰伏", "熄迹")):
+            score = 14.5
+            reasons.append("T1倍率强化火漆")
+        elif is_clue_double:
+            score = 14.0
+            reasons.append("T1线索翻倍火漆")
+        elif any(kw in norm for kw in ("转换为", "变为", "转化")) and any(kw in norm for kw in ("雪花", "羽毛", "蔷薇", "月牙", "花色", "玫瑰")):
+            score = 13.0
+            reasons.append("T1永久染色改牌库")
+        # T2 强力牌库/留手火漆（10.0~12.0）：删牌 / 复制 / 万能花色 / 留手加线索
+        elif any(kw in norm for kw in ("衰变", "摧毁", "销毁")):
+            score = 11.5
+            reasons.append("T2删牌精简牌库")
+        elif any(kw in norm for kw in ("复制", "裂变")):
+            score = 11.0
+            reasons.append("T2复制核心牌")
+        elif any(kw in norm for kw in ("形变", "炼金", "任意花色")):
+            score = 10.5
+            reasons.append("T2万能花色印记")
+        elif any(kw in norm for kw in ("挟持", "枷锁", "手牌之中获得")):
+            score = 10.0
+            reasons.append("T2留手产线索")
+        # T3 功能补强火漆（7.0~9.5）：重啸 / 狡猾 / 契机 / 升格 / 恐惧 / 混沌
+        elif any(kw in norm for kw in ("重啸", "狡猾", "契机", "机遇", "+10可信度", "+4可信度")):
+            score = 9.0
+            reasons.append("T3加可信度/契机火漆")
+        elif any(kw in norm for kw in ("劫夺", "升格", "恐惧", "威慑", "混沌", "嬗变", "+30传闻", "+50传闻")):
+            score = 7.5
+            reasons.append("T3加传闻/混沌火漆")
+        else:
+            score = 6.5
+            reasons.append("消耗型火漆")
+
+        # 彻底杜绝前期/低存款时反复买火漆把本金花光：
+        # 1) 保息模式下存款 < 15（非保息极低存款 < 10）且知情者未满槽、非「线索翻倍」理财火漆 -> 坚决不买消耗品火漆，
+        #    把微薄本金留给常驻知情者与攒 5/10/15/20/25 利息！
+        # 2) 存款 < 20 或 R1~R5 时，跳过价格 >= 5 的非 T1 普通火漆。
+        low_clue_wax_floor = 15 if keep_interest else 10
+        if not is_clue_double and effective_clues < low_clue_wax_floor and state.informants_used < state.informants_cap:
+            score = min(score, 3.8)
+            reasons.append("低存款省钱不买火漆")
+        elif not is_clue_double and score < 13.5 and (state.round_index <= 5 or effective_clues < 20) and offer.price >= 5:
+            score = min(score, 4.0)
+            reasons.append("前期/低存款省钱跳过高价火漆")
+    else:
+        score = 2.0
+        reasons.append("未识别品类，谨慎购买")
+
+    return score, " / ".join(reasons)
+
+
+def _shop_kind_priority(kind: str) -> int:
+    """商店品类购买顺位：1) 知情者优先 -> 2) 其他道具（拉格汽水/饮品）-> 3) 火漆印章。"""
+    if kind == "informant":
+        return 3
+    if kind == "drink":
+        return 2
+    if kind == "wax":
+        return 1
+    return 0
+
+
+def recommend_shop(
+    offers: Sequence[ShopOffer],
+    clues: int,
+    state: TableState | None = None,
+    *,
+    keep_interest: bool = True,
+    reroll_cost: int = 5,
+    urgent_power_gap: bool = False,
+) -> ShopRecommendation:
+    """按「知情者优先 → 其他道具（饮品等）→ 火漆印章」严格顺位评估商店购买与刷新决策。
+
+    当 ``urgent_power_gap=True``（中后期预测下回合战力不足、面临生死局）时，主动打破 25 满息死守策略，
+    允许放宽利息线购入核心战力并在刷空核心卡时触发连续刷新寻找乘算知情者，绝不揣着满额线索倒在半路。
+    """
+    st = state or TableState(clues=clues)
+    budget = max(0, int(clues))
+
+    # 经济大局滚雪球策略（全面覆盖 5~25 全区间利息阶梯，同时完整适配 04 边沁无利息机制）：
+    # - 04 边沁（no_interest=True）：机制不产存款利息，严禁白白死攒 25 块，有钱积极转战力（keep_reserve=0）；
+    # - 危急求生期 (urgent_power_gap=True)：降档至最多保 10 线索（<=12 直接 0），优先把钱转化为即时乘算/倍率战力；
+    # - 常规期：25 以上死守 25 满息线；5~24 守住当前 5 倍数阶梯。
+    no_interest = st.character_index == 4
+    effective_keep_interest = bool(keep_interest) and not no_interest
+    if no_interest:
+        keep_reserve = 0
+    elif urgent_power_gap:
+        keep_reserve = 10 if budget >= 15 else 0
+    elif budget >= 25:
+        keep_reserve = 25
+    elif budget >= 10 or (budget >= 5 and st.informants_used >= 1):
+        keep_reserve = (budget // 5) * 5
+    else:
+        keep_reserve = 0
+
+    scored: list[ScoredOffer] = []
+    for offer in offers:
+        raw_score, reason = _score_single_offer(
+            offer,
+            st,
+            keep_interest=effective_keep_interest and not urgent_power_gap,
+            budget=budget,
+        )
+        price = max(1, int(offer.price))
+        vpc = raw_score / price
+        scored.append(ScoredOffer(offer=offer, score=raw_score, value_per_clue=vpc, reason=reason, recommended=False))
+
+    # 严格按「知情者 -> 其他道具（饮品） -> 火漆印章」分梯队评估，同品类内按效果权重与性价比降序
+    ranked = sorted(
+        scored,
+        key=lambda s: (
+            _shop_kind_priority(
+                s.offer.kind if s.offer.kind != "unknown" else classify_shop_offer_kind(s.offer.name, s.offer.text)
+            ),
+            s.score >= 20.0,
+            s.score,
+            s.value_per_clue,
+        ),
+        reverse=True,
+    )
+
+    buy_order: list[ShopOffer] = []
+    bought_ids: set[int] = set()
+    rem_clues = budget
+    inf_used = st.informants_used
+    wax_used = st.wax_used
+
+    for item in ranked:
+        off = item.offer
+        if off.sold_out or off.price <= 0 or off.price > rem_clues:
+            continue
+        # 危急求生期 (urgent_power_gap)：宁缺毋滥！绝不把救命线索浪费在低效白板或普通消耗品上，
+        # 只买真正能扭转战局的高分核心知情者/强力主攻饮品/T1倍率火漆，其余留钱直接刷新找乘算神卡！
+        min_buy_score = 10.0 if urgent_power_gap else 4.5
+        if item.score < min_buy_score:
+            continue
+        kind = off.kind if off.kind != "unknown" else classify_shop_offer_kind(off.name, off.text)
+        if kind == "informant" and inf_used >= st.informants_cap:
+            continue
+        if kind == "wax" and wax_used >= st.wax_cap:
+            continue
+        if urgent_power_gap and kind == "wax" and item.score < 13.5:
+            continue
+
+        after_clues = rem_clues - off.price
+        is_wax_clue_double = kind == "wax" and any(kw in off.text for kw in ("线索数量加倍", "线索加倍", "线索翻倍"))
+
+        # 保息模式下，即使前面破例买了核心知情者，后续剩余资金也必须动态守住当前 5 倍数利息线，
+        # 且当余额已跌破 15 线索（知情者未满槽）时绝不再顺手买消耗型火漆把余额花干！
+        if effective_keep_interest and not urgent_power_gap:
+            if kind == "wax" and not is_wax_clue_double and rem_clues < 15 and inf_used < st.informants_cap:
+                continue
+            if rem_clues >= 25:
+                step_reserve = 25
+            elif rem_clues >= 10 or (rem_clues >= 5 and inf_used >= 1):
+                step_reserve = (rem_clues // 5) * 5
+            else:
+                step_reserve = 0
+        else:
+            step_reserve = keep_reserve
+
+        # 跌破经济利息底线时，严格把关：
+        # - 火漆印章（wax）严禁花破利息线（仅允许用 25 满息或当前档位以上的盈余零钱买，或线索翻倍神漆）；
+        # - 知情者：T0/T1 核心卡（score >= 13.5，危急期放宽至 >= 10.0）或前 2 张起步常驻战力允许破例立战力；
+        # - 常用饮品：仅廉价顶级常用主攻汽水（同花/三二互证且 <=4 线索，危急期放宽至 score >= 9.0）允许破例。
+        if step_reserve > 0 and rem_clues >= step_reserve and after_clues < step_reserve:
+            inf_thresh = 10.0 if urgent_power_gap else (13.5 if keep_interest else 11.5)
+            drink_thresh = 9.0 if urgent_power_gap else 11.5
+            is_exceptional = (
+                (kind == "informant" and item.score >= inf_thresh)
+                or (kind == "informant" and inf_used == 0 and item.score >= 5.5)
+                or (kind == "informant" and inf_used < 2 and item.score >= 7.0)
+                or (kind == "drink" and item.score >= drink_thresh and off.price <= 4)
+                or (is_wax_clue_double and rem_clues >= 12)
+            )
+            if not is_exceptional:
+                continue
+
+        buy_order.append(off)
+        bought_ids.add(off.slot_index)
+        rem_clues = after_clues
+        if kind == "informant":
+            inf_used += 1
+        elif kind == "wax":
+            wax_used += 1
+
+    final_scored = tuple(
+        ScoredOffer(
+            offer=s.offer,
+            score=s.score,
+            value_per_clue=s.value_per_clue,
+            reason=s.reason,
+            recommended=s.offer.slot_index in bought_ids,
+        )
+        for s in scored
+    )
+
+    expected_interest = 0 if no_interest else _interest_for_clues(rem_clues)
+    owned_xmult_cnt = sum(1 for e in st.informants if e.mult_cred > 1.0)
+    bought_core_inf = any(
+        (o.kind if o.kind != "unknown" else classify_shop_offer_kind(o.name, o.text)) == "informant"
+        for o in buy_order
+    )
+    # 智能刷新找核心知情者：
+    # - 危急求生期 (urgent_power_gap=True)：只要本页没买到核心知情者、还有空槽或乘算不足 2 张、且余钱够刷新+买卡，立刻刷新！
+    # - 04 边沁无利息期 (no_interest=True)：无利息可吃，余额够刷新+买卡 (>= reroll_cost + 8) 且未买到知情者时直接刷新找核心卡！
+    # - 常规保息期：绝不在低存款时乱刷新把钱刷干；仅当 >=25 满息 + 刷新费 + 买卡余钱且有空槽时才刷新。
+    if urgent_power_gap:
+        should_reroll = (
+            not bought_core_inf
+            and rem_clues >= reroll_cost + 6
+            and (inf_used < st.informants_cap or owned_xmult_cnt < 2)
+        )
+    elif no_interest:
+        should_reroll = (
+            not bought_core_inf
+            and rem_clues >= reroll_cost + 8
+            and (inf_used < st.informants_cap or owned_xmult_cnt < 2)
+        )
+    elif effective_keep_interest:
+        should_reroll = (
+            not buy_order
+            and rem_clues >= 25 + reroll_cost + 8
+            and inf_used < st.informants_cap
+        )
+    else:
+        should_reroll = (
+            not buy_order
+            and rem_clues >= 18 + reroll_cost
+            and (inf_used < st.informants_cap or owned_xmult_cnt < 2)
+        )
+
+    if buy_order:
+        names = " → ".join(o.name for o in buy_order)
+        tag = "[危急破息] " if urgent_power_gap else ""
+        summary = f"{tag}建议购入：{names}（预计剩余 {rem_clues} 线索，利息 +{expected_interest}）"
+    elif urgent_power_gap and should_reroll:
+        summary = f"[危急求生] 战力告急且缺乘算卡，建议刷新寻找核心知情者（当前 {rem_clues} 线索）"
+    elif keep_reserve > 0 and budget >= 5:
+        summary = f"暂不购买，保留 {budget} 线索吃利息 +{expected_interest}"
+    else:
+        summary = "当前商品性价比偏低，建议直接下一回合"
+
+    return ShopRecommendation(
+        buy_order=tuple(buy_order),
+        scored_offers=final_scored,
+        keep_reserve=keep_reserve,
+        expected_interest=expected_interest,
+        should_reroll=should_reroll,
+        reason=summary,
+    )
+
+
+def find_shop_swap_upgrade(
+    offers: Sequence[ShopOffer],
+    clues: int,
+    state: TableState,
+    *,
+    min_offer_score: float = 13.5,
+) -> tuple[ShopOffer, float] | None:
+    """检查商店是否存在值得「卖旧换新（卖低权重过渡卡 -> 买高权重核心卡）」的知情者候选。
+
+    触发条件：
+    1. 商店里存在未售罄的知情者，且假定空出 1 个槽位时其评分 ``>= min_offer_score``（T0/T1 高权重卡）；
+    2. 当前知情者已满槽（``informants_used >= informants_cap``）且 ``clues + 2 >= price``（卖旧卡回血后够买），
+       或槽位未满但面对 T0 神卡（``score >= 22.0``）仅差 1~3 线索买不起（卖 1 张过渡卡回血即可拿下）。
+    返回权重最高的 ``(ShopOffer, score)``，无合适上位替代则返回 ``None``。
+    """
+    if state.informants_used <= 0 or state.informants_cap <= 0:
+        return None
+    is_full = state.informants_used >= state.informants_cap
+    # 构造“假设卖掉 1 张旧卡腾出 1 槽”的临时状态，用同一套权重标准给新卡打真实分
+    probe_state = TableState(
+        my_score=state.my_score,
+        target_score=state.target_score,
+        round_index=state.round_index,
+        total_rounds=state.total_rounds,
+        clues=max(int(clues), int(clues) + 3),
+        informants_used=max(0, state.informants_used - 1),
+        informants_cap=state.informants_cap,
+        wax_used=state.wax_used,
+        wax_cap=state.wax_cap,
+        character_index=state.character_index,
+        hand_levels=dict(state.hand_levels),
+        hand_bonus_rumor=dict(state.hand_bonus_rumor),
+        hand_bonus_cred=dict(state.hand_bonus_cred),
+        informants=list(state.informants),
+    )
+
+    best: tuple[ShopOffer, float] | None = None
+    for off in offers:
+        if off.sold_out or off.price <= 0:
+            continue
+        kind = off.kind if off.kind != "unknown" else classify_shop_offer_kind(off.name, off.text)
+        if kind != "informant":
+            continue
+        sc, _ = _score_single_offer(off, probe_state, keep_interest=False, budget=max(0, int(clues)) + 3)
+        if sc < min_offer_score:
+            continue
+        can_afford_with_sell = (int(clues) + 2) >= off.price
+        need_sell_for_slot = is_full and can_afford_with_sell
+        need_sell_for_cash = (
+            not is_full
+            and sc >= 22.0
+            and state.informants_used >= 2
+            and int(clues) < off.price <= int(clues) + 3
+        )
+        if not (need_sell_for_slot or need_sell_for_cash):
+            continue
+        if best is None or sc > best[1]:
+            best = (off, sc)
+    return best
+
+
+def should_sell_for_shop_upgrade(
+    owned_effect: InformantEffect,
+    owned_rarity: str,
+    new_offer_score: float,
+    *,
+    min_gain: float = 6.0,
+) -> tuple[bool, float]:
+    """判定某张在场旧知情者是否可为了商店里的更高权重知情者而出售换代，返回 ``(可卖, 旧卡保留分)``。"""
+    if "宿命" in owned_effect.raw_text or "无法卖出" in owned_effect.raw_text:
+        return False, 999.0
+    owned_val = score_owned_informant(owned_effect, rarity_text=owned_rarity)
+    # 明确上位替代（新卡权重至少高出旧卡 min_gain 分），即可果断卖弱换强！
+    return (float(new_offer_score) >= owned_val + float(min_gain)), owned_val
