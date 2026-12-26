@@ -20,10 +20,12 @@ from typing import Any
 import cv2
 import numpy as np
 
+from svhp import __version__
 from svhp.capture import CapturedFrame
 from svhp.config import DIAGNOSTICS_DIR, SAMPLES_DIR
 from svhp.engine import StopRequested, TaskTimeoutError
 from svhp.vision import OcrEngine
+from svhp.window import WindowInfo, diagnose_window_geometry
 
 log = logging.getLogger("svhp")
 
@@ -118,7 +120,15 @@ def save_failure_snapshot(
             if raw is not None and raw.ndim >= 2:
                 client_size = [int(raw.shape[1]), int(raw.shape[0])]
 
+        geom_ok: bool | None = None
+        geom_ratio: str = ""
+        if client_size is not None:
+            geom = diagnose_window_geometry(client_size[0], client_size[1])
+            geom_ok = geom.aspect_ok
+            geom_ratio = geom.ratio_label
+
         report = {
+            "app_version": __version__,
             "timestamp": datetime.now().isoformat(timespec="seconds"),
             "task": safe_task,
             "step": str(step_id or ""),
@@ -127,6 +137,8 @@ def save_failure_snapshot(
             "has_frame": has_frame,
             "frame_source": frame_source,
             "client_size": client_size,
+            "aspect_ok": geom_ok,
+            "aspect_ratio": geom_ratio,
             "ocr_cache": dict(ocr_stats) if ocr_stats else None,
         }
         (snap_dir / "report.json").write_text(
@@ -225,3 +237,93 @@ def run_samples_check(
         "items": items,
         "ocr_cache": engine.cache_stats() if hasattr(engine, "cache_stats") else None,
     }
+
+
+def load_latest_diagnostic_report(
+    diagnostics_dir: Path = DIAGNOSTICS_DIR,
+) -> tuple[str, dict[str, Any]] | None:
+    """读取最近一份脱敏诊断快照的 (目录名, report.json 内容)；不存在时返回 None。"""
+    root = Path(diagnostics_dir)
+    if not root.exists():
+        return None
+    dirs = sorted(
+        (p for p in root.iterdir() if p.is_dir() and _DIR_NAME_RE.match(p.name)),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    for d in dirs:
+        rp = d / "report.json"
+        if not rp.is_file():
+            continue
+        try:
+            data = json.loads(rp.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return d.name, data
+        except Exception:
+            continue
+    return None
+
+
+def build_issue_diagnostic_summary(
+    *,
+    app_version: str = __version__,
+    python_version: str = "",
+    os_info: str = "",
+    is_admin_flag: bool | None = None,
+    windows: list[WindowInfo] | None = None,
+    diagnostics_dir: Path = DIAGNOSTICS_DIR,
+    log_tail: str = "",
+    max_log_lines: int = 20,
+) -> str:
+    """组装可直接粘贴到 GitHub Issue 的脱敏诊断摘要（绝不包含 UID 或用户名路径）。"""
+    import platform
+    import sys
+
+    py_ver = python_version or sys.version.split()[0]
+    os_txt = os_info or f"{platform.system()} {platform.release()}"
+    lines = [
+        "### SilverRoutine 脱敏诊断摘要",
+        f"- 软件版本：`v{app_version}`",
+        f"- 运行环境：`{os_txt}` / Python `{py_ver}`",
+    ]
+    if is_admin_flag is not None:
+        lines.append(f"- 运行权限：`{'管理员' if is_admin_flag else '普通用户'}`")
+
+    if windows:
+        w = windows[0]
+        if w.is_minimized:
+            lines.append("- 游戏窗口：已检测到（当前最小化）")
+        else:
+            geom = diagnose_window_geometry(w.client_width, w.client_height)
+            lines.append(
+                f"- 游戏窗口：`{w.client_width}×{w.client_height}`（{geom.summary}，"
+                f"{'前台' if w.is_foreground else '后台'}）"
+            )
+            if not geom.ok:
+                lines.append(f"- 几何提示：{geom.advice}")
+    else:
+        lines.append("- 游戏窗口：当前未检测到运行中的游戏窗口")
+
+    latest = load_latest_diagnostic_report(diagnostics_dir)
+    if latest is not None:
+        snap_name, report = latest
+        lines.append("")
+        lines.append(f"#### 最近一次脱敏失败快照（`{snap_name}`）")
+        lines.append(f"- 任务 / 步骤：`{report.get('task', '')}` / `{report.get('step', '') or '-'}`")
+        lines.append(f"- 错误类型：`{report.get('error_type', '')}`")
+        lines.append(f"- 原因：{sanitize_text(str(report.get('reason', '')))}")
+        if report.get("client_size"):
+            cs = report["client_size"]
+            ratio = report.get("aspect_ratio") or ""
+            lines.append(f"- 快照客户区：`{cs[0]}×{cs[1]}`{f' ({ratio})' if ratio else ''}")
+
+    tail_lines = [ln.strip() for ln in str(log_tail or "").splitlines() if ln.strip()]
+    if tail_lines:
+        clipped = [sanitize_text(ln) for ln in tail_lines[-max(1, int(max_log_lines)) :]]
+        lines.append("")
+        lines.append("#### 最近日志（已脱敏）")
+        lines.append("```text")
+        lines.extend(clipped)
+        lines.append("```")
+
+    return sanitize_text("\n".join(lines))

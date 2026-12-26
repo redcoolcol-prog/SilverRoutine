@@ -30,6 +30,107 @@ _SW_MINIMIZE = 6
 _SW_RESTORE = 9
 _WM_CLOSE = 0x0010
 
+MIN_RECOMMENDED_WIDTH = 1280
+MIN_RECOMMENDED_HEIGHT = 720
+_KNOWN_ASPECT_RATIOS: tuple[tuple[str, float], ...] = (
+    ("16:9", 16 / 9),
+    ("16:10", 16 / 10),
+    ("21:9", 21 / 9),
+    ("32:9", 32 / 9),
+    ("3:2", 3 / 2),
+    ("4:3", 4 / 3),
+)
+
+
+@dataclass(frozen=True)
+class WindowGeometryCheck:
+    """游戏窗口客户区比例与清晰度体检结论（纯只读）。"""
+
+    width: int
+    height: int
+    aspect_ok: bool
+    resolution_ok: bool
+    ratio_label: str
+    level: str  # "ok" / "warn"
+    summary: str
+    advice: str
+
+    @property
+    def ok(self) -> bool:
+        return self.level == "ok"
+
+
+def describe_aspect_ratio(width: int, height: int) -> str:
+    """返回人类可读的宽高比标签（如 16:9 / 16:10 / 21:9）。"""
+    if width <= 0 or height <= 0:
+        return "未知"
+    ratio = width / height
+    for label, target in _KNOWN_ASPECT_RATIOS:
+        if abs(ratio - target) <= target * 0.025:
+            return label
+    return f"{ratio:.2f}:1"
+
+
+def diagnose_window_geometry(width: int, height: int) -> WindowGeometryCheck:
+    """检查游戏窗口客户区尺寸是否符合 16:9 及清晰识别下限，给出明确中文建议。"""
+    w, h = int(width), int(height)
+    ratio_label = describe_aspect_ratio(w, h)
+    if w <= 0 or h <= 0:
+        return WindowGeometryCheck(
+            width=w,
+            height=h,
+            aspect_ok=False,
+            resolution_ok=False,
+            ratio_label=ratio_label,
+            level="warn",
+            summary="尺寸无效",
+            advice="未能获取有效游戏客户区尺寸，请确认游戏窗口未最小化并重新打开画面。",
+        )
+
+    ratio_ok = aspect_ratio_ok(w, h)
+    res_ok = w >= MIN_RECOMMENDED_WIDTH and h >= MIN_RECOMMENDED_HEIGHT
+
+    if not ratio_ok:
+        if ratio_label == "16:10":
+            hint = "当前为 16:10 屏幕比例，请在游戏内切换为 16:9 窗口化（推荐 1920×1080 或 1600×900），否则按钮坐标可能出现纵向偏移。"
+        elif ratio_label in ("21:9", "32:9"):
+            hint = f"当前为 {ratio_label} 超宽屏比例，请在游戏内切换为 16:9 窗口化（推荐 1920×1080 或 2560×1440），否则界面坐标可能出现横向偏移。"
+        else:
+            hint = f"当前客户区比例为 {ratio_label}（非标准 16:9），请在游戏内切换为 16:9 窗口化（推荐 1920×1080 或 1600×900）以保证识别与点击准确。"
+        return WindowGeometryCheck(
+            width=w,
+            height=h,
+            aspect_ok=False,
+            resolution_ok=res_ok,
+            ratio_label=ratio_label,
+            level="warn",
+            summary=f"非 16:9（{ratio_label}）",
+            advice=hint,
+        )
+
+    if not res_ok:
+        return WindowGeometryCheck(
+            width=w,
+            height=h,
+            aspect_ok=True,
+            resolution_ok=False,
+            ratio_label=ratio_label,
+            level="warn",
+            summary="分辨率偏小",
+            advice=f"当前客户区 {w}×{h} 低于推荐下限 {MIN_RECOMMENDED_WIDTH}×{MIN_RECOMMENDED_HEIGHT}，小字 OCR 识别率可能下降；建议调至 1920×1080 或 1600×900。",
+        )
+
+    return WindowGeometryCheck(
+        width=w,
+        height=h,
+        aspect_ok=True,
+        resolution_ok=True,
+        ratio_label=ratio_label,
+        level="ok",
+        summary=f"{ratio_label} · 就绪",
+        advice=f"客户区 {w}×{h}（{ratio_label}），符合标准 1920×1080 画布归一化要求。",
+    )
+
 
 def enable_dpi_awareness() -> str:
     """启用 Per-Monitor V2 DPI 感知（应在任何窗口查询/抓图前调用）。"""

@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -56,7 +57,7 @@ from svhp.updater import (
     format_version_tag,
     normalize_version_tag,
 )
-from svhp.diagnostics import save_failure_snapshot
+from svhp.diagnostics import build_issue_diagnostic_summary, save_failure_snapshot
 from svhp.engine import BotContext, StopRequested, TaskTimeoutError
 from svhp.gui import theme as T
 from svhp.gui.activities_page import ActivitiesPage
@@ -108,6 +109,7 @@ from svhp.tasks.stamina import (
 from svhp.window import (
     bring_to_foreground,
     close_window_gracefully,
+    diagnose_window_geometry,
     enable_dpi_awareness,
     find_game_windows,
     get_foreground_window,
@@ -318,6 +320,7 @@ class LauncherPrefs:
     skip_disclaimer: bool = False
     simplified_combat_checked: bool = False
     ignored_update_version: str = ""
+    notify_on_finish: bool = True
 
 
 class _Bridge(QObject):
@@ -369,6 +372,7 @@ def load_launcher_prefs(valid_ids: Sequence[str], path: Path = LAUNCHER_PREFS_PA
         skip_disclaimer = bool(raw.get("skip_disclaimer", False))
         simplified_combat_checked = bool(raw.get("simplified_combat_checked", False))
         ignored_update_version = normalize_version_tag(str(raw.get("ignored_update_version") or ""))
+        notify_on_finish = bool(raw.get("notify_on_finish", True))
         return LauncherPrefs(
             selected_steps=steps,
             launcher_path=launcher_path,
@@ -381,6 +385,7 @@ def load_launcher_prefs(valid_ids: Sequence[str], path: Path = LAUNCHER_PREFS_PA
             skip_disclaimer=skip_disclaimer,
             simplified_combat_checked=simplified_combat_checked,
             ignored_update_version=ignored_update_version,
+            notify_on_finish=notify_on_finish,
         )
     except Exception:
         return default
@@ -402,6 +407,7 @@ def save_launcher_prefs(prefs: LauncherPrefs, path: Path = LAUNCHER_PREFS_PATH) 
             "skip_disclaimer": bool(prefs.skip_disclaimer),
             "simplified_combat_checked": bool(prefs.simplified_combat_checked),
             "ignored_update_version": normalize_version_tag(prefs.ignored_update_version),
+            "notify_on_finish": bool(prefs.notify_on_finish),
         }
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception as exc:
@@ -427,9 +433,21 @@ def save_selected_steps(step_ids: Sequence[str], path: Path = LAUNCHER_PREFS_PAT
             skip_disclaimer=cur.skip_disclaimer,
             simplified_combat_checked=cur.simplified_combat_checked,
             ignored_update_version=cur.ignored_update_version,
+            notify_on_finish=cur.notify_on_finish,
         ),
         path,
     )
+
+
+def format_elapsed_duration(seconds: float) -> str:
+    """将耗时秒数格式化为紧凑中文文案（如「42 秒」「3 分 12 秒」）。"""
+    sec = max(0, int(round(float(seconds))))
+    mins, rem = divmod(sec, 60)
+    if mins <= 0:
+        return f"{rem} 秒"
+    if rem == 0:
+        return f"{mins} 分钟"
+    return f"{mins} 分 {rem} 秒"
 
 
 def validate_launch_options(selected_steps: Sequence[str]) -> str | None:
@@ -499,9 +517,11 @@ class LauncherWindow(QMainWindow):
         self._skip_disclaimer = bool(prefs.skip_disclaimer)
         self._simplified_combat_checked = bool(prefs.simplified_combat_checked)
         self._ignored_update_version = normalize_version_tag(prefs.ignored_update_version)
+        self._initial_notify_on_finish = bool(prefs.notify_on_finish)
         self._pending_update: UpdateCheckResult | None = None
         self._update_check_scheduled = False
         self._update_checking = False
+        self._run_started_at: float | None = None
         T.set_liquid_glass(self._initial_liquid_glass)
 
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
@@ -1011,17 +1031,22 @@ class LauncherWindow(QMainWindow):
         sl.addLayout(row_timeout)
         lay.addWidget(sub_card)
 
-        # 卡片三：界面视觉风格（液态玻璃默认关闭，按需实时切换生效）
+        # 卡片三：界面风格与收尾提醒
         visual_card = OrnateCard(notch=False, alpha=170, variant="silver")
         vl_vis = QVBoxLayout(visual_card)
         vl_vis.setContentsMargins(22, 16, 22, 16)
         vl_vis.setSpacing(8)
-        vl_vis.addWidget(_label("界面视觉风格", "serif", 11.5, T.GOLD_HI, bold=True))
+        vl_vis.addWidget(_label("界面视觉风格与收尾提醒", "serif", 11.5, T.GOLD_HI, bold=True))
         self.cb_liquid_glass = DiamondCheck("启用液态玻璃视觉效果")
         self.cb_liquid_glass.setToolTip("默认关闭；开启后将切换为半透明液银玻璃卡片、镜面折射高光与棱镜亮边，实时生效")
         self.cb_liquid_glass.setChecked(self._initial_liquid_glass)
         self.cb_liquid_glass.toggled.connect(self._on_liquid_glass_toggled)
         vl_vis.addWidget(self.cb_liquid_glass)
+        self.cb_notify_on_finish = DiamondCheck("任务完成或异常停止时，在后台温和闪烁任务栏提醒")
+        self.cb_notify_on_finish.setToolTip("仅在软件窗口不在前台时调用系统任务栏温和闪烁提醒，绝不强抢焦点或弹窗打断")
+        self.cb_notify_on_finish.setChecked(self._initial_notify_on_finish)
+        self.cb_notify_on_finish.toggled.connect(self._on_prefs_changed)
+        vl_vis.addWidget(self.cb_notify_on_finish)
         vis_tip = _label(
             "说明：默认采用经典午夜蓝 × 液银古铜卷宗风格；开启液态玻璃后将切换为通透弧面水晶材质与液银折射光影，随时可一键切换。",
             "sans", 8.8, T.MIST,
@@ -1060,10 +1085,15 @@ class LauncherWindow(QMainWindow):
         lay.addWidget(card, 1)
         row = QHBoxLayout()
         row.setSpacing(10)
+        self.btn_copy_diag = GoldButton("复制诊断信息")
+        self.btn_copy_diag.setMinimumWidth(144)
+        self.btn_copy_diag.setToolTip("汇总已脱敏的版本、分辨率体检、最近失败快照与日志尾部到剪贴板，便于提交 GitHub Issue")
+        self.btn_copy_diag.clicked.connect(self.copy_diagnostic_summary)
         self.btn_open_diag = GoldButton("打开诊断目录")
         self.btn_open_diag.setMinimumWidth(144)
         self.btn_open_diag.clicked.connect(self.open_diagnostics_dir)
         row.addStretch(1)
+        row.addWidget(self.btn_copy_diag)
         row.addWidget(self.btn_open_diag)
         btn = GoldButton("清空卷宗")
         btn.setMinimumWidth(112)
@@ -1345,6 +1375,7 @@ class LauncherWindow(QMainWindow):
             skip_disclaimer=bool(getattr(self, "_skip_disclaimer", False)),
             simplified_combat_checked=bool(getattr(self, "_simplified_combat_checked", False)),
             ignored_update_version=normalize_version_tag(getattr(self, "_ignored_update_version", "")),
+            notify_on_finish=self.cb_notify_on_finish.isChecked() if hasattr(self, "cb_notify_on_finish") else self._initial_notify_on_finish,
         )
 
     def refresh_ledger_stats(self, *, reload: bool = True) -> None:
@@ -1426,6 +1457,22 @@ class LauncherWindow(QMainWindow):
                 os.startfile(str(DIAGNOSTICS_DIR))  # type: ignore[attr-defined]
         except Exception as exc:
             self._append_log(f"无法打开诊断目录：{exc}", logging.WARNING)
+
+    def copy_diagnostic_summary(self) -> str:
+        """生成已脱敏诊断摘要并复制到剪贴板，便于玩家提交 GitHub Issue 反馈。"""
+        log_text = self.log_full.toPlainText() if hasattr(self, "log_full") else ""
+        summary = build_issue_diagnostic_summary(
+            app_version=__version__,
+            is_admin_flag=is_admin(),
+            windows=find_game_windows(include_minimized=True),
+            diagnostics_dir=DIAGNOSTICS_DIR,
+            log_tail=log_text,
+        )
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(summary)
+        self._append_log("已复制脱敏诊断摘要到剪贴板（不含 UID 与用户名路径），可直接粘贴至 GitHub Issue。")
+        return summary
 
     def _sync_sub_q_checks(self) -> None:
         main_slot = int(self.combo_main_slot.currentData() or 1)
@@ -1564,13 +1611,49 @@ class LauncherWindow(QMainWindow):
         wins = find_game_windows(include_minimized=True)
         if not wins:
             self.tile_window.set_value("未启动 · 开始时自动拉起", "#E0A458")
+            self.tile_window.setToolTip("未检测到运行中的《白银之城》窗口，点击开始日常时将自动拉起官方启动器。")
             return
         w = wins[0]
         if w.is_minimized:
             self.tile_window.set_value("已最小化 · 开始时自动恢复", "#E0A458")
+            self.tile_window.setToolTip("游戏窗口已最小化，开始执行时会自动恢复至前台。")
             return
-        tone = T.JADE if w.aspect_ok else "#E0A458"
-        self.tile_window.set_value(f"{w.client_width}×{w.client_height} · {'前台' if w.is_foreground else '后台'}", tone)
+        geom = diagnose_window_geometry(w.client_width, w.client_height)
+        if geom.ok:
+            self.tile_window.set_value(
+                f"{w.client_width}×{w.client_height} · {'前台' if w.is_foreground else '后台'}",
+                T.JADE,
+            )
+        else:
+            self.tile_window.set_value(f"{w.client_width}×{w.client_height} · {geom.summary}", "#E0A458")
+        self.tile_window.setToolTip(geom.advice)
+
+    def _confirm_window_geometry_before_run(self) -> bool:
+        """若已检测到非最小化的游戏窗口且比例/分辨率异常，启动前给出温和防呆提示。"""
+        wins = find_game_windows(include_minimized=False)
+        if not wins:
+            return True
+        w = wins[0]
+        geom = diagnose_window_geometry(w.client_width, w.client_height)
+        if geom.ok:
+            return True
+        reply = QMessageBox.warning(
+            self,
+            "建议调整游戏窗口分辨率",
+            f"检测到当前游戏客户区为 {w.client_width}×{w.client_height}（{geom.summary}）。\n\n"
+            f"{geom.advice}\n\n"
+            "是否仍要以当前窗口继续尝试？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _notify_run_finished(self) -> None:
+        """任务完成或停止时，若开启提醒且窗口不在前台，温和闪烁任务栏而不抢焦点。"""
+        if not hasattr(self, "cb_notify_on_finish") or not self.cb_notify_on_finish.isChecked():
+            return
+        if not self.isActiveWindow():
+            QApplication.alert(self, 0)
 
     def _is_running(self) -> bool:
         return self._worker is not None and self._worker.is_alive()
@@ -1631,10 +1714,13 @@ class LauncherWindow(QMainWindow):
         if not find_game_windows(include_minimized=True) and resolve_launcher_path(self._launcher_path or None) is None:
             QMessageBox.warning(self, "未找到官方启动器", "未检测到运行中的游戏，也未探测到 Launcher.exe。\n请先前往左侧「设置」页点击「自动探查」或「手动选择」绑定官方启动器。")
             return
+        if not self._confirm_window_geometry_before_run():
+            return
 
         for card in self.step_cards.values():
             card.set_state("idle")
         self._stop_event.clear()
+        self._run_started_at = time.monotonic()
         orig_fg = get_foreground_window()
         launcher_path = self._launcher_path or None
         close_after = self.cb_close_after.isChecked()
@@ -1747,8 +1833,11 @@ class LauncherWindow(QMainWindow):
         if not find_game_windows(include_minimized=True) and resolve_launcher_path(self._launcher_path or None) is None:
             QMessageBox.warning(self, "未找到官方启动器", "未检测到运行中的游戏，也未探测到 Launcher.exe。\n请先前往左侧「设置」页点击「自动探查」或「手动选择」绑定官方启动器。")
             return False
+        if not self._confirm_window_geometry_before_run():
+            return False
 
         self._stop_event.clear()
+        self._run_started_at = time.monotonic()
         self._active_auto_task = name
         orig_fg = get_foreground_window()
         launcher_path = self._launcher_path or None
@@ -1808,10 +1897,18 @@ class LauncherWindow(QMainWindow):
 
     def _on_auto_activity_done(self, ok: bool, msg: str, on_done) -> None:
         task_name = self._active_auto_task or "独立玩法"
+        elapsed_suffix = ""
+        if self._run_started_at is not None:
+            elapsed_suffix = f"（用时 {format_elapsed_duration(time.monotonic() - self._run_started_at)}）"
+            self._run_started_at = None
         self._active_auto_task = None
         self._worker = None
         self._set_running(False)
-        self._append_log(f"=== {task_name} {'完成' if ok else '已停止'}：{msg} ===", logging.INFO if ok else logging.ERROR)
+        self._append_log(
+            f"=== {task_name} {'完成' if ok else '已停止'}{elapsed_suffix}：{msg} ===",
+            logging.INFO if ok else logging.ERROR,
+        )
+        self._notify_run_finished()
         if callable(on_done):
             try:
                 on_done(ok, msg)
@@ -1829,12 +1926,20 @@ class LauncherWindow(QMainWindow):
             card.set_state(state, detail)
 
     def _on_finished(self, ok: bool, msg: str) -> None:
-        self._append_log(f"=== {'行程完成' if ok else '已停止'}：{msg} ===", logging.INFO if ok else logging.ERROR)
+        elapsed_suffix = ""
+        if self._run_started_at is not None:
+            elapsed_suffix = f"（用时 {format_elapsed_duration(time.monotonic() - self._run_started_at)}）"
+            self._run_started_at = None
+        self._append_log(
+            f"=== {'行程完成' if ok else '已停止'}{elapsed_suffix}：{msg} ===",
+            logging.INFO if ok else logging.ERROR,
+        )
         for card in self.step_cards.values():
             if card.state == "running":
                 card.set_state("failed", msg)
         self._worker = None
         self._set_running(False)
+        self._notify_run_finished()
         self.refresh_resume_banner()
         self.refresh_ledger_stats()
         self.refresh_status()

@@ -7,6 +7,8 @@ import numpy as np
 
 from svhp.capture import ImageFileSource
 from svhp.diagnostics import (
+    build_issue_diagnostic_summary,
+    load_latest_diagnostic_report,
     mask_sensitive_regions,
     run_samples_check,
     sanitize_text,
@@ -14,6 +16,7 @@ from svhp.diagnostics import (
 )
 from svhp.engine import StopRequested, TaskTimeoutError
 from svhp.vision import OcrBox
+from svhp.window import WindowInfo, diagnose_window_geometry
 
 
 def test_mask_sensitive_regions_blocks_osd_and_uid_without_mutating_source():
@@ -74,6 +77,9 @@ def test_save_failure_snapshot_masks_image_skips_stop_and_rotates(tmp_path):
     assert report["task"] == "daily"
     assert report["step"] == "estate"
     assert report["error_type"] == "TaskTimeoutError"
+    assert report["app_version"]
+    assert report["aspect_ok"] is True
+    assert report["aspect_ratio"] == "16:9"
     assert "98765432" not in report["reason"]
     assert report["ocr_cache"] == {"hits": 3, "misses": 1}
 
@@ -121,3 +127,78 @@ def test_run_samples_check_empty_and_manifest(tmp_path):
     assert report["total"] == 2
     assert report["passed"] == 2
     assert all(item["elapsed_ms"] >= 0 for item in report["items"])
+
+
+def test_diagnose_window_geometry_cases():
+    ok_fhd = diagnose_window_geometry(1920, 1080)
+    assert ok_fhd.ok and ok_fhd.aspect_ok and ok_fhd.resolution_ok
+    assert ok_fhd.ratio_label == "16:9"
+
+    ok_2k = diagnose_window_geometry(2560, 1440)
+    assert ok_2k.ok and ok_2k.ratio_label == "16:9"
+
+    w_16_10 = diagnose_window_geometry(1920, 1200)
+    assert not w_16_10.ok and not w_16_10.aspect_ok
+    assert w_16_10.ratio_label == "16:10"
+    assert "16:9" in w_16_10.advice
+
+    w_ultrawide = diagnose_window_geometry(3440, 1440)
+    assert not w_ultrawide.ok and not w_ultrawide.aspect_ok
+    assert w_ultrawide.ratio_label == "21:9"
+    assert "超宽屏" in w_ultrawide.advice
+
+    w_small = diagnose_window_geometry(960, 540)
+    assert not w_small.ok and w_small.aspect_ok and not w_small.resolution_ok
+    assert "分辨率偏小" in w_small.summary
+
+    w_zero = diagnose_window_geometry(0, 0)
+    assert not w_zero.ok and w_zero.ratio_label == "未知"
+
+
+def test_build_issue_diagnostic_summary_sanitizes_and_includes_latest(tmp_path):
+    img = np.full((1200, 1920, 3), 120, dtype=np.uint8)
+    frame = ImageFileSource(img).grab()
+    save_failure_snapshot(
+        "stamina",
+        TaskTimeoutError(r"等待按钮超时 UID:55667788 C:\Users\Bob\Desktop\err.log"),
+        frame,
+        step_id="stamina",
+        diagnostics_dir=tmp_path,
+    )
+
+    latest = load_latest_diagnostic_report(tmp_path)
+    assert latest is not None
+    assert latest[1]["aspect_ok"] is False
+    assert latest[1]["aspect_ratio"] == "16:10"
+
+    fake_win = WindowInfo(
+        hwnd=1001,
+        title="SilverPalace",
+        class_name="UnrealWindow",
+        pid=4321,
+        exe_path=r"D:\Game\SilverPalace.exe",
+        rect=(0, 0, 1920, 1200),
+        ext_bounds=None,
+        client_origin=(0, 0),
+        client_size=(1920, 1200),
+        is_visible=True,
+        is_minimized=False,
+        is_foreground=True,
+    )
+    summary = build_issue_diagnostic_summary(
+        app_version="1.0.0",
+        python_version="3.12.9",
+        os_info="Windows 11",
+        is_admin_flag=True,
+        windows=[fake_win],
+        diagnostics_dir=tmp_path,
+        log_tail="12:00:01 启动任务\n12:00:05 失败 UID:99887766 C:\\Users\\SecretUser\\test",
+    )
+    assert "v1.0.0" in summary
+    assert "1920×1200" in summary
+    assert "16:10" in summary
+    assert "stamina" in summary
+    assert "55667788" not in summary
+    assert "99887766" not in summary
+    assert "Bob" not in summary
+    assert "SecretUser" not in summary

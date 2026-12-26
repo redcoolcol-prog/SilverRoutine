@@ -450,3 +450,85 @@ def test_gui_update_banner_ignore_and_manual_check_offline(monkeypatch):
         finally:
             win.close()
             app.processEvents()
+
+
+def test_format_elapsed_duration_and_notify_pref_roundtrip(tmp_path):
+    from svhp.gui.window import LauncherPrefs, format_elapsed_duration, load_launcher_prefs, save_launcher_prefs
+
+    assert format_elapsed_duration(0) == "0 秒"
+    assert format_elapsed_duration(42.4) == "42 秒"
+    assert format_elapsed_duration(120) == "2 分钟"
+    assert format_elapsed_duration(192) == "3 分 12 秒"
+
+    prefs_path = tmp_path / "prefs.json"
+    # 旧配置不含 notify_on_finish 字段时，默认开启温和提醒
+    prefs_path.write_text('{"selected_steps": ["stamina"]}', encoding="utf-8")
+    loaded_legacy = load_launcher_prefs(["stamina", "estate"], prefs_path)
+    assert loaded_legacy.notify_on_finish is True
+
+    save_launcher_prefs(LauncherPrefs(selected_steps=["stamina"], notify_on_finish=False), prefs_path)
+    loaded = load_launcher_prefs(["stamina", "estate"], prefs_path)
+    assert loaded.notify_on_finish is False
+
+
+def test_gui_copy_diagnostics_and_geometry_warning_offline(monkeypatch):
+    """验证一键复制脱敏诊断摘要与非 16:9 窗口体检提示（纯离线 mock）。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    import svhp.gui.window as win_mod
+    from svhp.gui.window import LauncherWindow
+    from svhp.window import WindowInfo
+
+    app = QApplication.instance() or QApplication([])
+    fake_ultrawide = WindowInfo(
+        hwnd=2026,
+        title="SilverPalace",
+        class_name="UnrealWindow",
+        pid=1234,
+        exe_path=r"D:\SilverPalace\SilverPalaceClient.exe",
+        rect=(0, 0, 2560, 1080),
+        ext_bounds=None,
+        client_origin=(0, 0),
+        client_size=(2560, 1080),
+        is_visible=True,
+        is_minimized=False,
+        is_foreground=True,
+    )
+    monkeypatch.setattr(win_mod, "find_game_windows", lambda include_minimized=True: [fake_ultrawide])
+    monkeypatch.setattr(win_mod, "is_admin", lambda: True)
+
+    with tempfile.TemporaryDirectory() as td:
+        win = LauncherWindow(
+            prefs_path=Path(td) / "prefs.json",
+            progress_path=Path(td) / "progress.json",
+            ledger_path=Path(td) / "ledger.jsonl",
+        )
+        try:
+            assert "非 16:9" in win.tile_window.value
+            assert "超宽屏" in win.tile_window.toolTip()
+
+            # 启动前几何体检：用户选 No 时温和阻断启动
+            warn_calls: list[str] = []
+            monkeypatch.setattr(
+                QMessageBox,
+                "warning",
+                lambda _parent, title, text, *_a, **_kw: (warn_calls.append(f"{title}:{text}"), QMessageBox.StandardButton.No)[1],
+            )
+            assert win._confirm_window_geometry_before_run() is False
+            assert len(warn_calls) == 1 and "21:9" in warn_calls[0]
+
+            # 一键复制脱敏诊断摘要（自动剔除 UID 与用户名路径）
+            win._append_log(r"测试异常 UID:12345678 路径 C:\Users\Tester\secret.txt")
+            summary = win.copy_diagnostic_summary()
+            assert "SilverRoutine 脱敏诊断摘要" in summary
+            assert "2560×1080" in summary
+            assert "12345678" not in summary
+            assert "Tester" not in summary
+            cb = QGuiApplication.clipboard()
+            if cb is not None:
+                assert cb.text() == summary
+        finally:
+            win.close()
+            app.processEvents()

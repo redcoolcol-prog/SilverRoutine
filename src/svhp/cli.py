@@ -25,6 +25,7 @@ from svhp.launcher import ensure_game_running
 from svhp.vision import OcrEngine
 from svhp.window import (
     bring_to_foreground,
+    diagnose_window_geometry,
     enable_dpi_awareness,
     find_game_windows,
     get_foreground_window,
@@ -45,13 +46,26 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     deps = {}
     for pkg in ("cv2", "numpy", "mss", "PIL", "rapidocr", "onnxruntime", "windows_capture", "PySide6"):
         deps[pkg] = importlib.util.find_spec(pkg) is not None
+    dpi_mode = enable_dpi_awareness()
+    win_summaries = []
+    for w in find_game_windows(include_minimized=True):
+        geom = diagnose_window_geometry(w.client_width, w.client_height)
+        win_summaries.append(
+            {
+                "client_size": f"{w.client_width}x{w.client_height}",
+                "minimized": w.is_minimized,
+                "geometry": geom.summary if not w.is_minimized else "minimized",
+                "ok": (not w.is_minimized) and geom.ok,
+            }
+        )
     info = {
         "version": __version__,
         "python": sys.version.split()[0],
         "is_admin": is_admin(),
-        "dpi_mode": enable_dpi_awareness(),
+        "dpi_mode": dpi_mode,
         "ref_canvas": f"{REF_WIDTH}x{REF_HEIGHT}",
         "dependencies": deps,
+        "game_windows": win_summaries,
     }
     print(json.dumps(info, ensure_ascii=False, indent=2))
     return 0
@@ -64,12 +78,15 @@ def _cmd_windows(_args: argparse.Namespace) -> int:
         print("未检测到《白银之城》窗口。")
         return 0
     for w in wins:
+        geom = diagnose_window_geometry(w.client_width, w.client_height)
         print(
             f"HWND={w.hwnd} PID={w.pid} 标题={w.title!r} "
             f"客户区={w.client_width}x{w.client_height}@{w.client_origin} "
-            f"16:9={'是' if w.aspect_ok else '否'} 前台={'是' if w.is_foreground else '否'} "
+            f"体检={geom.summary} 前台={'是' if w.is_foreground else '否'} "
             f"最小化={'是' if w.is_minimized else '否'}"
         )
+        if not w.is_minimized and not geom.ok:
+            print(f"  └─ 建议：{geom.advice}")
     return 0
 
 
