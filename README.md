@@ -1,5 +1,9 @@
 # SilverRoutine（白银之城 · 纯视觉日常与城中玩法助手）
 
+[![CI](https://github.com/redcoolcol-prog/SilverRoutine/actions/workflows/ci.yml/badge.svg)](https://github.com/redcoolcol-prog/SilverRoutine/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/redcoolcol-prog/SilverRoutine?label=Release)](https://github.com/redcoolcol-prog/SilverRoutine/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 > **开源免费 · 纯视觉识别与标准键鼠模拟 · 全程 `F8` 秒停 · MIT 协议**
 
 SilverRoutine（代码包名 `svhp`）是一款面向《白银之城》的轻量级纯视觉桌面辅助工具，基于 Python 3.12 + PySide6 构建。软件仅读取游戏窗口客户区画面并模拟常规键鼠输入，不读写内存、不注入进程、不修改网络封包、不绕过反作弊机制。
@@ -85,6 +89,16 @@ uv run python -X utf8 -m svhp run daily
 # 5. 运行全量离线快测试（严禁发真输入、不访问真实网络）
 uv run --extra gui --extra dev python -X utf8 -m pytest
 ```
+
+---
+
+## 问题反馈与版本规划
+
+- **遇到识别异常或报错？** 请前往 [GitHub Issues](https://github.com/redcoolcol-prog/SilverRoutine/issues/new/choose) 提交反馈。运行异常时软件会自动在 `.tmp/diagnostics/` 生成**已遮挡左下角 UID 的脱敏快照**（`frame.png` + `report.json`），附带上传可极大加快排查。
+- **后续演进方向**：
+  - `v1.0.x`：自动化 CI 测试与云端构建发版、收集真实机型/分辨率反馈与快速热修复。
+  - `v1.1.0`：跨屏幕比例（16:10 / 21:9）与不同画质/缩放环境适配加固、版本更新副本配置解耦、日常完成通知与省心收尾选项。
+  - `v1.2+`：紧跟游戏新版本高频重复玩法按需扩展 `activities/` 独立插槽。
 
 ---
 

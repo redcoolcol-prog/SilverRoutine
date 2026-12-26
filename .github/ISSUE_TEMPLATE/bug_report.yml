@@ -1,0 +1,76 @@
+name: "🐛 问题反馈 / 识别异常"
+description: "报告软件闪退、界面识别失败、点击偏移或玩法异常"
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！为了帮我们快速定位视觉识别或运行问题，请尽量补充以下信息。
+        **隐私提醒**：请勿直接上传包含游戏左下角 UID 或账号昵称的原始截图；优先附上软件在运行异常时自动生成的脱敏诊断快照（`.tmp/diagnostics/` 下的 `frame.png` 与 `report.json`，已自动遮挡左下角 UID）。
+
+  - type: input
+    id: version
+    attributes:
+      label: "SilverRoutine 版本"
+      description: "可在软件窗口标题或 Release 下载文件名查看"
+      placeholder: "例如：v1.0.0（安装版 / 便携版 / 源码运行）"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: "问题所属模块"
+      options:
+        - "今日行程 · 历练清体力"
+        - "今日行程 · 城市地产收益"
+        - "今日行程 · 侦探行令"
+        - "今日行程 · 城中漫游"
+        - "城中玩法 · 地图雷达探索"
+        - "城中玩法 · 红藤秘弈"
+        - "城中玩法 · 咖啡工坊"
+        - "安装 / 启动 / 拉起游戏启动器"
+        - "其他"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: "游戏与显示环境"
+      description: "纯视觉识别受分辨率、窗口模式与系统缩放影响较大"
+      placeholder: |
+        - Windows 版本：例如 Windows 11 24H2
+        - 游戏分辨率与模式：例如 1920×1080 窗口化 / 无边框
+        - 显示器缩放与 HDR：例如 100% / 125%，HDR 关
+        - 权限：是否以管理员身份运行
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "问题现象与复现步骤"
+      description: "请简要说明执行到哪一步卡住、点偏或报错"
+      placeholder: |
+        1. 点击「开始执行」...
+        2. 进入副本结算界面时...
+        3. 实际发生：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: "日志 / 脱敏诊断快照（可选但强烈推荐）"
+      description: "可将 `report.json`、`svhp doctor` 输出粘贴在此，或直接拖入脱敏后的 `frame.png`"
+      render: text
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: "上传前确认"
+      options:
+        - label: "我已确认上传的截图/日志不包含个人账号密码、手机号或未打码的 UID"
+          required: true

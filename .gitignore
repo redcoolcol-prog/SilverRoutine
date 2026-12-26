@@ -15,6 +15,11 @@ Gucia-Library-*.zip
 Gucia-Library-Web/
 site/
 
+# local demo recordings (never commit large videos)
+*.mp4
+*.mkv
+*.mov
+
 # editors / OS
 .idea/
 .vscode/

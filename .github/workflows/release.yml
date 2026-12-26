@@ -1,0 +1,123 @@
+name: Release（Windows 发行三件套自动构建与发布）
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "仅演练构建并上传 Workflow Artifact，不创建 GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: 构建并发布 Windows 安装包与便携包
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: "1"
+      QT_QPA_PLATFORM: "offscreen"
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: 同步构建与测试依赖
+        run: |
+          uv python install 3.12
+          uv sync --frozen --extra gui --extra wgc --extra dev --extra build
+
+      - name: 校验代码与标签版本号一致
+        id: ver
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            uv run python -X utf8 scripts/check_version.py --tag $env:GITHUB_REF_NAME
+          } else {
+            uv run python -X utf8 scripts/check_version.py
+          }
+          $ver = (uv run python -X utf8 -c "import svhp; print(svhp.__version__)").Trim()
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "当前构建版本：v$ver"
+
+      - name: 运行全量离线测试门禁
+        run: uv run --extra gui --extra dev python -X utf8 -m pytest
+
+      - name: 安装或升级至最新 Inno Setup 6
+        run: |
+          choco upgrade innosetup -y --no-progress
+          $isccDir = "C:\Program Files (x86)\Inno Setup 6"
+          if (Test-Path (Join-Path $isccDir "ISCC.exe")) {
+            $isccDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            & (Join-Path $isccDir "ISCC.exe") /? | Select-Object -Last 3
+          } else {
+            throw "未在 $isccDir 找到 ISCC.exe"
+          }
+
+      - name: 构建纯净独立程序（含合规与净度自检）
+        run: powershell -ExecutionPolicy Bypass -File scripts\build_exe.ps1 -Clean
+
+      - name: 构建 Windows 发行三件套（Setup / Portable / SHA256SUMS）
+        run: powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
+
+      - name: 上传构建产物至 Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SilverRoutine-v${{ steps.ver.outputs.version }}-win64
+          path: |
+            dist/SilverRoutine-Setup-${{ steps.ver.outputs.version }}.exe
+            dist/SilverRoutine-Portable-${{ steps.ver.outputs.version }}.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 组装 Release 说明
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $sums = (Get-Content -Raw -Encoding UTF8 "dist\SHA256SUMS.txt").Trim()
+          $lines = @(
+            "## SilverRoutine v$v（Windows x64）",
+            "",
+            "> **本发行包由 GitHub Actions 从公开源码自动构建并生成校验值**。开源免费（MIT 协议），仅读取屏幕像素并模拟标准键鼠操作，全程支持 ``F8`` 全局急停。",
+            "",
+            "### 产物说明",
+            "- ``SilverRoutine-Setup-$v.exe``：**Windows 安装向导（推荐）**，内置完整 Python 运行时，开箱即用。",
+            "- ``SilverRoutine-Portable-$v.zip``：**绿色免安装便携包**，解压至非系统受保护目录后直接运行 ``SilverRoutine.exe``。",
+            "- ``SHA256SUMS.txt``：官方 SHA-256 完整性校验文件。",
+            "",
+            "### 校验值（SHA-256）",
+            '```text',
+            $sums,
+            '```',
+            "",
+            "### 首次运行提示",
+            "1. 未购买商业代码签名证书，Windows SmartScreen 首次拦截时请核对上述 SHA-256 后选择「更多信息 → 仍要运行」。",
+            "2. 推荐游戏保持 **16:9 比例**（最佳为 ``1920×1080`` 窗口化或无边框）；运行中随时按 ``F8`` 秒停。",
+            "3. 如需使用「城中玩法 → 地图雷达探索」，请前往社区离线地图仓库自行下载地图包并在软件内绑定目录：<https://github.com/Mercynuonuo/gucia-library-map>。"
+          )
+          [System.IO.File]::WriteAllText("dist\RELEASE_BODY.md", ($lines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: 创建并发布 GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "SilverRoutine v${{ steps.ver.outputs.version }}"
+          body_path: dist/RELEASE_BODY.md
+          generate_release_notes: true
+          files: |
+            dist/SilverRoutine-Setup-${{ steps.ver.outputs.version }}.exe
+            dist/SilverRoutine-Portable-${{ steps.ver.outputs.version }}.zip
+            dist/SHA256SUMS.txt

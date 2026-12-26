@@ -1,0 +1,52 @@
+name: CI（离线测试与版本校验）
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-windows:
+    name: Windows 离线快测试（Python 3.12）
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: "1"
+      QT_QPA_PLATFORM: "offscreen"
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: 同步 Python 3.12 与依赖
+        run: |
+          uv python install 3.12
+          uv sync --frozen --extra gui --extra wgc --extra dev
+
+      - name: 校验版本号一致性
+        run: uv run python -X utf8 scripts/check_version.py
+
+      - name: CLI 冒烟自检（doctor / list）
+        run: |
+          uv run --extra gui python -X utf8 -m svhp doctor
+          uv run --extra gui python -X utf8 -m svhp list
+
+      - name: 运行全量离线测试（严禁真实键鼠与网络）
+        run: uv run --extra gui --extra dev python -X utf8 -m pytest

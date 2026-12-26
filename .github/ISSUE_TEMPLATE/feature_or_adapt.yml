@@ -1,0 +1,45 @@
+name: "✨ 新副本适配 / 功能建议"
+description: "提交游戏新版本副本适配、体验改进或新城中玩法建议"
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出改进建议！本项目坚持**纯视觉识别 + 标准键鼠模拟 + 轻量克制**路线，不接受涉及内存读写、封包修改、绕过校验、自动登录/验证码或消费入口自动化的需求。
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: "建议类别"
+      options:
+        - "游戏版本更新 / 新副本名称适配"
+        - "日常一条龙体验优化"
+        - "城中玩法改进（地图雷达 / 红藤 / 咖啡工坊）"
+        - "新增城中玩法模块"
+        - "其他"
+    validations:
+      required: true
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: "使用场景与痛点"
+      description: "请描述你在游戏中遇到的高频重复操作或当前体验不足之处"
+      placeholder: "例如：新版本新增了 XX 副本，目前排班列表里没有该副本名称..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "期望效果（可选）"
+      description: "如果已有具体思路，或愿意提供脱敏界面截图，欢迎在此补充"
+
+  - type: checkboxes
+    id: compliance
+    attributes:
+      label: "合规边界确认"
+      options:
+        - label: "该建议仅依赖屏幕画面识别与常规键鼠操作，不涉及登录、验证码、充值消费或反作弊绕过"
+          required: true

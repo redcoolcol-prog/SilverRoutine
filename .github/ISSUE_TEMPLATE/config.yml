@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "📦 下载最新版本（GitHub Releases）"
+    url: "https://github.com/redcoolcol-prog/SilverRoutine/releases"
+    about: "获取官方 Windows 安装向导、绿色便携包与 SHA256 校验文件"
+  - name: "🗺️ 离线地图包上游仓库（Gucia Library）"
+    url: "https://github.com/Mercynuonuo/gucia-library-map"
+    about: "「地图雷达探索」需自行下载社区开源离线地图包并绑定目录"
+  - name: "📖 使用须知与常见问题（README）"
+    url: "https://github.com/redcoolcol-prog/SilverRoutine#readme"
+    about: "查看 SmartScreen 放行、分辨率建议、管理员权限与 F8 急停说明"
