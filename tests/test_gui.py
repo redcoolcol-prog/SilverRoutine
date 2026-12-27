@@ -273,7 +273,8 @@ def test_dark_gold_theme_and_activity_panels_scroll_wrapped():
 
 
 def test_app_version_icon_and_meipass_resolution(monkeypatch):
-    """验证 v1.0.0 版本号、多尺寸原创罗盘图标加载、_MEIPASS 优先解析与缺失静默回退。"""
+    """验证 SemVer 版本号、多尺寸原创罗盘图标加载、_MEIPASS 优先解析与缺失静默回退。"""
+    import re
     import sys
 
     from PIL import Image
@@ -289,7 +290,7 @@ def test_app_version_icon_and_meipass_resolution(monkeypatch):
     )
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    assert svhp.__version__ == "1.0.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", svhp.__version__)
 
     # 1) 原创 .ico 文件存在且含完整多尺寸
     icon_path = resolve_app_icon_path()
@@ -325,7 +326,7 @@ def test_app_version_icon_and_meipass_resolution(monkeypatch):
         )
         dlg = DisclaimerDialog(skip_checked=False, parent=win)
         try:
-            assert "v1.0.0" in win.windowTitle()
+            assert f"v{svhp.__version__}" in win.windowTitle()
             assert not win.windowIcon().isNull()
             assert not dlg.windowIcon().isNull()
             # 雷达面板与侦探守则双入口离线地图 GitHub 按钮均就绪
@@ -358,11 +359,14 @@ def test_gui_update_banner_ignore_and_manual_check_offline(monkeypatch):
     from PySide6.QtGui import QDesktopServices
     from PySide6.QtWidgets import QApplication
 
+    import svhp
     import svhp.gui.window as win_mod
     from svhp.config import GITHUB_RELEASES_URL
     from svhp.gui.window import LauncherWindow
     from svhp.updater import UpdateCheckResult
 
+    cur_ver = svhp.__version__
+    next_ver = "9.9.9"
     app = QApplication.instance() or QApplication([])
     opened_urls: list[str] = []
     monkeypatch.setattr(QDesktopServices, "openUrl", lambda u: (opened_urls.append(u.toString()), True)[1])
@@ -380,48 +384,48 @@ def test_gui_update_banner_ignore_and_manual_check_offline(monkeypatch):
 
             # 1) 后台静默检查失败：完全静默，不展示提示条也不改状态文本
             win._on_update_checked(
-                UpdateCheckResult(ok=False, current_version="1.0.0", error="offline"),
+                UpdateCheckResult(ok=False, current_version=cur_ver, error="offline"),
                 manual=False,
             )
             assert win.update_banner.isHidden()
-            assert "当前版本 v1.0.0" in win.lbl_update_status.text()
+            assert f"当前版本 v{cur_ver}" in win.lbl_update_status.text()
 
             # 2) 后台静默检查发现新版本：展示温和提示条，点击前往下载打开 Release URL
             new_res = UpdateCheckResult(
                 ok=True,
-                current_version="1.0.0",
-                latest_version="v1.0.1",
+                current_version=cur_ver,
+                latest_version=f"v{next_ver}",
                 has_update=True,
-                release_url=f"{GITHUB_RELEASES_URL}/tag/v1.0.1",
+                release_url=f"{GITHUB_RELEASES_URL}/tag/v{next_ver}",
                 summary="修复若干识别问题",
                 source="api",
             )
             win._on_update_checked(new_res, manual=False)
             assert not win.update_banner.isHidden()
-            assert "v1.0.1" in win.lbl_update_banner.text()
+            assert f"v{next_ver}" in win.lbl_update_banner.text()
             win.open_update_release_page()
-            assert opened_urls == [f"{GITHUB_RELEASES_URL}/tag/v1.0.1"]
+            assert opened_urls == [f"{GITHUB_RELEASES_URL}/tag/v{next_ver}"]
 
             # 3) 点击「忽略此版」：隐藏并持久化，后续同版本静默检查不再打扰
             win.ignore_pending_update()
             assert win.update_banner.isHidden()
-            assert load_launcher_prefs([s.id for s in DAILY_STEPS], prefs).ignored_update_version == "1.0.1"
+            assert load_launcher_prefs([s.id for s in DAILY_STEPS], prefs).ignored_update_version == next_ver
             win._on_update_checked(new_res, manual=False)
             assert win.update_banner.isHidden()
 
             # 4) 手动检查三种反馈态：已是最新 / 发现新版本 / 无法连接
             win._on_update_checked(
-                UpdateCheckResult(ok=True, current_version="1.0.0", latest_version="v1.0.0", has_update=False, source="api"),
+                UpdateCheckResult(ok=True, current_version=cur_ver, latest_version=f"v{cur_ver}", has_update=False, source="api"),
                 manual=True,
             )
-            assert win.lbl_update_status.text() == "已是最新版本 v1.0.0"
+            assert win.lbl_update_status.text() == f"已是最新版本 v{cur_ver}"
 
             win._on_update_checked(new_res, manual=True)
-            assert win.lbl_update_status.text() == "发现新版本 v1.0.1"
+            assert win.lbl_update_status.text() == f"发现新版本 v{next_ver}"
             assert not win.update_banner.isHidden()
 
             win._on_update_checked(
-                UpdateCheckResult(ok=False, current_version="1.0.0", error="timeout"),
+                UpdateCheckResult(ok=False, current_version=cur_ver, error="timeout"),
                 manual=True,
             )
             assert win.lbl_update_status.text() == "当前无法连接 GitHub，请稍后重试"
@@ -445,8 +449,8 @@ def test_gui_update_banner_ignore_and_manual_check_offline(monkeypatch):
                 if not win._update_checking:
                     break
                 time.sleep(0.01)
-            assert called == ["1.0.0"]
-            assert win.lbl_update_status.text() == "已是最新版本 v1.0.0"
+            assert called == [cur_ver]
+            assert win.lbl_update_status.text() == f"已是最新版本 v{cur_ver}"
         finally:
             win.close()
             app.processEvents()

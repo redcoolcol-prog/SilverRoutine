@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import logging
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -20,9 +22,23 @@ import numpy as np
 from svhp.coords import CanvasTransform, crop_to_client
 from svhp.window import WindowInfo, enable_dpi_awareness, window_info
 
+log = logging.getLogger(__name__)
+
+# WGC 可选属性的最低 Windows Build 门槛：
+# - IsCursorCaptureEnabled: Windows 10 2004 (Build 19041)
+# - IsBorderRequired:       Windows 11 / Server 2022 (Build 20348)
+# 注：secondary_window / dirty_region 需 Windows 11 24H2 (Build 26100+)，
+# 不传（保持 None）即可避免在 Win10 及 Win11 21H2~23H2 上报错。
+_WGC_CURSOR_CAPTURE_MIN_BUILD = 19041
+_WGC_DRAW_BORDER_MIN_BUILD = 20348
+
 
 class CaptureError(RuntimeError):
     """捕获失败（窗口丢失、最小化、黑帧、依赖缺失等）。"""
+
+
+class WgcInitError(CaptureError):
+    """WGC 捕获会话初始化失败（平台不支持、依赖缺失或后端异常），可安全回退 mss。"""
 
 
 class BlackFrameError(CaptureError):
@@ -147,6 +163,42 @@ class MssClientSource:
             self._sct = None
 
 
+def _current_windows_build() -> int | None:
+    getver = getattr(sys, "getwindowsversion", None)
+    if getver is None:
+        return None
+    try:
+        return int(getver().build)
+    except Exception:
+        return None
+
+
+def _wgc_option_profiles(win_build: int | None = None) -> list[dict[str, bool | None]]:
+    """按 Windows 版本生成从最理想向最保守降级的 WGC 可选参数列表。"""
+    build = _current_windows_build() if win_build is None else int(win_build)
+    profiles: list[dict[str, bool | None]] = []
+    if build is None or build >= _WGC_DRAW_BORDER_MIN_BUILD:
+        profiles.append({"cursor_capture": False, "draw_border": False})
+    if build is None or build >= _WGC_CURSOR_CAPTURE_MIN_BUILD:
+        profiles.append({"cursor_capture": False, "draw_border": None})
+    profiles.append({"cursor_capture": None, "draw_border": None})
+    return profiles
+
+
+def _is_wgc_option_unsupported_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "not supported",
+            "capture border",
+            "cursor capture",
+            "draw_border",
+            "cursor_capture",
+        )
+    )
+
+
 class WgcWindowSource:
     """基于 windows-capture 的常驻后台捕获源（支持非前台与被遮挡窗口）。
 
@@ -177,34 +229,53 @@ class WgcWindowSource:
         try:
             from windows_capture import WindowsCapture
         except ImportError as exc:
-            raise CaptureError("未安装可选依赖 windows-capture（请安装 extra: wgc）") from exc
+            raise WgcInitError("未安装可选依赖 windows-capture（请安装 extra: wgc）") from exc
 
-        capture = WindowsCapture(
-            cursor_capture=False,
-            draw_border=False,
-            secondary_window=False,
-            dirty_region=False,
-            window_hwnd=self.hwnd,
-        )
+        profiles = _wgc_option_profiles()
+        last_exc: BaseException | None = None
 
-        @capture.event
-        def on_frame_arrived(frame, _control) -> None:
-            buf = frame.frame_buffer
-            if buf is None or buf.size == 0:
+        for idx, opts in enumerate(profiles):
+            self._closed = False
+            self._event.clear()
+            try:
+                capture = WindowsCapture(
+                    cursor_capture=opts["cursor_capture"],
+                    draw_border=opts["draw_border"],
+                    window_hwnd=self.hwnd,
+                )
+
+                @capture.event
+                def on_frame_arrived(frame, _control) -> None:
+                    buf = frame.frame_buffer
+                    if buf is None or buf.size == 0:
+                        return
+                    # 回调内的 buffer 返回后会失效，必须拷贝为独立 BGR 数组
+                    bgr = np.ascontiguousarray(buf[:, :, :3].copy())
+                    with self._lock:
+                        self._latest_raw = bgr
+                        self._latest_ts = time.monotonic()
+                    self._event.set()
+
+                @capture.event
+                def on_closed() -> None:
+                    self._closed = True
+                    self._event.set()
+
+                self._control = capture.start_free_threaded()
                 return
-            # 回调内的 buffer 返回后会失效，必须拷贝为独立 BGR 数组
-            bgr = np.ascontiguousarray(buf[:, :, :3].copy())
-            with self._lock:
-                self._latest_raw = bgr
-                self._latest_ts = time.monotonic()
-            self._event.set()
+            except Exception as exc:  # noqa: BLE001 - windows_capture 原生层抛出裸 Exception
+                last_exc = exc
+                has_next = idx + 1 < len(profiles)
+                if has_next and _is_wgc_option_unsupported_error(exc):
+                    log.warning(
+                        "WGC 可选特性在当前 Windows 版本不受支持（%s），自动降级参数重试：%s",
+                        exc,
+                        profiles[idx + 1],
+                    )
+                    continue
+                break
 
-        @capture.event
-        def on_closed() -> None:
-            self._closed = True
-            self._event.set()
-
-        self._control = capture.start_free_threaded()
+        raise WgcInitError(f"WGC 捕获启动失败：{last_exc}") from last_exc
 
     def grab(self, *, wait_timeout_s: float | None = None) -> CapturedFrame:
         timeout = self.first_frame_timeout_s if wait_timeout_s is None else float(wait_timeout_s)
@@ -268,10 +339,21 @@ class WgcWindowSource:
                 pass
 
 
-def open_window_source(hwnd: int, *, prefer: str = "wgc") -> FrameSource:
-    """按偏好打开窗口捕获源（默认优先 WGC，失败自动说明原因并允许切 mss）。"""
+def open_window_source(
+    hwnd: int,
+    *,
+    prefer: str = "wgc",
+    fallback_mss: bool = True,
+) -> FrameSource:
+    """按偏好打开窗口捕获源（默认优先 WGC；若 WGC 后端初始化失败则自动回退 mss 前台捕获）。"""
     if prefer == "mss":
         return MssClientSource(hwnd)
     if prefer == "wgc":
-        return WgcWindowSource(hwnd)
+        try:
+            return WgcWindowSource(hwnd)
+        except WgcInitError as exc:
+            if not fallback_mss:
+                raise
+            log.warning("WGC 捕获不可用（%s），自动回退到 mss 前台捕获", exc)
+            return MssClientSource(hwnd)
     raise ValueError(f"未知捕获源类型: {prefer}")

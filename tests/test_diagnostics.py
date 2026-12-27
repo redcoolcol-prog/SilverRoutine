@@ -202,3 +202,15 @@ def test_build_issue_diagnostic_summary_sanitizes_and_includes_latest(tmp_path):
     assert "99887766" not in summary
     assert "Bob" not in summary
     assert "SecretUser" not in summary
+
+
+def test_build_issue_diagnostic_summary_includes_windows_build(tmp_path):
+    summary = build_issue_diagnostic_summary(
+        app_version="1.0.1",
+        python_version="3.12.9",
+        is_admin_flag=True,
+        windows=[],
+        diagnostics_dir=tmp_path,
+    )
+    assert "v1.0.1" in summary
+    assert "Build " in summary

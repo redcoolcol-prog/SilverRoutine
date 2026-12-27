@@ -350,6 +350,8 @@ def ensure_game_running(
             try:
                 src = open_window_source(lw_now.hwnd, prefer="wgc")
                 try:
+                    if src.kind == "mss":
+                        bring_to_foreground(lw_now.hwnd, wait_s=1.0)
                     frame = src.grab()
                 finally:
                     src.close()

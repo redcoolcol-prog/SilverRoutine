@@ -138,6 +138,12 @@ class BotContext:
     # ---------- 视觉观察 ----------
     def grab(self) -> CapturedFrame:
         self.check_stop()
+        if (
+            getattr(self.source, "kind", None) == "mss"
+            and not self.dry_run
+            and self._ensure_foreground is not None
+        ):
+            self._ensure_foreground()
         frame = self.source.grab()
         self.last_frame = frame
         return frame

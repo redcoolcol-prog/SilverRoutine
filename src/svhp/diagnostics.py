@@ -264,6 +264,27 @@ def load_latest_diagnostic_report(
     return None
 
 
+def _detect_os_info() -> str:
+    """生成带 Windows Build 号的运行系统描述（区分 Win10 22H2 / Win11 23H2 / 24H2）。"""
+    import platform
+    import sys
+
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        getver = getattr(sys, "getwindowsversion", None)
+        if getver is not None:
+            try:
+                ver = getver()
+                build = int(ver.build)
+                major = int(ver.major)
+                if major == 10 and build >= 22000:
+                    return f"Windows 11 (Build {build})"
+                return f"Windows {platform.release()} (Build {build})"
+            except Exception:
+                pass
+    return f"{sys_name} {platform.release()}".strip()
+
+
 def build_issue_diagnostic_summary(
     *,
     app_version: str = __version__,
@@ -276,11 +297,10 @@ def build_issue_diagnostic_summary(
     max_log_lines: int = 20,
 ) -> str:
     """组装可直接粘贴到 GitHub Issue 的脱敏诊断摘要（绝不包含 UID 或用户名路径）。"""
-    import platform
     import sys
 
     py_ver = python_version or sys.version.split()[0]
-    os_txt = os_info or f"{platform.system()} {platform.release()}"
+    os_txt = os_info or _detect_os_info()
     lines = [
         "### SilverRoutine 脱敏诊断摘要",
         f"- 软件版本：`v{app_version}`",
