@@ -51,6 +51,7 @@ def _resolve_app_root() -> Path:
 GITHUB_REPO = "redcoolcol-prog/SilverRoutine"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_URL = f"{GITHUB_REPO_URL}/releases"
+ERROR_CODES_DOC_URL = f"{GITHUB_REPO_URL}/blob/main/docs/ERROR_CODES.md"
 
 # 外部离线地图包开源仓库（仅引导用户自行下载，项目本身不内置第三方地图资源）
 OFFLINE_MAP_GITHUB_URL = "https://github.com/Mercynuonuo/gucia-library-map"
@@ -59,6 +60,7 @@ OFFLINE_MAP_GITHUB_URL = "https://github.com/Mercynuonuo/gucia-library-map"
 APP_ROOT = _resolve_app_root()
 REPO_ROOT = APP_ROOT
 DATA_DIR = APP_ROOT / "data"
+LOGS_DIR = DATA_DIR / "logs"
 LAUNCHER_PREFS_PATH = DATA_DIR / "launcher_prefs.json"
 DAILY_PROGRESS_PATH = DATA_DIR / "daily_progress.json"
 DAILY_LEDGER_PATH = DATA_DIR / "daily_ledger.jsonl"

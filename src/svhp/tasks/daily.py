@@ -38,6 +38,7 @@ from svhp.tasks.stamina import (
     CombatConfig,
     StaminaPlanItem,
     is_lilian_page,
+    normalize_combat_config,
     normalize_stamina_queue,
     run_stamina,
     run_stamina_queue,
@@ -178,6 +179,16 @@ def run_daily_steps(
         log.info("=== 开始日常子任务：%s (%s) ===", s.name, s.id)
         notify(s.id, "running", "进行中")
         try:
+            if s.id == "stamina" and normalize_combat_config(combat_config).auto_night_time:
+                from svhp.tasks.game_time import ensure_night_time_for_stamina
+
+                try:
+                    night_msg = ensure_night_time_for_stamina(ctx)
+                    log.info("清体力前时间检查：%s", night_msg)
+                except TaskTimeoutError as exc:
+                    log.warning("清体力前自动调至深夜超时（已跳过，继续清体力）：%s", exc)
+                    back_to_hud(ctx, max_esc=4)
+
             open_menu(ctx)
 
             def _enter_step_page() -> None:

@@ -245,9 +245,11 @@ class MapRadarPanel(QWidget):
         self.btn_open_web.setMinimumWidth(120)
         self.btn_open_web.clicked.connect(self.controller.open_offline_map_in_browser)
 
-        self.btn_download_map = GoldButton("下载离线地图")
-        self.btn_download_map.setMinimumWidth(120)
-        self.btn_download_map.setToolTip(f"前往 GitHub 自行下载离线地图包：{OFFLINE_MAP_GITHUB_URL}")
+        self.btn_download_map = GoldButton("社区地图项目 (第三方)")
+        self.btn_download_map.setMinimumWidth(164)
+        self.btn_download_map.setToolTip(
+            f"打开第三方独立开源地图项目页（与本软件无任何合作或授权关系，请遵循原项目数据许可自行准备本地目录）：{OFFLINE_MAP_GITHUB_URL}"
+        )
         self.btn_download_map.clicked.connect(self.open_offline_map_download_page)
 
         row.addWidget(self.btn_pick_map)
@@ -259,7 +261,8 @@ class MapRadarPanel(QWidget):
         cl.addLayout(row)
 
         hint = _label(
-            "纯只读副驾，与日常一条龙互不干扰；只要已配置外部地图目录，全局热键（默认 F9 开大地图）随 SilverRoutine 启动即时就绪。",
+            "纯只读副驾，与日常一条龙互不干扰；只要已配置外部地图目录，全局热键（默认 F9 开大地图）随 SilverRoutine 启动即时就绪。"
+            "注：第三方社区地图项目与本软件无任何合作、隶属或授权关系，本软件不内置或分发任何地图数据与素材，请遵循原项目数据许可范围使用。",
             "sans", 8.8, T.MIST,
         )
         hint.setWordWrap(True)
@@ -411,9 +414,9 @@ class MapRadarPanel(QWidget):
             QMessageBox.warning(self, "未找到地图底图", f"{msg}\n请确认选择的是解压后的地图包根目录。")
 
     def open_offline_map_download_page(self) -> bool:
-        """在系统默认浏览器中打开离线地图包 GitHub 下载页。"""
+        """在系统默认浏览器中打开第三方独立开源地图项目页（无合作/授权关系）。"""
         opened = bool(QDesktopServices.openUrl(QUrl(OFFLINE_MAP_GITHUB_URL)))
-        self._host.log(f"已在默认浏览器打开离线地图包下载页：{OFFLINE_MAP_GITHUB_URL}")
+        self._host.log(f"已在默认浏览器打开第三方独立社区地图项目页：{OFFLINE_MAP_GITHUB_URL}")
         return opened
 
     def _on_display_controls_changed(self) -> None:

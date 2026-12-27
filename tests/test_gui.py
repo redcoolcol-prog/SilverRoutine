@@ -337,8 +337,8 @@ def test_app_version_icon_and_meipass_resolution(monkeypatch):
             monkeypatch.setattr(QDesktopServices, "openUrl", lambda u: (opened_urls.append(u.toString()), True)[1])
             radar_panel = win._activities_page.get_panel("map_radar")
             assert radar_panel is not None
-            assert radar_panel.btn_download_map.text() == "下载离线地图"
-            assert win.btn_download_offline_map.text() == "下载离线地图 (GitHub)"
+            assert radar_panel.btn_download_map.text() == "社区地图项目 (第三方)"
+            assert win.btn_download_offline_map.text() == "社区地图项目 (第三方)"
             assert win.btn_check_update.text() == "检查更新"
             assert win.btn_open_github.text() == "项目主页 (GitHub)"
             radar_panel.open_offline_map_download_page()
@@ -536,3 +536,129 @@ def test_gui_copy_diagnostics_and_geometry_warning_offline(monkeypatch):
         finally:
             win.close()
             app.processEvents()
+
+
+def test_gui_new_categories_free_queue_stage_tier_and_legacy_prefs_compat(tmp_path):
+    """验证 5 大分类联动选择、跨分类自由排班增删、选阶配置持久化，以及老版 launcher_prefs.json 无损兼容。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from svhp.gui import LauncherWindow
+
+    app = QApplication.instance() or QApplication([])
+    prefs_path = tmp_path / "launcher_prefs.json"
+
+    # 1) 老用户旧配置（无 stage_tier、仅含旧日常筹备目标与队列）必须无损加载
+    prefs_path.write_text(
+        '{"selected_steps":["stamina","todo"],"stamina_target":"动机分析",'
+        '"stamina_schedule_enabled":true,'
+        '"stamina_queue":[{"target":"实战锻炼","rounds":1},{"target":"资金筹集","rounds":2}],'
+        '"combat":{"mode":"simplified","main_slot":2}}',
+        encoding="utf-8",
+    )
+    win = LauncherWindow(
+        prefs_path=prefs_path,
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    try:
+        assert win.combo_stamina_cat.currentData() == "日常筹备"
+        assert win.selected_stamina_target() == "动机分析"
+        assert win.selected_combat_config().stage_tier == 0
+        assert win.selected_combat_config().auto_night_time is True
+        assert [(x.target, x.rounds) for x in win.selected_stamina_queue()] == [
+            ("实战锻炼", 1),
+            ("资金筹集", 2),
+        ]
+
+        # 2) 切换新分类单目标（行装整顿 -> 狼王的狩猎）、难度阶级（三阶）与自动调深夜开关
+        win.set_stamina_target("狼王的狩猎")
+        assert win.combo_stamina_cat.currentData() == "行装整顿"
+        assert win.selected_stamina_target() == "狼王的狩猎"
+        win.combo_stage_tier.setCurrentIndex(win.combo_stage_tier.findData(3))
+        win.cb_auto_night_time.setChecked(False)
+        assert win.selected_combat_config().stage_tier == 3
+        assert win.selected_combat_config().auto_night_time is False
+
+        # 3) 清空并自由编排跨分类多副本队列（行装整顿 + 重案回顾 + 潜质探索）
+        win.clear_stamina_queue()
+        assert win.selected_stamina_queue() == ()
+        win.add_stamina_queue_item("狼王的狩猎", 2)
+        win.add_stamina_queue_item("永恒与瞬息", 1)
+        win.add_stamina_queue_item("腐化实验", 1)
+        win.add_stamina_queue_item("狼王的狩猎", 1)  # 重复添加累加轮数 -> 3 轮
+        assert [(x.target, x.rounds) for x in win.selected_stamina_queue()] == [
+            ("狼王的狩猎", 3),
+            ("永恒与瞬息", 1),
+            ("腐化实验", 1),
+        ]
+        win.remove_stamina_queue_item("腐化实验")
+        assert [(x.target, x.rounds) for x in win.selected_stamina_queue()] == [
+            ("狼王的狩猎", 3),
+            ("永恒与瞬息", 1),
+        ]
+        assert "（" not in win.step_cards["stamina"].desc
+        assert "多本排班" in win.step_cards["stamina"].desc
+    finally:
+        win.close()
+        app.processEvents()
+
+    # 4) 重新启动窗口，验证跨分类单目标、跨分类队列与难度阶级全部持久化恢复
+    win2 = LauncherWindow(
+        prefs_path=prefs_path,
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    try:
+        assert win2.combo_stamina_cat.currentData() == "行装整顿"
+        assert win2.selected_stamina_target() == "狼王的狩猎"
+        assert win2.selected_combat_config().stage_tier == 3
+        assert win2.selected_combat_config().auto_night_time is False
+        assert [(x.target, x.rounds) for x in win2.selected_stamina_queue()] == [
+            ("狼王的狩猎", 3),
+            ("永恒与瞬息", 1),
+        ]
+    finally:
+        win2.close()
+        app.processEvents()
+
+
+def test_gui_session_log_env_check_dialog_and_error_codes_offscreen(tmp_path):
+    """离屏验证会话日志脱敏落盘、一键环境体检弹窗与错误码速查入口。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from svhp.diagnostics import EnvCheckItem
+    from svhp.gui import LauncherWindow
+
+    app = QApplication.instance() or QApplication([])
+    logs_dir = tmp_path / "logs"
+    win = LauncherWindow(
+        prefs_path=tmp_path / "launcher_prefs.json",
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+        logs_dir=logs_dir,
+    )
+    try:
+        assert hasattr(win, "btn_env_check")
+        assert hasattr(win, "btn_open_data")
+        assert hasattr(win, "btn_error_codes")
+
+        # 写入含敏感信息的日志并验证脱敏落盘
+        win._append_log(r"自检测试 UID:55667788 路径 C:\Users\SecretBob\file.txt")
+        log_files = list(logs_dir.glob("session_*.log"))
+        assert len(log_files) == 1
+        logged = log_files[0].read_text(encoding="utf-8")
+        assert "55667788" not in logged
+        assert "SecretBob" not in logged
+
+        # 打开一键环境体检弹窗（传入合成体检项，避免依赖真实游戏窗口）
+        dlg = win.open_environment_check_dialog(
+            items=[
+                EnvCheckItem("运行权限", "ok", "已以管理员身份运行"),
+                EnvCheckItem("游戏窗口", "warn", "1920×1200 · 非 16:9（16:10）", error_code="SR-1003", advice="请切回 16:9"),
+            ]
+        )
+        assert dlg is not None and dlg.isVisible()
+        dlg.close()
+    finally:
+        win.close()
+        app.processEvents()

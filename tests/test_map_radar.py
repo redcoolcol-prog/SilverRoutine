@@ -1483,3 +1483,205 @@ def test_load_external_map_bundle_supports_v103_table_compressed_markers(tmp_pat
     assert markers[0].rewards == (("盎司", 1000),)
     assert markers[1].category == "collect" and markers[1].item_id == "collect_special"
     assert len(meta.categories) == 2
+
+
+def test_import_gucia_web_progress_with_dunder_notes_and_metadata(tmp_path: Path):
+    """兼容 Gucia 离线网页导出的 __idScheme + {id: bool} + __notes 扁平 JSON（merge & replace）。"""
+    import json
+
+    from svhp.copilot.big_map import _format_import_result_message
+
+    # 先模拟本地已有部分进度与备注
+    p = CollectionProgress(
+        collected={"BC0401"},
+        notes={"BC0401": "本地旧备注", "LOCAL01": "保留的本地备注"},
+    )
+    gucia_payload = {
+        "__idScheme": "gucia-v2",
+        "__metaFlag": True,
+        "__version": 1,
+        "BC0401": True,
+        "BC0402": True,
+        "BC0403": False,
+        "SP0901": True,
+        "__notes": {
+            "BC0402": "二楼窗台爬梯",
+            "SP0901": "需先完成支线",
+            "EMPTY01": "   ",
+        },
+        "notes": {
+            "EX01": "兼容旧 notes 字段",
+        },
+    }
+    gucia_file = tmp_path / "silver_palace_progress_2026.json"
+    gucia_file.write_text(json.dumps(gucia_payload, ensure_ascii=False), encoding="utf-8-sig")
+
+    # 1. merge 模式：保留原有收集和备注，跳过 __ 元数据键，合并 __notes 与 notes
+    added, total = p.import_progress_json(gucia_file, mode="merge")
+    assert added == 2 and total == 3
+    assert p.collected == {"BC0401", "BC0402", "SP0901"}
+    assert "__idScheme" not in p.collected
+    assert "__metaFlag" not in p.collected
+    assert "__version" not in p.collected
+    assert p.notes == {
+        "BC0401": "本地旧备注",
+        "LOCAL01": "保留的本地备注",
+        "BC0402": "二楼窗台爬梯",
+        "SP0901": "需先完成支线",
+        "EX01": "兼容旧 notes 字段",
+    }
+    assert p.last_import_notes_count == 3
+
+    # 重复合并同一文件：新增与合并备注均为 0，提示文案不啰嗦
+    added_dup, total_dup = p.import_progress_json(gucia_file, mode="merge")
+    assert added_dup == 0 and total_dup == 3
+    assert p.last_import_notes_count == 0
+    msg_no_note = _format_import_result_message("merge", added_dup, total_dup, p.last_import_notes_count)
+    assert "备注" not in msg_no_note
+    msg_with_note = _format_import_result_message("merge", 2, 3, 3)
+    assert "新增已收集 2 项" in msg_with_note and "合并备注 3 条" in msg_with_note
+
+    # 2. replace 模式：完全以导入文件为准（清除 LOCAL01 旧备注，不误收 __ 元数据）
+    p.mark_collected("LOCAL99")
+    added_rep, total_rep = p.import_progress_json(gucia_file, mode="replace")
+    assert added_rep == 0 and total_rep == 3
+    assert p.collected == {"BC0401", "BC0402", "SP0901"}
+    assert p.notes == {
+        "BC0402": "二楼窗台爬梯",
+        "SP0901": "需先完成支线",
+        "EX01": "兼容旧 notes 字段",
+    }
+    assert p.last_import_notes_count == 3
+    msg_rep = _format_import_result_message("replace", 0, 3, 3)
+    assert "导入备注 3 条" in msg_rep
+
+
+def test_batch_collect_and_undo_preserves_existing_and_persists(tmp_path: Path):
+    """批量标已收集不覆盖已有收集状态，整批撤销仅还原本次实际新增的点位，并正确持久化。"""
+    prog_path = tmp_path / "radar_progress.json"
+    p = CollectionProgress()
+    p.mark_collected("pre1")
+    p.toggle_skip("new2")
+
+    # 批量传入包含 pre1（已收集）、new1、new2（暂跳过）、重复 new1
+    added = p.mark_collected_batch(["pre1", "new1", "new2", "new1"])
+    assert added == ["new1", "new2"]
+    assert p.collected == {"pre1", "new1", "new2"}
+    assert "new2" not in p.skipped
+    assert p.undoable_batch_count == 2
+
+    # 持久化与重载后依然可整批撤销
+    p.save_json(prog_path)
+    reloaded = CollectionProgress.load_json(prog_path)
+    assert reloaded.collected == {"pre1", "new1", "new2"}
+    assert reloaded.undoable_batch_count == 2
+
+    # 若中间手工取消了 new1，整批撤销只还原仍在 collected 的 new2，且绝不误删 pre1
+    reloaded.unmark_collected("new1")
+    assert reloaded.undoable_batch_count == 1
+    reverted = reloaded.undo_last_batch()
+    assert reverted == ["new2"]
+    assert reloaded.collected == {"pre1"}
+    assert reloaded.undoable_batch_count == 0
+    # 再次撤销返回空
+    assert reloaded.undo_last_batch() == []
+    assert reloaded.collected == {"pre1"}
+
+
+def test_bigmap_batch_collect_filtered_and_undo_end_to_end_offscreen(tmp_path: Path):
+    """离屏端到端验证大地图筛选范围批量标已收集、整批撤销、持久化、树计数、路线与小雷达同步。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from svhp.activities.base import ActivityHost
+    from svhp.activities.map_radar.controller import MapRadarController
+    from svhp.copilot.map_radar import (
+        CategoryMeta,
+        ExternalMapMeta,
+        SubCategoryMeta,
+        SurfaceRoute,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    logs: list[str] = []
+    progress_path = tmp_path / "radar_progress.json"
+    host = ActivityHost(log=lambda text, _lvl=20: logs.append(text), data_dir=tmp_path)
+    ctrl = MapRadarController(host, progress_path=progress_path)
+
+    markers = [
+        MapMarker("a1", "甲区旧箱", 100.0, 100.0, category="chest", item_id="chest_white", region="甲区"),
+        MapMarker("a2", "甲区新箱1", 120.0, 100.0, category="chest", item_id="chest_white", region="甲区"),
+        MapMarker("a3", "甲区新箱2", 140.0, 100.0, category="chest", item_id="chest_white", region="甲区"),
+        MapMarker("a_in", "甲区地下箱", 150.0, 100.0, category="chest", item_id="chest_white", region="甲区", indoor=True),
+        MapMarker("a_exp", "甲区电网", 160.0, 100.0, category="explore", item_id="explore_grid", region="甲区"),
+        MapMarker("b1", "乙区宝箱", 300.0, 300.0, category="chest", item_id="chest_white", region="乙区"),
+    ]
+    meta = ExternalMapMeta(
+        categories=(
+            CategoryMeta("chest", "宝箱", items=(SubCategoryMeta("chest_white", "基础宝箱", visible=True),)),
+            CategoryMeta("explore", "探索", items=(SubCategoryMeta("explore_grid", "故障电网", visible=True),)),
+        ),
+        subcat_map={
+            "chest_white": SubCategoryMeta("chest_white", "基础宝箱", visible=True),
+            "explore_grid": SubCategoryMeta("explore_grid", "故障电网", visible=True),
+        },
+        routes=(SurfaceRoute("甲区#1", "甲区", 1, "TP1", ("a1", "a2", "a3")),),
+    )
+
+    try:
+        # 预设 a1 本来就已收集
+        ctrl._radar_progress.mark_collected("a1")
+        ctrl._radar_progress.save_json(progress_path)
+
+        ov = create_radar_overlay()
+        ctrl._radar_overlay = ov
+        ctrl._apply_loaded_map_data(None, _make_synthetic_world(400), markers, meta)
+        bm = ctrl._ensure_big_map()
+        bm.set_data(None, _make_synthetic_world(400), markers, meta)
+        ctrl._radar_target_id = "a2"
+        ctrl._sync_radar_views()
+
+        # 筛选：甲区 + 仅宝箱 + 隐藏室内（应精准命中未收集的 a2, a3，共 2 个）
+        idx_a = bm.combo_region.findData("甲区")
+        assert idx_a >= 0
+        bm.combo_region.setCurrentIndex(idx_a)
+        bm._select_chest_only()
+        bm.cb_hide_indoor.setChecked(True)
+        bm.combo_route.setCurrentIndex(1)
+
+        targets = bm.get_filtered_uncollected_markers()
+        assert [m.id for m in targets] == ["a2", "a3"]
+        scope = bm.describe_current_filter_scope()
+        assert "甲区" in scope and "宝箱" in scope
+
+        # 执行批量标已收集（跳过模态框直接走主链路）
+        added = bm.batch_collect_filtered(confirm=False)
+        assert added == 2
+        assert ctrl._radar_progress.collected == {"a1", "a2", "a3"}
+        assert ov._collected == {"a1", "a2", "a3"}
+        assert bm.btn_undo_batch.isEnabled() is True
+        assert "(2)" in bm.btn_undo_batch.text()
+        assert "3/5" in bm._cat_tree_items["chest"].text(0)
+        assert "余0/3" in bm.combo_route.itemText(1)
+        # 已持久化到 radar_progress.json
+        disk_after_batch = CollectionProgress.load_json(progress_path)
+        assert disk_after_batch.collected == {"a1", "a2", "a3"}
+        assert disk_after_batch.undoable_batch_count == 2
+
+        # 再点一次批量标记：当前筛选无未收集点位，温和返回 0
+        assert bm.batch_collect_filtered(confirm=False) == 0
+        assert "没有未收集点位" in bm.lbl_status.text()
+
+        # 整批撤销：仅还原 a2, a3，保留原有 a1，并同步刷新大地图、路线、小雷达与磁盘
+        reverted = bm.undo_last_batch_collect()
+        assert reverted == 2
+        assert ctrl._radar_progress.collected == {"a1"}
+        assert ov._collected == {"a1"}
+        assert bm.btn_undo_batch.isEnabled() is False
+        assert "1/5" in bm._cat_tree_items["chest"].text(0)
+        assert "余2/3" in bm.combo_route.itemText(1)
+        disk_after_undo = CollectionProgress.load_json(progress_path)
+        assert disk_after_undo.collected == {"a1"}
+        assert disk_after_undo.undoable_batch_count == 0
+    finally:
+        ctrl.shutdown()
+        app.processEvents()

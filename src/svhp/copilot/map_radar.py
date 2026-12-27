@@ -2869,13 +2869,15 @@ def compute_collection_stats(
 
 @dataclass
 class CollectionProgress:
-    """用户本地收集进度（兼容 JSON 导入导出、暂跳过、个人备注、本地坐标微调与撤销）。"""
+    """用户本地收集进度（兼容 JSON 导入导出、暂跳过、个人备注、本地坐标微调、批量标记与撤销）。"""
 
     collected: set[str] = field(default_factory=set)
     history: list[str] = field(default_factory=list)
     skipped: set[str] = field(default_factory=set)
     notes: dict[str, str] = field(default_factory=dict)
     coord_overrides: dict[str, tuple[float, float]] = field(default_factory=dict)
+    last_batch: list[str] = field(default_factory=list)
+    last_import_notes_count: int = field(default=0, init=False, repr=False, compare=False)
 
     def mark_collected(self, marker_id: str) -> bool:
         mid = str(marker_id or "").strip()
@@ -2885,6 +2887,43 @@ class CollectionProgress:
         self.skipped.discard(mid)
         self.history.append(mid)
         return True
+
+    def mark_collected_batch(self, marker_ids: Sequence[str]) -> list[str]:
+        """批量标记未收集点位为已收集，仅记录本次实际新增的 ID 供整批撤销（不覆盖原有已收集状态）。"""
+        added: list[str] = []
+        seen: set[str] = set()
+        for raw_id in marker_ids:
+            mid = str(raw_id or "").strip()
+            if not mid or mid in seen or mid in self.collected:
+                continue
+            seen.add(mid)
+            self.collected.add(mid)
+            self.skipped.discard(mid)
+            added.append(mid)
+        if added:
+            self.last_batch = list(added)
+        return added
+
+    @property
+    def undoable_batch_count(self) -> int:
+        """最近一次批量标记中目前仍处于已收集状态、可被整批撤销的点位数量。"""
+        return sum(1 for mid in self.last_batch if mid in self.collected)
+
+    def undo_last_batch(self) -> list[str]:
+        """一次性还原最近一次批量标记实际新增的点位（绝不误删批标前本已收集的点位）。"""
+        if not self.last_batch:
+            return []
+        batch = list(self.last_batch)
+        self.last_batch.clear()
+        reverted: list[str] = []
+        for mid in batch:
+            if mid in self.collected:
+                self.collected.discard(mid)
+                reverted.append(mid)
+        if reverted and self.history:
+            rev_set = set(reverted)
+            self.history = [x for x in self.history if x not in rev_set]
+        return reverted
 
     def unmark_collected(self, marker_id: str) -> bool:
         mid = str(marker_id or "").strip()
@@ -2956,6 +2995,9 @@ class CollectionProgress:
                 k: [round(float(xy[0]), 2), round(float(xy[1]), 2)]
                 for k, xy in sorted(self.coord_overrides.items())
             }
+        active_batch = [mid for mid in self.last_batch if mid in self.collected]
+        if active_batch:
+            out["last_batch"] = active_batch
         return out
 
     @staticmethod
@@ -2975,6 +3017,29 @@ class CollectionProgress:
                     continue
         return out
 
+    @staticmethod
+    def _parse_last_batch(raw, valid_collected: set[str]) -> list[str]:
+        if not isinstance(raw, dict) or not isinstance(raw.get("last_batch"), list):
+            return []
+        out: list[str] = []
+        seen: set[str] = set()
+        for x in raw["last_batch"]:
+            ks = str(x or "").strip()
+            if ks and ks in valid_collected and ks not in seen:
+                seen.add(ks)
+                out.append(ks)
+        return out
+
+    @staticmethod
+    def _merge_notes_dict(target: dict[str, str], raw_notes) -> None:
+        if not isinstance(raw_notes, dict):
+            return
+        for k, v in raw_notes.items():
+            ks = str(k or "").strip()
+            vs = str(v or "").strip()
+            if ks and vs:
+                target[ks] = vs
+
     def save_json(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = self.export_compat_dict(fmt="svhp")
@@ -2982,7 +3047,7 @@ class CollectionProgress:
 
     @staticmethod
     def _parse_compat_payload(raw) -> tuple[set[str], list[str], set[str], dict[str, str]]:
-        """自适应解析 SVHP 原生 JSON、外部网页 {id: bool}、外层 {progress, notes} 或纯 ID 数组。"""
+        """自适应解析 SVHP 原生 JSON、外部网页 {id: bool, __notes}、外层 {progress, notes} 或纯 ID 数组。"""
         col: set[str] = set()
         hist: list[str] = []
         skipped: set[str] = set()
@@ -3003,12 +3068,8 @@ class CollectionProgress:
             hist = [str(x).strip() for x in raw.get("history", []) if str(x).strip() in col]
             if isinstance(raw.get("skipped"), list):
                 skipped = {str(x).strip() for x in raw.get("skipped", []) if str(x).strip() and str(x).strip() not in col}
-            if isinstance(raw.get("notes"), dict):
-                for k, v in raw["notes"].items():
-                    ks = str(k).strip()
-                    vs = str(v or "").strip()
-                    if ks and vs:
-                        notes[ks] = vs
+            CollectionProgress._merge_notes_dict(notes, raw.get("notes"))
+            CollectionProgress._merge_notes_dict(notes, raw.get("__notes"))
             return col, hist, skipped, notes
 
         # 情况 2：外部地图包外层包裹 {"progress": {...}, "notes": {...}}
@@ -3019,20 +3080,18 @@ class CollectionProgress:
             else:
                 for k, v in p_raw.items():
                     ks = str(k).strip()
-                    if ks and bool(v):
+                    if ks and not ks.startswith("__") and bool(v):
                         col.add(ks)
-            if isinstance(raw.get("notes"), dict):
-                for k, v in raw["notes"].items():
-                    ks = str(k).strip()
-                    vs = str(v or "").strip()
-                    if ks and vs:
-                        notes[ks] = vs
+            CollectionProgress._merge_notes_dict(notes, raw.get("notes"))
+            CollectionProgress._merge_notes_dict(notes, raw.get("__notes"))
             return col, hist, skipped, notes
 
-        # 情况 3：外部地图包扁平字典 {marker_id: true/false}
+        # 情况 3：外部地图包扁平字典 {marker_id: true/false}（完整兼容 Gucia 离线网页版 __idScheme / __notes）
+        CollectionProgress._merge_notes_dict(notes, raw.get("notes"))
+        CollectionProgress._merge_notes_dict(notes, raw.get("__notes"))
         for k, v in raw.items():
             ks = str(k).strip()
-            if not ks:
+            if not ks or ks.startswith("__") or ks == "notes":
                 continue
             if isinstance(v, bool):
                 if v:
@@ -3045,7 +3104,7 @@ class CollectionProgress:
     def import_progress_json(self, path: Path, *, mode: str = "merge") -> tuple[int, int]:
         """从本地 JSON 导入进度，支持 merge（合并）或 replace（覆盖替换）。
 
-        返回 (新增已收集数量, 当前总已收集数量)。
+        返回 (新增已收集数量, 当前总已收集数量)；本次导入/合并的备注条数记录于 last_import_notes_count。
         """
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
         in_col, in_hist, in_skip, in_notes = self._parse_compat_payload(raw)
@@ -3057,6 +3116,8 @@ class CollectionProgress:
             self.skipped = set(in_skip) - self.collected
             self.notes = dict(in_notes)
             self.coord_overrides = dict(in_ov)
+            self.last_batch = []
+            self.last_import_notes_count = len(self.notes)
             added = len(self.collected - prev_col)
             return added, len(self.collected)
         # merge 模式
@@ -3069,8 +3130,10 @@ class CollectionProgress:
         for mid in in_skip:
             if mid not in self.collected:
                 self.skipped.add(mid)
+        notes_merged = sum(1 for k, v in in_notes.items() if self.notes.get(k) != v)
         for k, v in in_notes.items():
             self.notes[k] = v
+        self.last_import_notes_count = notes_merged
         for k, v in in_ov.items():
             self.coord_overrides[k] = v
         return added, len(self.collected)
@@ -3083,6 +3146,14 @@ class CollectionProgress:
             raw = json.loads(path.read_text(encoding="utf-8-sig"))
             col, hist, skipped, notes = cls._parse_compat_payload(raw)
             ov = cls._parse_coord_overrides(raw)
-            return cls(collected=col, history=hist, skipped=skipped, notes=notes, coord_overrides=ov)
+            last_batch = cls._parse_last_batch(raw, col)
+            return cls(
+                collected=col,
+                history=hist,
+                skipped=skipped,
+                notes=notes,
+                coord_overrides=ov,
+                last_batch=last_batch,
+            )
         except Exception:
             return cls()

@@ -214,3 +214,143 @@ def test_build_issue_diagnostic_summary_includes_windows_build(tmp_path):
     )
     assert "v1.0.1" in summary
     assert "Build " in summary
+
+
+def test_error_catalog_classification_and_docs_consistency(tmp_path):
+    """验证错误码自动归类、格式化以及与 docs/ERROR_CODES.md 的双向一致性。"""
+    from pathlib import Path
+
+    from svhp.capture import BlackFrameError, CaptureError
+    from svhp.errors import (
+        ERROR_CATALOG,
+        classify_error,
+        extract_error_code,
+        format_error_message,
+        list_error_specs,
+    )
+
+    # 1. 文档锚点一致性：每条错误码都在 docs/ERROR_CODES.md 有对应小节
+    doc_path = Path(__file__).resolve().parent.parent / "docs" / "ERROR_CODES.md"
+    doc_txt = doc_path.read_text(encoding="utf-8")
+    for spec in list_error_specs():
+        assert f"### `{spec.code}`" in doc_txt, f"docs/ERROR_CODES.md 缺少 {spec.code}"
+        assert spec.doc_url.endswith(f"#{spec.code.lower()}")
+
+    # 2. 典型异常与关键词自动归类
+    assert classify_error(StopRequested("检测到急停热键（F8）")).code == "SR-9001"
+    assert classify_error(StopRequested("游戏窗口不在前台，已停止发送输入")).code == "SR-1004"
+    assert classify_error(BlackFrameError("黑屏")).code == "SR-3002"
+    assert classify_error(CaptureError("WGC 初始化失败")).code == "SR-3001"
+    assert classify_error(CaptureError("未找到可见游戏窗口")).code == "SR-1002"
+    assert classify_error(RuntimeError("未找到官方启动器 Launcher.exe")).code == "SR-2001"
+    assert classify_error(RuntimeError("检测到验证码界面，已安全停止")).code == "SR-2002"
+    assert classify_error(TaskTimeoutError("等待「历练页面」超时"), step_id="stamina").code == "SR-4002"
+    assert classify_error(RuntimeError("调整游戏时间至 0:00 失败"), step_id="stamina").code == "SR-4003"
+    assert classify_error(RuntimeError("咖啡工坊出杯超时"), task_id="coffee").code == "SR-5001"
+    assert classify_error(RuntimeError("所选目录未找到 assets/map.webp"), task_id="map_radar").code == "SR-5003"
+    assert classify_error(TaskTimeoutError("等待未知目标超时")).code == "SR-3004"
+    assert classify_error(RuntimeError("完全未知的一条报错")).code == "SR-9999"
+
+    # 3. 格式化输出与提取
+    msg_err = format_error_message(RuntimeError("未找到官方启动器 Launcher.exe"))
+    assert msg_err.startswith("[SR-2001] ") and "建议：" in msg_err
+    assert extract_error_code(msg_err) == "SR-2001"
+    msg_stop = format_error_message(StopRequested("检测到急停热键（F8）"))
+    assert msg_stop.startswith("[SR-9001] ") and "建议：" not in msg_stop
+
+    # 4. 失败快照与诊断摘要自动带出错误码与手册链接
+    img = np.full((1080, 1920, 3), 90, dtype=np.uint8)
+    frame = ImageFileSource(img).grab()
+    snap = save_failure_snapshot("daily", TaskTimeoutError("等待「进入历练」超时"), frame, step_id="stamina", diagnostics_dir=tmp_path)
+    assert snap is not None
+    report = json.loads((snap / "report.json").read_text(encoding="utf-8"))
+    assert report["error_code"] == "SR-4002"
+    assert report["error_title"] == ERROR_CATALOG["SR-4002"].title
+    summary = build_issue_diagnostic_summary(app_version="1.0.2", is_admin_flag=True, windows=[], diagnostics_dir=tmp_path)
+    assert "SR-4002" in summary
+    assert "#sr-4002" in summary
+
+
+def test_session_log_writer_sanitizes_and_rotates(tmp_path):
+    """验证会话日志脱敏写入与滚动清理。"""
+    from svhp.diagnostics import SessionLogWriter
+
+    created = []
+    for i in range(5):
+        w = SessionLogWriter(tmp_path, keep_last=3)
+        w.write(rf"12:00:0{i} 启动任务 UID:99887766 C:\Users\Alice\test.log")
+        assert w.path is not None
+        created.append(w.path)
+        w.close()
+
+    remaining = sorted(p.name for p in tmp_path.glob("session_*.log"))
+    assert len(remaining) == 3
+    content = (tmp_path / remaining[-1]).read_text(encoding="utf-8")
+    assert "99887766" not in content
+    assert "Alice" not in content
+    assert "UID:***" in content
+    assert r"C:\Users\***" in content
+
+
+def test_run_environment_check_all_ok_and_failure_codes(tmp_path):
+    """离线验证一键环境体检（全通过场景与多项故障/错误码场景）。"""
+    from pathlib import Path
+
+    from svhp.diagnostics import format_environment_check_report, run_environment_check
+
+    fake_launcher = tmp_path / "Launcher.exe"
+    fake_launcher.write_bytes(b"mz")
+    ok_win = WindowInfo(
+        hwnd=100,
+        title="SilverPalace",
+        class_name="UnrealWindow",
+        pid=1234,
+        exe_path=str(fake_launcher),
+        rect=(0, 0, 1920, 1080),
+        ext_bounds=None,
+        client_origin=(0, 0),
+        client_size=(1920, 1080),
+        is_visible=True,
+        is_minimized=False,
+        is_foreground=True,
+    )
+    ok_items = run_environment_check(
+        launcher_path=fake_launcher,
+        is_admin_fn=lambda: True,
+        find_windows_fn=lambda: [ok_win],
+        resolve_launcher_fn=lambda _p: Path(fake_launcher),
+        probe_capture_fn=lambda _hwnd: (True, "wgc", ""),
+        find_spec_fn=lambda _pkg: object(),
+        os_info="Windows 11 (Build 26100)",
+        display_scale_pct=100,
+    )
+    assert len(ok_items) == 6
+    assert all(it.status == "ok" and it.error_code == "" for it in ok_items)
+
+    bad_win = WindowInfo(
+        hwnd=200,
+        title="SilverPalace",
+        class_name="UnrealWindow",
+        pid=1234,
+        exe_path="",
+        rect=(0, 0, 1920, 1200),
+        ext_bounds=None,
+        client_origin=(0, 0),
+        client_size=(1920, 1200),
+        is_visible=True,
+        is_minimized=False,
+        is_foreground=True,
+    )
+    bad_items = run_environment_check(
+        is_admin_fn=lambda: False,
+        find_windows_fn=lambda: [bad_win],
+        resolve_launcher_fn=lambda _p: None,
+        probe_capture_fn=lambda _hwnd: (False, "black", "黑屏"),
+        find_spec_fn=lambda pkg: None if pkg == "rapidocr" else object(),
+        os_info="Windows 10 (Build 19045)",
+        display_scale_pct=125,
+    )
+    codes = {it.error_code for it in bad_items if it.error_code}
+    assert {"SR-1001", "SR-2001", "SR-1003", "SR-3002", "SR-3003"}.issubset(codes)
+    report_txt = format_environment_check_report(bad_items, app_version="1.0.2")
+    assert "SR-1001" in report_txt and "SR-3002" in report_txt and "v1.0.2" in report_txt

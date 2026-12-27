@@ -64,6 +64,16 @@ def _format_rewards_text(marker: MapMarker) -> str:
     return " / ".join(parts)
 
 
+def _format_import_result_message(mode: str, added: int, total: int, notes_count: int = 0) -> str:
+    mode_label = "合并" if mode == "merge" else "覆盖"
+    note_part = (
+        f"，{'导入' if mode == 'replace' else '合并'}备注 {notes_count} 条"
+        if notes_count > 0
+        else ""
+    )
+    return f"导入成功（{mode_label}）：新增已收集 {added} 项{note_part}，当前总计已收集 {total} 项。"
+
+
 def create_big_map_window(
     *,
     on_set_target: Callable[[str | None], None] | None = None,
@@ -74,7 +84,9 @@ def create_big_map_window(
     on_filter_changed: Callable[[set[str], set[str] | None, bool, bool], None] | None = None,
     on_route_changed: Callable[[SurfaceRoute | None], None] | None = None,
     on_collect_and_next: Callable[[str], None] | None = None,
-    on_import_progress: Callable[[Path, str], tuple[int, int]] | None = None,
+    on_batch_collect: Callable[[Sequence[str]], int] | None = None,
+    on_undo_batch_collect: Callable[[], int] | None = None,
+    on_import_progress: Callable[[Path, str], tuple[int, int] | tuple[int, int, int]] | None = None,
     on_export_progress: Callable[[Path, str], None] | None = None,
     on_reload_pack: Callable[[], None] | None = None,
     on_indoor_view_changed: Callable[[IndoorScene | None, IndoorFloor | None], None] | None = None,
@@ -824,6 +836,7 @@ def create_big_map_window(
             self._selected_entry_scene_id: str = ""
             self._selected_entry_xy: tuple[float, float] | None = None
             self._sync_indoor_overlay: bool = True
+            self._undo_batch_count: int = 0
             self._guide_dlg = None
 
             self.setWindowTitle("SVHP · 全城交互地图（F9 切换 · 纯本地只读）")
@@ -999,6 +1012,17 @@ def create_big_map_window(
             self.tree_cats.setIndentation(14)
             self.tree_cats.itemChanged.connect(self._on_tree_item_changed)
             ll.addWidget(self.tree_cats, 1)
+
+            self.btn_batch_collect = QPushButton("✓ 当前筛选全标已收集")
+            self.btn_batch_collect.setToolTip("将当前筛选条件下仍未收集的点位一次性标为已收集（操作前二次确认，支持整批撤销）")
+            self.btn_batch_collect.clicked.connect(self._handle_batch_collect_filtered)
+            ll.addWidget(self.btn_batch_collect)
+
+            self.btn_undo_batch = QPushButton("↩ 撤销上次批量")
+            self.btn_undo_batch.setToolTip("一次性还原最近一次批量标记实际新增的点位（不影响原有已收集点位）")
+            self.btn_undo_batch.setEnabled(False)
+            self.btn_undo_batch.clicked.connect(self._handle_undo_batch_collect)
+            ll.addWidget(self.btn_undo_batch)
 
             row_io = QHBoxLayout()
             row_io.setSpacing(4)
@@ -1330,6 +1354,7 @@ def create_big_map_window(
             skipped: set[str] | None = None,
             notes: dict[str, str] | None = None,
             coord_overrides: dict[str, tuple[float, float]] | None = None,
+            undo_batch_count: int | None = None,
         ) -> None:
             self._pose = pose
             new_col = set(collected)
@@ -1345,14 +1370,28 @@ def create_big_map_window(
                 self._user_notes = dict(notes)
             if coord_overrides is not None:
                 self._coord_overrides = dict(coord_overrides)
+            if undo_batch_count is not None:
+                self._set_undo_batch_count(undo_batch_count)
             self.canvas.set_state(pose, self._collected, target_id, self._skipped)
             if col_changed:
                 self._refresh_tree_counts()
+                if self.edit_search.text().strip():
+                    self._refresh_search_results(self.edit_search.text())
             if col_changed or skip_changed:
                 self._refresh_route_labels()
                 self._refresh_floor_button_labels()
             if self._selected is not None:
                 self._refresh_action_buttons()
+
+        def _set_undo_batch_count(self, count: int) -> None:
+            n = max(0, int(count))
+            self._undo_batch_count = n
+            if n > 0:
+                self.btn_undo_batch.setEnabled(True)
+                self.btn_undo_batch.setText(f"↩ 撤销上次批量 ({n})")
+            else:
+                self.btn_undo_batch.setEnabled(False)
+                self.btn_undo_batch.setText("↩ 撤销上次批量")
 
         def set_markers_only(self, markers: Sequence[MapMarker]) -> None:
             """仅更新点位坐标列表（用于本地微调纠偏后无闪烁即时刷新）。"""
@@ -2384,6 +2423,143 @@ def create_big_map_window(
                 on_toggle_collected(cur_id)
             self.focus_next_route_stop()
 
+        def get_filtered_uncollected_markers(self) -> list[MapMarker]:
+            """返回当前筛选条件下仍处于未收集状态的精确点位列表（与画布筛选保持一致）。"""
+            cats, sub_ids = self._collect_filter_sets()
+            if not cats:
+                return []
+            reg = str(self.combo_region.currentData() or "").strip()
+            hide_in = self.cb_hide_indoor.isChecked()
+            hide_skip = self.cb_hide_skipped.isChecked()
+            out: list[MapMarker] = []
+            for m in self._markers:
+                if m.id in self._collected:
+                    continue
+                if hide_skip and m.id in self._skipped:
+                    continue
+                if self.canvas.is_indoor_mode:
+                    if (
+                        self._current_scene is None
+                        or self._current_floor is None
+                        or m.indoor_scene_id != self._current_scene.id
+                        or m.indoor_floor_id != self._current_floor.id
+                        or m.indoor_xy is None
+                    ):
+                        continue
+                elif hide_in and m.indoor:
+                    continue
+                if reg and m.region != reg:
+                    continue
+                if m.category not in cats:
+                    continue
+                if sub_ids is not None and m.item_id and m.item_id not in sub_ids:
+                    continue
+                out.append(m)
+            return out
+
+        def describe_current_filter_scope(self) -> str:
+            """生成人类可读的当前筛选范围摘要，用于批量标记二次确认提示。"""
+            parts: list[str] = []
+            if self.canvas.is_indoor_mode and self._current_scene is not None and self._current_floor is not None:
+                parts.append(f"室内：{self._current_scene.name} · {self._current_floor.label}")
+            else:
+                reg = str(self.combo_region.currentData() or "").strip()
+                scope_reg = f"城区：{reg}" if reg else "全部城区（地表）"
+                scope_in = "不含室内/地下" if self.cb_hide_indoor.isChecked() else "含室内/地下"
+                parts.append(f"{scope_reg}（{scope_in}）")
+
+            cat_label_map = (
+                {c.id: c.name for c in self._meta.categories}
+                if self._meta.categories
+                else dict(CATEGORY_LABELS)
+            )
+            all_checked = bool(self._cat_tree_items) and all(
+                item.checkState(0) == Qt.CheckState.Checked for item in self._cat_tree_items.values()
+            )
+            if all_checked:
+                parts.append("分类：全部已勾选分类")
+            else:
+                cat_desc: list[str] = []
+                for cid, item in self._cat_tree_items.items():
+                    st = item.checkState(0)
+                    if st == Qt.CheckState.Unchecked:
+                        continue
+                    cname = cat_label_map.get(cid, cid)
+                    if st == Qt.CheckState.Checked or item.childCount() == 0:
+                        cat_desc.append(cname)
+                    else:
+                        sub_names: list[str] = []
+                        for i in range(item.childCount()):
+                            ch = item.child(i)
+                            if ch.checkState(0) == Qt.CheckState.Checked:
+                                data = ch.data(0, Qt.ItemDataRole.UserRole)
+                                sid = data[1] if isinstance(data, tuple) and len(data) == 2 else ""
+                                sm = self._meta.subcat_map.get(sid)
+                                sub_names.append(sm.name if sm is not None else sid)
+                        if len(sub_names) <= 3:
+                            cat_desc.append(f"{cname}（{'、'.join(sub_names)}）")
+                        else:
+                            cat_desc.append(f"{cname}（{'、'.join(sub_names[:3])} 等 {len(sub_names)} 项）")
+                parts.append("分类：" + (" / ".join(cat_desc) if cat_desc else "未勾选任何分类"))
+
+            if self.cb_hide_skipped.isChecked():
+                parts.append("不含暂跳过")
+            return " · ".join(parts)
+
+        def batch_collect_filtered(self, *, confirm: bool = True) -> int:
+            """将当前筛选下未收集点位批量标为已收集；confirm=True 时弹出二次确认防呆框。"""
+            targets = self.get_filtered_uncollected_markers()
+            count = len(targets)
+            if count == 0:
+                self.lbl_status.setText("当前筛选条件下没有未收集点位，无需批量标记")
+                if confirm:
+                    QMessageBox.information(
+                        self,
+                        "无需操作",
+                        "当前筛选条件下没有未收集的点位，无需批量标记。",
+                    )
+                return 0
+            scope = self.describe_current_filter_scope()
+            if confirm:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Question)
+                box.setWindowTitle("确认批量标为已收集")
+                box.setText(
+                    f"筛选范围：{scope}\n"
+                    f"将被标记为已收集的未收集点位：共 {count} 个\n\n"
+                    "此前已收集的点位不受影响，且支持随时点击「撤销上次批量」整批还原。\n"
+                    "确定继续吗？"
+                )
+                btn_ok = box.addButton(f"确认标记 ({count})", QMessageBox.ButtonRole.AcceptRole)
+                btn_cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+                box.setDefaultButton(btn_cancel)
+                box.exec()
+                if box.clickedButton() != btn_ok:
+                    return 0
+            ids = [m.id for m in targets]
+            if on_batch_collect is not None:
+                added = int(on_batch_collect(ids))
+            else:
+                added = 0
+            if added > 0:
+                self.lbl_status.setText(f"已批量标为已收集：{added} 个点位（可点左侧「撤销上次批量」整批还原）")
+            return added
+
+        def undo_last_batch_collect(self) -> int:
+            """整批撤销最近一次批量标记实际新增的点位。"""
+            if on_undo_batch_collect is None or self._undo_batch_count <= 0:
+                return 0
+            reverted = int(on_undo_batch_collect())
+            if reverted > 0:
+                self.lbl_status.setText(f"已撤销上次批量标记：还原 {reverted} 个点位")
+            return reverted
+
+        def _handle_batch_collect_filtered(self) -> None:
+            self.batch_collect_filtered(confirm=True)
+
+        def _handle_undo_batch_collect(self) -> None:
+            self.undo_last_batch_collect()
+
         def _handle_import_progress(self) -> None:
             if on_import_progress is None:
                 return
@@ -2410,8 +2586,16 @@ def create_big_map_window(
             else:
                 return
             try:
-                added, total = on_import_progress(Path(chosen), mode)
-                QMessageBox.information(self, "导入完成", f"导入成功（{mode}）：新增 {added} 项，当前总计已收集 {total} 项。")
+                res = on_import_progress(Path(chosen), mode)
+                if len(res) >= 3:
+                    added, total, notes_cnt = int(res[0]), int(res[1]), int(res[2])
+                else:
+                    added, total, notes_cnt = int(res[0]), int(res[1]), 0
+                QMessageBox.information(
+                    self,
+                    "导入完成",
+                    _format_import_result_message(mode, added, total, notes_cnt),
+                )
             except Exception as exc:  # noqa: BLE001
                 QMessageBox.warning(self, "导入失败", f"读取进度文件失败：{exc}")
 

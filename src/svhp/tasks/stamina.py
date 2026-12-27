@@ -1,9 +1,9 @@
-"""历练清体力任务：日常筹备（实战锻炼 / 动机分析 / 资金筹集）自动进本、4人轮切战斗、寻光团领奖与原地连刷。
+"""历练清体力任务：支持 5 大分类（日常筹备 / 行装整顿 / 手法积累 / 潜质探索 / 重案回顾）自动进本、选阶、战斗、寻光团领奖与原地连刷。
 
-安全硬边界（基于 1920×1080 纯客户区 9 帧实拍校准）：
+安全硬边界（基于 1920×1080 纯客户区实拍校准）：
 - 绝不点击右上角 `+` 买体力，硬拦截任何「补充精力 / 精力不足 / 购买 / 晶体 / 稳定剂 / 充值」弹窗；
 - 领奖确认区物理隔离在右侧 x>=0.50，硬禁误点左侧「放弃奖励」；
-- 仅消耗自然精力：>=60 选 x2（耗60），30~59 选 x1（耗30），<30 立即退出；全程支持 F8 秒停且必释放按键。
+- 仅消耗自然精力：30 精力副本支持 x2（耗60）或 x1（耗30），重案回顾单次耗 60 且遵守本周奖励次数限制；全程支持 F8 秒停且必释放按键。
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import numpy as np
 from svhp.capture import BlackFrameError
 from svhp.coords import NormBox
 from svhp.engine import BotContext, TaskTimeoutError, register_task
-from svhp.tasks.nav import detect_page
+from svhp.tasks.nav import ROI_HUD_KEYS, detect_page
 from svhp.tasks.todo import ROI_TABS as ROI_TODO_TABS
 from svhp.vision import MatchResult, OcrBox, OcrEngine, find_text
 
@@ -26,18 +26,23 @@ log = logging.getLogger("svhp")
 
 # ---------- 1920×1080 实拍校准 ROI ----------
 ROI_HUB_STAMINA: NormBox = (0.78, 0.02, 0.90, 0.10)      # 历练页右上精力（避开 x>0.89 的 + 号）
-ROI_LEFT_CATS: NormBox = (0.12, 0.27, 0.28, 0.86)        # 历练左侧分类栏
-ROI_PREP_CARDS: NormBox = (0.28, 0.26, 0.90, 0.52)       # 日常筹备三张副本卡片区
+ROI_LEFT_CATS: NormBox = (0.12, 0.25, 0.28, 0.86)        # 历练左侧分类栏（含 6 项完整分类）
+ROI_PREP_CARDS: NormBox = (0.28, 0.26, 0.90, 0.52)       # 日常筹备三张副本卡片区（兼容保留）
+ROI_CARDS_AREA: NormBox = (0.27, 0.25, 0.90, 0.85)       # 历练右侧通用卡片区（兼容竖卡与 2×3/3×3 网格卡）
 ROI_MAP_TP: NormBox = (0.72, 0.84, 0.96, 0.96)           # 地图页右下「快速移动」
 ROI_INTERACT: NormBox = (0.45, 0.48, 0.68, 0.56)         # 大世界中央交互提示「F 开启历练 / 领取奖励」
-ROI_HOURGLASS_BANNER: NormBox = (0.18, 0.12, 0.82, 0.55) # 传送落地后沙漏上方悬浮标识（避开OSD/小地图/右上栏/UID）
+ROI_HOURGLASS_BANNER: NormBox = (0.22, 0.04, 0.80, 0.55) # 传送落地后沙漏/钟楼/表盘上方悬浮标识（上扩至 0.04 覆盖行装整顿）
 ROI_STAGE_STAMINA: NormBox = (0.81, 0.02, 0.93, 0.10)    # 选阶页右上精力
+ROI_STAGE_WEEKLY: NormBox = (0.01, 0.08, 0.26, 0.14)     # 重案回顾选阶页左上「本周可收取奖励次数：x/3」
+ROI_STAGE_LIST: NormBox = (0.01, 0.09, 0.22, 0.62)       # 选阶页左侧阶级列表（一阶~六阶）
+ROI_STAGE_DETAIL: NormBox = (0.73, 0.08, 0.98, 0.18)     # 选阶页右上当前已选阶级详情标题
 ROI_STAGE_ENTER: NormBox = (0.74, 0.84, 0.98, 0.96)      # 选阶页右下「进入历练」
-ROI_COMBAT_OBJ: NormBox = (0.01, 0.21, 0.24, 0.31)       # 战斗左侧「击败所有敌人：x/y」
+ROI_TEAM_START: NormBox = (0.78, 0.84, 0.99, 0.97)       # 搭档编队确认页右下「开始战斗」（重案回顾等）
+ROI_COMBAT_OBJ: NormBox = (0.01, 0.21, 0.24, 0.31)       # 战斗左侧「击败所有敌人：x/y / 击败“xxx” / 历练完成」
 ROI_COMBAT_HINTS: NormBox = (0.90, 0.45, 0.99, 0.66)     # 战斗右侧「简化模式 / 锁定 / 化解 / 闪避」
 ROI_DEFEND_PROMPT: NormBox = (0.38, 0.44, 0.62, 0.76)    # 简化模式子弹时间中央「化解 / 闪避」提示
 ROI_REWARD_MARKER: NormBox = (0.16, 0.14, 0.84, 0.72)    # 战后视野中景短距离光团标记（避开左侧主线距离）
-ROI_REWARD_GLOW: NormBox = (0.10, 0.18, 0.90, 0.74)      # 战后蓝紫白发光奖励无限环视觉检测区（避开四周HUD）
+ROI_REWARD_GLOW: NormBox = (0.10, 0.18, 0.90, 0.66)      # 战后蓝紫白发光奖励无限环视觉检测区（避开四周HUD与底部地砖反光）
 ROI_POPUP_STAMINA: NormBox = (0.86, 0.02, 0.99, 0.09)    # 领奖倍率弹窗右上精力
 ROI_POPUP_BODY: NormBox = (0.24, 0.24, 0.76, 0.78)       # 弹窗正文（含风险买体力拦截与 x1/x2 选项）
 ROI_POPUP_CONFIRM: NormBox = (0.50, 0.65, 0.72, 0.77)    # 仅右侧「领取奖励」，物理隔离左侧「放弃奖励」
@@ -46,12 +51,41 @@ ROI_RESULT_BTNS: NormBox = (0.25, 0.85, 0.75, 0.96)      # 结算页底部「退
 
 SINGLE_COST = 30
 DOUBLE_COST = 60
+WEEKLY_BOSS_COST = 60
 MAX_ROUNDS_SAFE = 10
+POST_COMBAT_SETTLE_S = 2.5  # 战斗结束后静候光团与距离浮标生成稳定的时长（秒）
 
 _STAMINA_RE = re.compile(r"(\d{1,3})\s*/\s*(\d{2,3})")
+_WEEKLY_RE = re.compile(r"(\d{1,2})\s*/\s*(\d{1,2})")
 _OBJ_PROGRESS_RE = re.compile(r"(\d{1,2})\s*/\s*(\d{1,2})")
 _SHORT_DIST_RE = re.compile(r"^(\d{1,2})\s*M$", re.IGNORECASE)
 _REFILL_BLOCK_WORDS = ("补充精力", "精力不足", "购买精力", "使用晶体", "消耗晶体", "稳定剂", "充值", "购买")
+
+STAMINA_CATEGORIES: tuple[str, ...] = (
+    "日常筹备",
+    "行装整顿",
+    "手法积累",
+    "潜质探索",
+    "重案回顾",
+)
+
+STAGE_TIERS: tuple[tuple[int, str], ...] = (
+    (0, "自动最高阶（推荐）"),
+    (1, "一阶"),
+    (2, "二阶"),
+    (3, "三阶"),
+    (4, "四阶"),
+    (5, "五阶"),
+    (6, "六阶"),
+)
+_STAGE_TIER_NAMES: dict[int, str] = {
+    1: "一阶",
+    2: "二阶",
+    3: "三阶",
+    4: "四阶",
+    5: "五阶",
+    6: "六阶",
+}
 
 
 @dataclass(frozen=True)
@@ -60,16 +94,82 @@ class StaminaTargetSpec:
     desc: str
     card_roi: NormBox
     go_norm: tuple[float, float]
+    category: str = "日常筹备"
+    layout: str = "grid"              # "grid"（横版多列卡）| "tall"（竖版长卡）
+    scroll_axis: str = "none"         # "none" | "horizontal" | "vertical"
+    single_cost: int = SINGLE_COST    # 单次消耗精力（30 或 60）
+    allow_double: bool = True         # 是否支持双倍领取（重案回顾为 False）
+    direct_stage_page: bool = False   # 点击「前往」是否直达选阶页（重案回顾为 True）
+    has_weekly_limit: bool = False    # 选阶页是否含「本周可收取奖励次数」（重案回顾为 True）
+    has_team_confirm: bool = False    # 点「进入历练」后是否经过搭档「开始战斗」确认页
+    has_intro_cg: bool = False        # 进本后是否有约 10s 不可操作开场 CG
 
 
-# 日常筹备 3 选 1（实测 1920×1080 卡片区间与「前往」按钮中心）
+# 5 大分类、25 个副本（前 3 项保持原有日常筹备顺序以严格向后兼容）
 STAMINA_TARGETS: tuple[StaminaTargetSpec, ...] = (
-    StaminaTargetSpec("实战锻炼", "阅历提升材料（经验书）", (0.28, 0.27, 0.50, 0.50), (0.453, 0.426)),
-    StaminaTargetSpec("动机分析", "动机加深材料", (0.48, 0.27, 0.70, 0.50), (0.651, 0.426)),
-    StaminaTargetSpec("资金筹集", "盎司（基础货币）", (0.68, 0.27, 0.90, 0.50), (0.849, 0.426)),
+    # --- 日常筹备（1×3 横卡，30 精力，支持双倍） ---
+    StaminaTargetSpec("实战锻炼", "阅历提升材料（经验书）", (0.28, 0.27, 0.50, 0.50), (0.453, 0.426), category="日常筹备"),
+    StaminaTargetSpec("动机分析", "动机加深材料", (0.48, 0.27, 0.70, 0.50), (0.651, 0.426), category="日常筹备"),
+    StaminaTargetSpec("资金筹集", "盎司（基础货币）", (0.68, 0.27, 0.90, 0.50), (0.849, 0.426), category="日常筹备"),
+    # --- 行装整顿（4 列竖卡横向拖拽翻页，30 精力，支持双倍） ---
+    StaminaTargetSpec("狼王的狩猎", "火与烬 / 城市的螺丝", (0.28, 0.27, 0.43, 0.82), (0.351, 0.775), category="行装整顿", layout="tall", scroll_axis="horizontal"),
+    StaminaTargetSpec("督察的管制", "嗨，方块杰克 / 狩猎与被猎", (0.43, 0.27, 0.58, 0.82), (0.498, 0.774), category="行装整顿", layout="tall", scroll_axis="horizontal"),
+    StaminaTargetSpec("乱党的骚动", "服务与保护 / 精英主义", (0.57, 0.27, 0.73, 0.82), (0.645, 0.774), category="行装整顿", layout="tall", scroll_axis="horizontal"),
+    StaminaTargetSpec("滚石的炮火", "天授君权 / 生命伪像", (0.72, 0.27, 0.88, 0.82), (0.793, 0.774), category="行装整顿", layout="tall", scroll_axis="horizontal"),
+    StaminaTargetSpec("异国的挑战", "街头泥土联盟 / 侍从的准则", (0.28, 0.27, 0.88, 0.82), (0.501, 0.774), category="行装整顿", layout="tall", scroll_axis="horizontal"),
+    StaminaTargetSpec("骑士的决斗", "比银河更早的光 / 医者的宣誓", (0.28, 0.27, 0.88, 0.82), (0.648, 0.774), category="行装整顿", layout="tall", scroll_axis="horizontal"),
+    StaminaTargetSpec("飞驰的灯影", "百年学术积累 / 降灵的私语", (0.28, 0.27, 0.88, 0.82), (0.796, 0.774), category="行装整顿", layout="tall", scroll_axis="horizontal"),
+    StaminaTargetSpec("逃犯的计谋", "群花与命运 / 天生银汤匙", (0.28, 0.27, 0.88, 0.82), (0.794, 0.775), category="行装整顿", layout="tall", scroll_axis="horizontal"),
+    # --- 手法积累（2×3 横卡，30 精力，支持双倍） ---
+    StaminaTargetSpec("英雄的道路", "手法钻研材料-英雄", (0.28, 0.27, 0.50, 0.47), (0.454, 0.425), category="手法积累"),
+    StaminaTargetSpec("护卫的刚韧", "手法钻研材料-护卫", (0.48, 0.27, 0.70, 0.47), (0.651, 0.425), category="手法积累"),
+    StaminaTargetSpec("凶手的执意", "手法钻研材料-凶手", (0.68, 0.27, 0.90, 0.47), (0.849, 0.425), category="手法积累"),
+    StaminaTargetSpec("亡者的谕示", "手法钻研材料-亡者", (0.28, 0.46, 0.50, 0.67), (0.453, 0.617), category="手法积累"),
+    StaminaTargetSpec("救星的援手", "手法钻研材料-救星", (0.48, 0.46, 0.70, 0.67), (0.651, 0.617), category="手法积累"),
+    StaminaTargetSpec("证人的裁决", "手法钻研材料-证人", (0.68, 0.46, 0.90, 0.67), (0.849, 0.617), category="手法积累"),
+    # --- 潜质探索（3 列多行横卡，第 3 行需下滚，30 精力，支持双倍） ---
+    StaminaTargetSpec("燃烧实验", "潜质突破材料-燃烧", (0.28, 0.27, 0.50, 0.47), (0.454, 0.425), category="潜质探索", scroll_axis="vertical"),
+    StaminaTargetSpec("凝结实验", "潜质突破材料-凝结", (0.48, 0.27, 0.70, 0.47), (0.651, 0.425), category="潜质探索", scroll_axis="vertical"),
+    StaminaTargetSpec("电激实验", "潜质突破材料-电激", (0.68, 0.27, 0.90, 0.47), (0.849, 0.425), category="潜质探索", scroll_axis="vertical"),
+    StaminaTargetSpec("重力实验", "潜质突破材料-重力", (0.28, 0.46, 0.50, 0.67), (0.453, 0.617), category="潜质探索", scroll_axis="vertical"),
+    StaminaTargetSpec("辐射实验", "潜质突破材料-辐射", (0.48, 0.46, 0.70, 0.67), (0.651, 0.617), category="潜质探索", scroll_axis="vertical"),
+    StaminaTargetSpec("纯化实验", "潜质突破材料-纯化", (0.68, 0.46, 0.90, 0.67), (0.849, 0.617), category="潜质探索", scroll_axis="vertical"),
+    StaminaTargetSpec("腐化实验", "潜质突破材料-腐化", (0.28, 0.54, 0.50, 0.78), (0.453, 0.713), category="潜质探索", scroll_axis="vertical"),
+    # --- 重案回顾（竖卡，60 精力单倍，点前往直达选阶页，含周次数限制 + 搭档编队页 + 10s 开场 CG） ---
+    StaminaTargetSpec(
+        "永恒与瞬息",
+        "瓶中小人胚胎（60精力/周限3次）",
+        (0.28, 0.27, 0.43, 0.82),
+        (0.350, 0.775),
+        category="重案回顾",
+        layout="tall",
+        scroll_axis="none",
+        single_cost=WEEKLY_BOSS_COST,
+        allow_double=False,
+        direct_stage_page=True,
+        has_weekly_limit=True,
+        has_team_confirm=True,
+        has_intro_cg=True,
+    ),
 )
 DEFAULT_STAMINA_TARGET = STAMINA_TARGETS[0].name
 _TARGET_MAP: dict[str, StaminaTargetSpec] = {t.name: t for t in STAMINA_TARGETS}
+
+
+def list_stamina_categories() -> tuple[str, ...]:
+    """返回全部支持的历练分类（保持展示顺序）。"""
+    return STAMINA_CATEGORIES
+
+
+def stamina_targets_by_category(category: str) -> tuple[StaminaTargetSpec, ...]:
+    """返回指定历练分类下的全部副本配置。"""
+    cat = str(category or "").strip()
+    return tuple(t for t in STAMINA_TARGETS if t.category == cat)
+
+
+def stage_tier_label(tier: int) -> str:
+    """将选阶数值转为中文标签（0 -> '自动最高阶'，1..6 -> '一阶'..'六阶'）。"""
+    return _STAGE_TIER_NAMES.get(int(tier), "自动最高阶")
 
 
 @dataclass(frozen=True)
@@ -139,7 +239,7 @@ _VALID_CLAIM_MODES = {m[0] for m in CLAIM_MODES}
 
 @dataclass(frozen=True)
 class CombatConfig:
-    """战斗、领奖倍率与战后寻光团策略配置（供 GUI「设置」页与脚本复用）。"""
+    """战斗、选阶、领奖倍率与战后寻光团策略配置（供 GUI「设置」页与脚本复用）。"""
 
     mode: str = "auto"
     main_slot: int = 1
@@ -148,6 +248,8 @@ class CombatConfig:
     auto_defend: bool = True
     reward_timeout_s: float = 65.0
     claim_mode: str = "double"
+    stage_tier: int = 0  # 0=自动最高阶，1..6=一阶..六阶
+    auto_night_time: bool = True  # 清体力前自动将白天/黄昏调至深夜 0:00（提升室外光团识别率）
 
     def to_dict(self) -> dict:
         return {
@@ -158,6 +260,8 @@ class CombatConfig:
             "auto_defend": bool(self.auto_defend),
             "reward_timeout_s": float(self.reward_timeout_s),
             "claim_mode": self.claim_mode,
+            "stage_tier": int(self.stage_tier),
+            "auto_night_time": bool(self.auto_night_time),
         }
 
 
@@ -210,6 +314,14 @@ def normalize_combat_config(raw: CombatConfig | dict | None = None) -> CombatCon
     if claim_mode not in _VALID_CLAIM_MODES:
         claim_mode = "double"
 
+    try:
+        stage_tier = int(data.get("stage_tier", 0))
+    except (TypeError, ValueError):
+        stage_tier = 0
+    stage_tier = max(0, min(6, stage_tier))
+
+    auto_night_time = bool(data.get("auto_night_time", True))
+
     return CombatConfig(
         mode=mode,
         main_slot=main_slot,
@@ -218,6 +330,8 @@ def normalize_combat_config(raw: CombatConfig | dict | None = None) -> CombatCon
         auto_defend=auto_defend,
         reward_timeout_s=reward_timeout_s,
         claim_mode=claim_mode,
+        stage_tier=stage_tier,
+        auto_night_time=auto_night_time,
     )
 
 
@@ -247,12 +361,29 @@ def parse_stamina(lines: list[OcrBox]) -> tuple[int, int] | None:
     return None
 
 
+def parse_weekly_remaining(lines: list[OcrBox]) -> tuple[int, int] | None:
+    """从重案回顾选阶页左上解析 `本周可收取奖励次数：x/3`，返回 (剩余次数, 上限)。"""
+    for line in lines:
+        if line.confidence < 0.65:
+            continue
+        compact = line.text.replace(" ", "")
+        if "次数" not in compact and "本周" not in compact and "奖励" not in compact:
+            continue
+        m = _WEEKLY_RE.search(compact)
+        if not m:
+            continue
+        rem, cap = int(m.group(1)), int(m.group(2))
+        if 0 <= rem <= cap and 1 <= cap <= 20:
+            return rem, cap
+    return None
+
+
 def is_lilian_page(image: np.ndarray, ocr: OcrEngine) -> bool:
     """判断当前是否处于「待办事项 -> 历练」页面。"""
     if parse_stamina(ocr.read(image, roi=ROI_HUB_STAMINA)) is None:
         return False
     cats = ocr.read(image, roi=ROI_LEFT_CATS)
-    return find_text(cats, ["日常筹备", "潜质探索", "行装整顿"], min_confidence=0.70) is not None
+    return find_text(cats, ["日常筹备", "潜质探索", "行装整顿", "手法积累", "重案回顾"], min_confidence=0.70) is not None
 
 
 def parse_combat_progress(lines: list[OcrBox]) -> tuple[int, int] | None:
@@ -269,13 +400,34 @@ def parse_combat_progress(lines: list[OcrBox]) -> tuple[int, int] | None:
     return None
 
 
+def _has_overworld_hud(image: np.ndarray, ocr: OcrEngine) -> bool:
+    """判断右下角是否显示大世界非战斗探索键位（功能轮盘 / 召唤马匹 / 跳跃），与历练战斗技能栏物理互斥。"""
+    hud_lines = ocr.read(image, roi=ROI_HUD_KEYS)
+    return find_text(hud_lines, ["功能轮盘", "召唤马匹", "跳跃"], min_confidence=0.70) is not None
+
+
+def _has_defeat_objective(obj_lines: list[OcrBox]) -> bool:
+    """判断左侧目标栏是否出现独立战斗目标（以「击败」开头，防大世界支线任务文案中间夹杂「击败」误触）。"""
+    for line in obj_lines:
+        if line.confidence < 0.65:
+            continue
+        txt = line.text.strip().lstrip("·•-— ")
+        if txt.startswith("击败"):
+            return True
+    return False
+
+
 def is_in_combat(image: np.ndarray, ocr: OcrEngine) -> bool:
-    """判断是否处于历练战斗中（左侧「击败所有敌人」或右侧「锁定+闪避」提示）。"""
+    """判断是否处于历练战斗中（兼容小怪计数「击败所有敌人：x/y」、Boss 目标「击败“xxx”」与右侧操作提示，严格排除大世界追踪任务）。"""
     obj_lines = ocr.read(image, roi=ROI_COMBAT_OBJ)
+    if find_text(obj_lines, ["历练完成"], min_confidence=0.70) is not None:
+        return False
     prog = parse_combat_progress(obj_lines)
     if prog is not None:
         return prog[0] < prog[1]
-    if find_text(obj_lines, ["击败所有敌人", "击败敌人"], min_confidence=0.65) is not None:
+    if _has_defeat_objective(obj_lines):
+        if _has_overworld_hud(image, ocr):
+            return False
         return True
     hints = ocr.read(image, roi=ROI_COMBAT_HINTS)
     has_lock = find_text(hints, ["锁定"], min_confidence=0.70) is not None
@@ -306,14 +458,16 @@ def _inspect_combat_frame(image: np.ndarray, ocr: OcrEngine) -> tuple[bool, str 
     返回 (in_combat, end_reason)。
     """
     obj_lines = ocr.read(image, roi=ROI_COMBAT_OBJ)
+    if find_text(obj_lines, ["历练完成"], min_confidence=0.70) is not None:
+        return False, "检测到左侧「历练完成」"
     prog = parse_combat_progress(obj_lines)
     if prog is not None:
         if prog[0] >= prog[1]:
             return False, f"战斗目标已完成（{prog[0]}/{prog[1]}）"
-        # 左侧明确还有未击败敌人：仅再确认一次是否已意外弹出领取交互，省掉其余战后 OCR
+        # 左侧明确还有未击败敌人：直接判定仍在战斗中，省掉其余战后 OCR
         return True, None
 
-    if find_text(obj_lines, ["击败所有敌人", "击败敌人"], min_confidence=0.65) is not None:
+    if _has_defeat_objective(obj_lines) and not _has_overworld_hud(image, ocr):
         return True, None
 
     # 未见到左侧战斗目标时，先查战后强正证据
@@ -355,8 +509,8 @@ def find_reward_marker(image: np.ndarray, ocr: OcrEngine) -> tuple[int, int, int
 def find_reward_glow(image: np.ndarray) -> tuple[int, int, int, int] | None:
     """纯视觉检测战后蓝紫白发光奖励无限环（仅在离战寻光团阶段使用，零 OCR 开销）。
 
-    特征：极亮近白核心（V>=238, S<=75）被高占比蓝紫/冰蓝柔光晕（H in [100,155]）包裹，
-    且轮廓呈横向椭圆/无限环（0.8 <= bw/bh <= 5.0）。
+    特征：极亮近白核心（V>=238, S<=75）被显著蓝紫/靛紫柔光晕（H in [116,155]）包裹，
+    轮廓呈横向椭圆/无限环（0.8 <= bw/bh <= 5.0），且外围大框非大片高亮天空（防蓝天白云误检）。
     返回 (est_dist_m, cx, cy, area) 或 None。
     """
     if image is None or image.size == 0:
@@ -373,7 +527,9 @@ def find_reward_glow(image: np.ndarray) -> tuple[int, int, int, int] | None:
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
     core = ((val >= 238) & (sat <= 75)).astype(np.uint8)
-    halo = ((hue >= 100) & (hue <= 155) & (sat >= 30) & (val >= 115)).astype(np.uint8)
+    halo = ((hue >= 100) & (hue <= 155) & (sat >= 22) & (val >= 115)).astype(np.uint8)
+    # 奖励光团实测带显著蓝紫/靛紫辉光（H in [116,155]），而晴朗蓝天白云为纯青蓝（H≈100~105）
+    purple_halo = ((hue >= 116) & (hue <= 155) & (sat >= 22) & (val >= 115)).astype(np.uint8)
 
     num, _, stats, centroids = cv2.connectedComponentsWithStats(core, connectivity=8)
     best: tuple[float, int, int, int, int] | None = None
@@ -390,7 +546,14 @@ def find_reward_glow(image: np.ndarray) -> tuple[int, int, int, int] | None:
         ya, yb = max(0, by - 20), min(rh, by + bh + 20)
         xa, xb = max(0, bx - 25), min(rw, bx + bw + 25)
         halo_score = float(halo[ya:yb, xa:xb].mean())
-        if halo_score < 0.30:
+        purple_score = float(purple_halo[ya:yb, xa:xb].mean())
+        if halo_score < 0.22 or purple_score < 0.22:
+            continue
+        # 拒绝明亮天空大背景中的白云（真光团是局部发光体，外围大框不会整片高亮）
+        ya2, yb2 = max(0, by - 60), min(rh, by + bh + 60)
+        xa2, xb2 = max(0, bx - 70), min(rw, bx + bw + 70)
+        outer_bright = float((val[ya2:yb2, xa2:xb2] >= 180).mean())
+        if outer_bright >= 0.72:
             continue
         cx = x0 + int(round(float(centroids[i][0])))
         cy = y0 + int(round(float(centroids[i][1])))
@@ -398,7 +561,7 @@ def find_reward_glow(image: np.ndarray) -> tuple[int, int, int, int] | None:
         scale = (1920.0 * 1080.0) / max(1.0, float(w * h))
         ref_area = int(round(area * scale))
         est_dist = 4 if ref_area >= 12000 else (9 if ref_area >= 3000 else 16)
-        score = halo_score * 100.0 + min(ref_area, 8000) / 80.0
+        score = purple_score * 80.0 + halo_score * 30.0 + min(ref_area, 8000) / 40.0
         if best is None or score > best[0]:
             best = (score, est_dist, cx, cy, ref_area)
 
@@ -426,12 +589,17 @@ def inspect_multiplier_popup(image: np.ndarray, ocr: OcrEngine) -> tuple[str, in
 
 
 def inspect_result_page(image: np.ndarray, ocr: OcrEngine) -> tuple[bool, MatchResult | None, MatchResult | None]:
-    """检查历练结算页；返回 (is_result, again_btn, exit_btn)。"""
+    """检查历练结算页；返回 (is_result, again_btn, exit_btn)。
+
+    常规副本底部为「退出历练 / 再来一次」；重案回顾底部为居中单个「确认」（点击即退出返回大世界）。
+    """
     if find_text(ocr.read(image, roi=ROI_RESULT_TITLE), ["历练成功", "历练完成"], min_confidence=0.70) is None:
         return False, None, None
     btns = ocr.read(image, roi=ROI_RESULT_BTNS)
     again = find_text(btns, ["再来一次"], min_confidence=0.75)
     exit_btn = find_text(btns, ["退出历练"], min_confidence=0.75)
+    if exit_btn is None:
+        exit_btn = find_text(btns, ["确认"], min_confidence=0.75)
     return True, again, exit_btn
 
 
@@ -475,7 +643,7 @@ def _walk_to_hourglass_and_open(
 
             banner = find_text(
                 ctx.read_ocr(frame, roi=ROI_HOURGLASS_BANNER),
-                [spec.name, "日常筹备"],
+                [spec.name, spec.category],
                 min_confidence=0.70,
             )
             if banner is not None:
@@ -510,6 +678,7 @@ def _wait_stage_enter_with_retry(
     *,
     timeout_s: float = 10.0,
     retry_after_s: float = 2.0,
+    allow_f_retry: bool = True,
 ):
     """等待选阶页「进入历练」按钮；若按 F 后仍停留在 hud 且可见「开启历练」，允许补按一次 F。"""
     start = ctx._clock()
@@ -535,7 +704,8 @@ def _wait_stage_enter_with_retry(
             return frame, hit
 
         if (
-            not retried_f
+            allow_f_retry
+            and not retried_f
             and ctx._clock() >= retry_at
             and find_text(ctx.read_ocr(frame, roi=ROI_INTERACT), ["开启历练"], min_confidence=0.70) is not None
             and detect_page(frame.image, ctx.ocr).page == "hud"
@@ -550,38 +720,210 @@ def _wait_stage_enter_with_retry(
         ctx.sleep(0.4)
 
 
-def _ensure_daily_prep_cards(ctx: BotContext, frame, spec: StaminaTargetSpec):
-    """确认历练页已切到「日常筹备」且目标副本卡片可见；必要时安全补点左栏「日常筹备」。"""
-    if find_text(ctx.read_ocr(frame, roi=ROI_PREP_CARDS), [spec.name], min_confidence=0.70) is not None:
-        return frame
+def _match_go_for_title(
+    cards_lines: list[OcrBox],
+    title_hit: MatchResult,
+    spec: StaminaTargetSpec,
+    *,
+    frame_w: float = 1920.0,
+    frame_h: float = 1080.0,
+) -> MatchResult | None:
+    """根据目标卡片标题坐标，从同一批卡片 OCR 结果中匹配归属该卡片的「前往」按钮。"""
+    tx = title_hit.center[0] / max(1.0, frame_w)
+    ty = title_hit.center[1] / max(1.0, frame_h)
+    best: tuple[float, OcrBox] | None = None
+    for line in cards_lines:
+        if line.confidence < 0.70 or "前往" not in line.text:
+            continue
+        gx = line.center[0] / max(1.0, frame_w)
+        gy = line.center[1] / max(1.0, frame_h)
+        if spec.layout == "tall":
+            # 竖版长卡：标题在左上 (y≈0.296)，「前往」在同卡底部中央 (y≈0.774, gx ≈ tx + 0.031)
+            if not (tx - 0.05 <= gx <= tx + 0.10 and 0.70 <= gy <= 0.85):
+                continue
+            dist = abs(gx - (tx + 0.031))
+        else:
+            # 横版网格卡：标题在右上，「前往」在其正下方偏右 (gx ≈ tx + 0.014, gy ≈ ty + 0.124)
+            if not (tx - 0.06 <= gx <= tx + 0.08 and ty + 0.07 <= gy <= ty + 0.18):
+                continue
+            dist = abs(gx - (tx + 0.014)) + abs(gy - (ty + 0.124))
+        if best is None or dist < best[0]:
+            best = (dist, line)
+    if best is None:
+        return None
+    return find_text([best[1]], ["前往"], min_confidence=0.70)
 
+
+def _locate_card_and_go(
+    ctx: BotContext,
+    frame,
+    spec: StaminaTargetSpec,
+) -> tuple[MatchResult | None, MatchResult | None]:
+    """在当前帧查找目标卡片标题与其「前往」按钮；返回 (title_hit, go_hit)。"""
+    img = frame.image
+    fw = float(img.shape[1]) if img is not None and img.size else 1920.0
+    fh = float(img.shape[0]) if img is not None and img.size else 1080.0
+
+    # 日常筹备优先兼容历史 ROI_PREP_CARDS + spec.card_roi 路径
+    if spec.category == "日常筹备":
+        prep_lines = ctx.read_ocr(frame, roi=ROI_PREP_CARDS)
+        title_hit = find_text(prep_lines, [spec.name], min_confidence=0.70)
+        if title_hit is not None:
+            go_hit = _match_go_for_title(prep_lines, title_hit, spec, frame_w=fw, frame_h=fh)
+            if go_hit is None:
+                go_hit = find_text(ctx.read_ocr(frame, roi=spec.card_roi), ["前往"], min_confidence=0.70)
+            return title_hit, go_hit
+
+    cards_lines = ctx.read_ocr(frame, roi=ROI_CARDS_AREA)
+    title_hit = find_text(cards_lines, [spec.name], min_confidence=0.70)
+    if title_hit is None:
+        return None, None
+    go_hit = _match_go_for_title(cards_lines, title_hit, spec, frame_w=fw, frame_h=fh)
+    if go_hit is None and spec.scroll_axis == "none":
+        go_hit = find_text(ctx.read_ocr(frame, roi=spec.card_roi), ["前往"], min_confidence=0.70)
+    return title_hit, go_hit
+
+
+def _find_left_category(ctx: BotContext, frame, category: str):
+    """在历练左侧分类栏定位指定分类；若未立即可见则轻滚左栏后重试。"""
+    cat_hit = find_text(ctx.read_ocr(frame, roi=ROI_LEFT_CATS), [category], min_confidence=0.70)
+    if cat_hit is not None:
+        return frame, cat_hit
+    for clicks in (-4, 4):
+        ctx.scroll_norm(0.19, 0.54, clicks, cooldown_s=0.4)
+        frame = ctx.grab()
+        cat_hit = find_text(ctx.read_ocr(frame, roi=ROI_LEFT_CATS), [category], min_confidence=0.70)
+        if cat_hit is not None:
+            return frame, cat_hit
+    return ctx.wait_for(
+        lambda f: find_text(ctx.read_ocr(f, roi=ROI_LEFT_CATS), [category], min_confidence=0.70),
+        timeout_s=4.0,
+        poll_s=0.35,
+        desc=f"历练左栏「{category}」",
+    )
+
+
+def _ensure_category_and_find_go(
+    ctx: BotContext,
+    frame,
+    spec: StaminaTargetSpec,
+) -> tuple[object, MatchResult | None]:
+    """切换到目标所属左侧分类，并在必要时平滑横拖/下滚找到目标卡片及其「前往」按钮。"""
+    title_hit, go_hit = _locate_card_and_go(ctx, frame, spec)
+    if title_hit is not None and (go_hit is not None or spec.scroll_axis == "none"):
+        return frame, go_hit
+
+    # 切到对应左侧分类（最多尝试 2 次，防首击被吞）
     for attempt in range(2):
-        cat_hit = find_text(ctx.read_ocr(frame, roi=ROI_LEFT_CATS), ["日常筹备"], min_confidence=0.70)
-        if cat_hit is None:
-            frame, cat_hit = ctx.wait_for(
-                lambda f: find_text(ctx.read_ocr(f, roi=ROI_LEFT_CATS), ["日常筹备"], min_confidence=0.70),
-                timeout_s=4.0,
-                poll_s=0.35,
-                desc="历练左栏「日常筹备」",
-            )
-        log.info("当前未在「日常筹备」卡片页，点击左栏「日常筹备」寻找「%s」(%d/2)...", spec.name, attempt + 1)
+        frame, cat_hit = _find_left_category(ctx, frame, spec.category)
+        log.info("切换到历练左栏「%s」寻找副本「%s」(%d/2)...", spec.category, spec.name, attempt + 1)
         ctx.click_match(cat_hit, frame, cooldown_s=0.6)
-        try:
-            frame, _ = ctx.wait_for(
-                lambda f: find_text(ctx.read_ocr(f, roi=ROI_PREP_CARDS), [spec.name], min_confidence=0.70),
-                timeout_s=4.0,
-                poll_s=0.35,
-                desc=f"日常筹备卡片「{spec.name}」",
-            )
-            return frame
-        except TaskTimeoutError:
-            frame = ctx.grab()
+        frame = ctx.grab()
+        title_hit, go_hit = _locate_card_and_go(ctx, frame, spec)
+        if title_hit is not None and (go_hit is not None or spec.scroll_axis == "none"):
+            return frame, go_hit
 
-    raise RuntimeError(f"切换左栏「日常筹备」后仍未找到目标副本卡片「{spec.name}」")
+        # 需翻页的分类：行装整顿横向左拖，潜质探索垂直下滚
+        if spec.scroll_axis == "horizontal":
+            for swipe in range(4):
+                log.info("「%s」未在当前页找到「%s」，向左拖拽翻页 (%d/4)...", spec.category, spec.name, swipe + 1)
+                ctx.drag_norm(0.80, 0.54, 0.34, 0.54, duration_s=0.45, steps=14, cooldown_s=0.45)
+                frame = ctx.grab()
+                title_hit, go_hit = _locate_card_and_go(ctx, frame, spec)
+                if title_hit is not None and go_hit is not None:
+                    return frame, go_hit
+        elif spec.scroll_axis == "vertical":
+            for scroll_try in range(4):
+                log.info("「%s」未露出「%s」的「前往」按钮，向下滚动翻页 (%d/4)...", spec.category, spec.name, scroll_try + 1)
+                ctx.scroll_norm(0.58, 0.52, -5, cooldown_s=0.45)
+                frame = ctx.grab()
+                title_hit, go_hit = _locate_card_and_go(ctx, frame, spec)
+                if title_hit is not None and go_hit is not None:
+                    return frame, go_hit
+        else:
+            # 无需翻页的分类等待卡片加载完成
+            try:
+                frame, found = ctx.wait_for(
+                    lambda f: (
+                        res
+                        if (res := _locate_card_and_go(ctx, f, spec))[0] is not None
+                        else None
+                    ),
+                    timeout_s=4.0,
+                    poll_s=0.35,
+                    desc=f"{spec.category}卡片「{spec.name}」",
+                )
+                return frame, found[1]
+            except TaskTimeoutError:
+                frame = ctx.grab()
+
+    raise RuntimeError(f"切换左栏「{spec.category}」后仍未找到目标副本卡片「{spec.name}」")
 
 
-def _enter_lilian_and_teleport(ctx: BotContext, spec: StaminaTargetSpec) -> int:
-    """从待办事项切到历练 -> 读取精力 -> 传送至副本沙漏 -> 进入历练战斗；返回初始精力。"""
+def _ensure_daily_prep_cards(ctx: BotContext, frame, spec: StaminaTargetSpec):
+    """兼容旧入口：切换到目标所属分类并返回可见目标卡片的帧。"""
+    frame, _ = _ensure_category_and_find_go(ctx, frame, spec)
+    return frame
+
+
+def _select_stage_tier(ctx: BotContext, stage_frame, stage_tier: int):
+    """在通用选阶页按阶级（一阶~六阶）选关；stage_tier==0 时沿用游戏默认最高已解锁阶。"""
+    tier = max(0, min(6, int(stage_tier)))
+    if tier == 0:
+        return stage_frame
+    tier_name = _STAGE_TIER_NAMES[tier]
+    detail_lines = ctx.read_ocr(stage_frame, roi=ROI_STAGE_DETAIL)
+    if find_text(detail_lines, [tier_name], min_confidence=0.70) is not None:
+        log.info("选阶页当前已处于目标阶级「%s」", tier_name)
+        return stage_frame
+
+    list_lines = ctx.read_ocr(stage_frame, roi=ROI_STAGE_LIST)
+    tier_hit = find_text(list_lines, [tier_name], min_confidence=0.65)
+    if tier_hit is None:
+        log.warning("选阶页左侧未定位到「%s」，将沿用默认已选阶级", tier_name)
+        return stage_frame
+
+    log.info("选阶页按阶级选择「%s」...", tier_name)
+    ctx.click_match(tier_hit, stage_frame, cooldown_s=0.45)
+    try:
+        new_frame = ctx.grab()
+    except BlackFrameError:
+        return stage_frame
+    if find_text(ctx.read_ocr(new_frame, roi=ROI_STAGE_DETAIL), [tier_name], min_confidence=0.70) is None:
+        log.warning("点击「%s」后右侧标题未切换（可能尚未解锁该阶级），将沿用当前已解锁阶级", tier_name)
+    return new_frame
+
+
+def _confirm_team_start_if_needed(ctx: BotContext, *, timeout_s: float = 8.0) -> bool:
+    """在重案回顾等需要搭档确认的副本中点击右下「开始战斗」；若已直接进战斗则跳过。"""
+    try:
+        frame, hit = ctx.wait_for(
+            lambda f: (
+                ("btn", b)
+                if (b := find_text(ctx.read_ocr(f, roi=ROI_TEAM_START), ["开始战斗"], min_confidence=0.75)) is not None
+                else (("combat", None) if is_in_combat(f.image, ctx.ocr) else None)
+            ),
+            timeout_s=timeout_s,
+            poll_s=0.4,
+            desc="搭档编队页「开始战斗」",
+        )
+    except TaskTimeoutError:
+        return False
+    kind, btn = hit
+    if kind == "btn" and btn is not None:
+        log.info("检测到搭档编队页，点击「开始战斗」...")
+        ctx.click_match(btn, frame, cooldown_s=1.0)
+        return True
+    return False
+
+
+def _enter_lilian_session(
+    ctx: BotContext,
+    spec: StaminaTargetSpec,
+    *,
+    stage_tier: int = 0,
+) -> tuple[int, int | None]:
+    """从待办事项切到历练 -> 读取精力 -> 切分类找卡进本 -> 选阶与周次数校验；返回 (当前精力, 剩余周次数或None)。"""
     frame = ctx.grab()
     if not is_lilian_page(frame.image, ctx.ocr):
         tabs = ctx.read_ocr(frame, roi=ROI_TODO_TABS)
@@ -600,42 +942,74 @@ def _enter_lilian_and_teleport(ctx: BotContext, spec: StaminaTargetSpec) -> int:
     if st is None:
         raise RuntimeError("未能读取历练页当前精力数值")
     cur_stamina, cap = st
-    log.info("历练页读取精力：%d/%d，目标副本：%s", cur_stamina, cap, spec.name)
-    if cur_stamina < SINGLE_COST:
-        return cur_stamina
+    log.info(
+        "历练页读取精力：%d/%d，目标副本：%s（%s，单次消耗 %d）",
+        cur_stamina, cap, spec.name, spec.category, spec.single_cost,
+    )
+    if cur_stamina < spec.single_cost:
+        return cur_stamina, None
 
-    # 确保左侧选中「日常筹备」且目标副本卡片已加载
-    frame = _ensure_daily_prep_cards(ctx, frame, spec)
-
-    # 点击目标卡片右下角「前往」
-    go_hit = find_text(ctx.read_ocr(frame, roi=spec.card_roi), ["前往"], min_confidence=0.70)
+    # 切到目标所属左栏分类并动态定位该卡片的「前往」按钮（支持横拖与下滚）
+    frame, go_hit = _ensure_category_and_find_go(ctx, frame, spec)
     if go_hit is not None:
         ctx.click_match(go_hit, frame, cooldown_s=0.8)
     else:
         ctx.click_norm(*spec.go_norm, cooldown_s=0.8)
 
-    # 地图定位页点击「快速移动」
-    tp_frame, tp_btn = ctx.wait_for(
-        lambda f: find_text(ctx.read_ocr(f, roi=ROI_MAP_TP), ["快速移动"], min_confidence=0.75),
+    if not spec.direct_stage_page:
+        # 常规副本：地图定位页点击「快速移动」-> 落地接近沙漏/钟楼/表盘 -> 按 F
+        tp_frame, tp_btn = ctx.wait_for(
+            lambda f: find_text(ctx.read_ocr(f, roi=ROI_MAP_TP), ["快速移动"], min_confidence=0.75),
+            timeout_s=10.0,
+            poll_s=0.4,
+            desc="地图快速移动按钮",
+        )
+        ctx.click_match(tp_btn, tp_frame, cooldown_s=0.8)
+        _walk_to_hourglass_and_open(ctx, spec)
+    else:
+        log.info("「%s」点击前往直达选阶页，跳过地图传送与沙漏交互", spec.name)
+
+    # 通用选阶页：校验精力、周次数限制与按阶级选关
+    stage_frame, enter_btn = _wait_stage_enter_with_retry(
+        ctx,
         timeout_s=10.0,
-        poll_s=0.4,
-        desc="地图快速移动按钮",
+        allow_f_retry=not spec.direct_stage_page,
     )
-    ctx.click_match(tp_btn, tp_frame, cooldown_s=0.8)
-
-    # 等待传送落地 -> 按需短步接近沙漏 -> 按 F（必要时补按一次）
-    _walk_to_hourglass_and_open(ctx, spec)
-
-    # 选阶页（游戏默认已选最高解锁阶）直接点击「进入历练」
-    stage_frame, enter_btn = _wait_stage_enter_with_retry(ctx, timeout_s=10.0)
     stage_st = parse_stamina(ctx.read_ocr(stage_frame, roi=ROI_STAGE_STAMINA))
     if stage_st is not None:
         cur_stamina = stage_st[0]
-        if cur_stamina < SINGLE_COST:
+        if cur_stamina < spec.single_cost:
+            log.info("选阶页当前精力 %d 不足 %d，关闭选阶页安全退出", cur_stamina, spec.single_cost)
             ctx.press("ESC", cooldown_s=0.5)
-            return cur_stamina
+            return cur_stamina, None
+
+    weekly_rem: int | None = None
+    if spec.has_weekly_limit:
+        wk = parse_weekly_remaining(ctx.read_ocr(stage_frame, roi=ROI_STAGE_WEEKLY))
+        if wk is not None:
+            weekly_rem = wk[0]
+            log.info("「%s」本周可收取奖励次数：%d/%d", spec.name, wk[0], wk[1])
+            if wk[0] <= 0:
+                log.info("「%s」本周可收取奖励次数已耗尽（0/%d），关闭选阶页安全跳过", spec.name, wk[1])
+                ctx.press("ESC", cooldown_s=0.6)
+                return cur_stamina, 0
+
+    if stage_tier:
+        stage_frame = _select_stage_tier(ctx, stage_frame, stage_tier)
+        refreshed_btn = find_text(ctx.read_ocr(stage_frame, roi=ROI_STAGE_ENTER), ["进入历练"], min_confidence=0.75)
+        if refreshed_btn is not None:
+            enter_btn = refreshed_btn
+
     ctx.click_match(enter_btn, stage_frame, cooldown_s=1.0)
-    return cur_stamina
+    if spec.has_team_confirm:
+        _confirm_team_start_if_needed(ctx, timeout_s=8.0)
+    return cur_stamina, weekly_rem
+
+
+def _enter_lilian_and_teleport(ctx: BotContext, spec: StaminaTargetSpec, *, stage_tier: int = 0) -> int:
+    """兼容旧入口：进入目标副本并返回当前精力。"""
+    stamina, _ = _enter_lilian_session(ctx, spec, stage_tier=stage_tier)
+    return stamina
 
 
 def _try_defend_bullet_time(ctx: BotContext, frame, cfg: CombatConfig) -> bool:
@@ -664,19 +1038,35 @@ def _run_combat_loop(
     min_non_combat_s: float = 10.0,
     min_non_combat_streak: int = 4,
     wait_entry: bool = True,
+    entry_timeout_s: float = 15.0,
+    handle_team_confirm: bool = False,
     combat_config: CombatConfig | None = None,
 ) -> None:
-    """自动战斗循环：支持自动识别/官方简化/主C站场+队友放Q/4人平均轮切。"""
+    """自动战斗循环：支持自动识别/官方简化/主C站场+队友放Q/4人平均轮切（兼容 Boss 战与开场 CG）。"""
     cfg = normalize_combat_config(combat_config)
     entry_frame = None
     if wait_entry:
-        # 等待战斗界面出现（宽容 15s 过场加载）
+        # 等待战斗界面出现（重案回顾支持约 10s 开场 CG 宽容超时，并自动响应可能再次出现的搭档「开始战斗」页）
+        team_clicked = False
+
+        def _entry_probe(f):
+            nonlocal team_clicked
+            if is_in_combat(f.image, ctx.ocr):
+                return True
+            if handle_team_confirm and not team_clicked:
+                btn = find_text(ctx.read_ocr(f, roi=ROI_TEAM_START), ["开始战斗"], min_confidence=0.75)
+                if btn is not None:
+                    log.info("等待战斗期间检测到搭档编队页「开始战斗」，自动点击...")
+                    team_clicked = True
+                    ctx.click_match(btn, f, cooldown_s=0.8)
+            return None
+
         try:
             entry_frame, _ = ctx.wait_for(
-                lambda f: True if is_in_combat(f.image, ctx.ocr) else None,
-                timeout_s=15.0,
+                _entry_probe,
+                timeout_s=max(5.0, float(entry_timeout_s)),
                 poll_s=0.5,
-                desc="进入历练战斗",
+                desc="进入历练战斗（含开场过场/CG）",
             )
         except TaskTimeoutError:
             # 可能已极快结束或直接到了领奖阶段
@@ -935,6 +1325,9 @@ def _walk_to_reward_and_open(ctx: BotContext, *, timeout_s: float = 65.0) -> str
     px_per_norm = 2400.0
     prev_center_dx: float | None = None
     prev_turn_px: int = 0
+    # 远景伪目标熔断：纯视觉前进多次但光团面积几乎不放大时，放弃当前方向转头重扫
+    glow_stagnant_streak = 0
+    glow_base_area = 0
 
     def _try_unstuck() -> None:
         nonlocal stuck_count
@@ -1014,19 +1407,19 @@ def _walk_to_reward_and_open(ctx: BotContext, *, timeout_s: float = 65.0) -> str
                 return "opened"
             continue
 
-        # 高速纯视觉发光环优先（<2ms），低频补跑 OCR 短距数字标记
+        # 优先每拍检 OCR 短距距离标记（100% 精准防蓝天/亮背景误判，且绝不跳帧漏看面前光团）；未命中再走纯视觉发光环兜底
         marker = None
-        target_source = "glow"
+        target_source = "ocr"
         glow_area = 0
-        glow = find_reward_glow(frame.image)
-        if glow is not None:
-            est_dist, gcx, gcy, glow_area = glow
-            marker = (est_dist, gcx, gcy)
-        elif center_needs_ocr or tick % 3 == 0:
-            ocr_marker = find_reward_marker(frame.image, ctx.ocr)
-            if ocr_marker is not None:
-                marker = ocr_marker
-                target_source = "ocr"
+        ocr_marker = find_reward_marker(frame.image, ctx.ocr)
+        if ocr_marker is not None:
+            marker = ocr_marker
+        else:
+            glow = find_reward_glow(frame.image)
+            if glow is not None:
+                est_dist, gcx, gcy, glow_area = glow
+                marker = (est_dist, gcx, gcy)
+                target_source = "glow"
         tick += 1
 
         if marker is not None:
@@ -1102,7 +1495,39 @@ def _walk_to_reward_and_open(ctx: BotContext, *, timeout_s: float = 65.0) -> str
                 if _try_open_reward_popup():
                     return "opened"
                 continue
-            if _is_frame_stuck(prev_thumb, _frame_thumb(after_frame.image)):
+            stuck_now = _is_frame_stuck(prev_thumb, _frame_thumb(after_frame.image))
+            if target_source == "glow":
+                after_glow = find_reward_glow(after_frame.image)
+                after_ocr = find_reward_marker(after_frame.image, ctx.ocr)
+                if after_ocr is not None or after_glow is None:
+                    glow_stagnant_streak = 0
+                    glow_base_area = 0
+                else:
+                    new_area = after_glow[3]
+                    if glow_base_area <= 0 or new_area >= int(glow_base_area * 1.25):
+                        glow_base_area = max(glow_area, new_area)
+                        glow_stagnant_streak = 0
+                    else:
+                        glow_stagnant_streak += 1
+                        if glow_stagnant_streak >= 3:
+                            scan_step_px = max(1400, min(3200, int(round(px_per_norm * 0.70))))
+                            log.info(
+                                "连续前进 3 次但视觉光团面积停滞（%d -> %d，疑似远景天空/装饰伪目标），放弃该方向右转 %dpx 重扫...",
+                                glow_base_area,
+                                new_area,
+                                scan_step_px,
+                            )
+                            glow_stagnant_streak = 0
+                            glow_base_area = 0
+                            stuck_count = 0
+                            last_dist_m = None
+                            _turn_camera_px(ctx, scan_step_px, cooldown_s=0.18)
+                            continue
+            else:
+                glow_stagnant_streak = 0
+                glow_base_area = 0
+
+            if stuck_now:
                 _try_unstuck()
             else:
                 stuck_count = 0
@@ -1112,6 +1537,8 @@ def _walk_to_reward_and_open(ctx: BotContext, *, timeout_s: float = 65.0) -> str
         center_needs_ocr = False
         prev_center_dx = None
         prev_turn_px = 0
+        glow_stagnant_streak = 0
+        glow_base_area = 0
         # 近距光团数字/光效偶发遮挡（如 <=10m），边走边看短步接近避免冲过头
         if last_dist_m is not None and last_dist_m <= 10 and blind_pushes < 3:
             blind_pushes += 1
@@ -1131,12 +1558,12 @@ def _walk_to_reward_and_open(ctx: BotContext, *, timeout_s: float = 65.0) -> str
                 stuck_count = 0
             continue
 
-        # 视野中未发现光团 -> 大步长 360° 扫描（每步按自适应增益约转 60°，6 步稳稳覆盖整圈）
-        if scan_turns < 6:
+        # 视野中未发现光团 -> 适中步长 360° 扫描（每步 1000~2000px，8 步稳稳覆盖整圈且不跳过视野内光团）
+        if scan_turns < 8:
             scan_turns += 1
-            scan_step_px = max(1200, min(3200, int(round(px_per_norm * 0.65))))
-            log.info("暂未发现奖励光团，大幅右转扫描 (%d/6, %dpx)...", scan_turns, scan_step_px)
-            _turn_camera_px(ctx, scan_step_px, cooldown_s=0.14)
+            scan_step_px = max(1000, min(2000, int(round(px_per_norm * 0.45))))
+            log.info("暂未发现奖励光团，右转扫描 (%d/8, %dpx)...", scan_turns, scan_step_px)
+            _turn_camera_px(ctx, scan_step_px, cooldown_s=0.22)
         else:
             scan_turns = 0
             last_dist_m = None
@@ -1155,11 +1582,16 @@ def _claim_and_step_next(
     *,
     force_exit: bool = False,
     prefer_double: bool = True,
+    single_cost: int = SINGLE_COST,
+    allow_double: bool = True,
+    weekly_remaining: int | None = None,
 ) -> tuple[bool, int, int]:
-    """在倍率弹窗按设置选 x2/x1 领奖并在结算页决定「再来一次」或「退出历练」。
+    """在倍率弹窗按副本消耗与设置选 x2/x1 领奖，并在结算页决定「再来一次」或「退出历练」。
 
     返回 (continue_next_round, spent_this_round, estimated_remaining_stamina)。
     """
+    cost_single = max(1, int(single_cost))
+    cost_double = cost_single * 2
     frame, popup = ctx.wait_for(
         lambda f: p if (p := inspect_multiplier_popup(f.image, ctx.ocr))[0] != "unknown" else None,
         timeout_s=10.0,
@@ -1173,26 +1605,29 @@ def _claim_and_step_next(
         return False, 0, 0
 
     stamina = cur_st if cur_st is not None else fallback_stamina
-    if stamina < SINGLE_COST:
-        log.info("当前精力 %d 不足 %d，关闭弹窗并结束清体力", stamina, SINGLE_COST)
+    if stamina < cost_single:
+        log.info("当前精力 %d 不足 %d，关闭弹窗并结束清体力", stamina, cost_single)
         ctx.press("ESC", cooldown_s=0.6)
         return False, 0, stamina
 
     body = ctx.read_ocr(frame, roi=ROI_POPUP_BODY)
-    if prefer_double and stamina >= DOUBLE_COST:
-        opt = find_text(body, ["获取2倍奖励", "消耗x60", "X2"], min_confidence=0.70)
+    if allow_double and prefer_double and stamina >= cost_double:
+        opt = find_text(body, ["获取2倍奖励", f"消耗x{cost_double}", "X2"], min_confidence=0.70)
         if opt is not None:
             ctx.click_match(opt, frame, cooldown_s=0.3)
         else:
             ctx.click_norm(0.428, 0.569, cooldown_s=0.3)
-        spent = DOUBLE_COST
-    else:
-        opt = find_text(body, ["消耗x30", "获取奖励", "X1"], min_confidence=0.70)
+        spent = cost_double
+    elif allow_double:
+        opt = find_text(body, [f"消耗x{cost_single}", "获取奖励", "X1"], min_confidence=0.70)
         if opt is not None:
             ctx.click_match(opt, frame, cooldown_s=0.3)
         else:
             ctx.click_norm(0.419, 0.444, cooldown_s=0.3)
-        spent = SINGLE_COST
+        spent = cost_single
+    else:
+        # 重案回顾单选项弹窗（x1 消耗x60获取奖励，默认已选中），直接确认右侧「领取奖励」
+        spent = cost_single
 
     assert confirm_btn is not None
     log.info("当前精力 %d，选择消耗 %d 领取奖励...", stamina, spent)
@@ -1200,7 +1635,9 @@ def _claim_and_step_next(
 
     # 预先判断本轮领奖后是退出还是再来一次，并等待对应按钮连续 2 帧落稳（防滑入动画半路点偏）
     remain = max(0, stamina - spent)
-    want_exit = force_exit or (remain < SINGLE_COST) or (rounds_done >= MAX_ROUNDS_SAFE)
+    next_weekly = (max(0, weekly_remaining - 1) if weekly_remaining is not None else None)
+    weekly_done = next_weekly is not None and next_weekly <= 0
+    want_exit = force_exit or (remain < cost_single) or (rounds_done >= MAX_ROUNDS_SAFE) or weekly_done
 
     def _result_ready(f):
         r = inspect_result_page(f.image, ctx.ocr)
@@ -1238,29 +1675,35 @@ def _claim_and_step_next(
     _, again_btn, exit_btn = res_info
 
     if not want_exit and again_btn is not None:
-        log.info("预计剩余精力 %d（>=%d），点击「再来一次」原地开启下一轮...", remain, SINGLE_COST)
+        log.info("预计剩余精力 %d（>=%d），点击「再来一次」原地开启下一轮...", remain, cost_single)
         ctx.click_match(again_btn, res_frame, cooldown_s=1.0)
         return True, spent, remain
 
     if force_exit:
         stop_reason = f"已完成本项排班配额（{rounds_done} 轮），准备切换下一目标"
-    elif remain < SINGLE_COST:
-        stop_reason = f"预计剩余精力 {remain}（<{SINGLE_COST}）"
+    elif weekly_done:
+        stop_reason = "本周可收取奖励次数已用完（0）"
+    elif remain < cost_single:
+        stop_reason = f"预计剩余精力 {remain}（<{cost_single}）"
     elif rounds_done >= MAX_ROUNDS_SAFE:
         stop_reason = f"已达安全轮次上限（{MAX_ROUNDS_SAFE}）"
+    elif not allow_double:
+        stop_reason = "本轮结算完成（单按钮确认退出）"
     else:
         stop_reason = "未识别到「再来一次」按钮"
-    log.info("%s，点击「退出历练」...", stop_reason)
+    btn_name = exit_btn.label if exit_btn is not None else ("确认" if not allow_double else "退出历练")
+    fallback_exit_norm = (0.502, 0.915) if not allow_double else (0.368, 0.915)
+    log.info("%s，点击「%s」...", stop_reason, btn_name)
 
-    # 防偏/防吞击闭环：点击后若仍停留在结算页，重新定位「退出历练」中心自动补点（最多 3 次）
+    # 防偏/防吞击闭环：点击后若仍停留在结算页，重新定位退出/确认按钮中心自动补点（最多 3 次）
     cur_frame, cur_exit = res_frame, exit_btn
     for exit_try in range(3):
         if exit_try > 0:
-            log.info("点击「退出历练」后仍停在结算页，重新定位按钮中心补点 (%d/3)...", exit_try + 1)
+            log.info("点击「%s」后仍停在结算页，重新定位按钮中心补点 (%d/3)...", btn_name, exit_try + 1)
         if cur_exit is not None:
             ctx.click_match(cur_exit, cur_frame, cooldown_s=0.9)
         else:
-            ctx.click_norm(0.368, 0.915, cooldown_s=0.9)
+            ctx.click_norm(*fallback_exit_norm, cooldown_s=0.9)
         try:
             ctx.wait_for(
                 lambda f: True if not inspect_result_page(f.image, ctx.ocr)[0] else None,
@@ -1298,26 +1741,41 @@ def _run_stamina_target_core(
     max_rounds: int = MAX_ROUNDS_SAFE,
     force_exit_on_cap: bool = False,
 ) -> tuple[int, int, int, bool]:
-    """执行单个日常筹备副本闭环，返回 (rounds, total_spent, remain_stamina, blocked_refill)。"""
-    stamina = _enter_lilian_and_teleport(ctx, spec)
-    if stamina < SINGLE_COST:
+    """执行单个历练副本闭环，返回 (rounds, total_spent, remain_stamina, blocked_refill)。"""
+    stamina, weekly_rem = _enter_lilian_session(ctx, spec, stage_tier=cfg.stage_tier)
+    if stamina < spec.single_cost:
+        return 0, 0, stamina, False
+    if weekly_rem is not None and weekly_rem <= 0:
         return 0, 0, stamina, False
 
     cap = max(1, min(MAX_ROUNDS_SAFE, int(max_rounds)))
+    if weekly_rem is not None:
+        cap = min(cap, weekly_rem)
+    entry_timeout_s = 40.0 if spec.has_intro_cg else 15.0
+    max_combat_s = 260.0 if spec.has_intro_cg else 180.0
     rounds = 0
     total_spent = 0
     blocked_refill = False
     while rounds < cap:
         rounds += 1
         log.info("--- 历练「%s」第 %d/%d 轮开始（预计精力 %d）---", spec.name, rounds, cap, stamina)
-        _run_combat_loop(ctx, combat_config=cfg)
+        _run_combat_loop(
+            ctx,
+            max_combat_s=max_combat_s,
+            entry_timeout_s=entry_timeout_s,
+            handle_team_confirm=spec.has_team_confirm,
+            combat_config=cfg,
+        )
+        if POST_COMBAT_SETTLE_S > 0:
+            log.info("战斗已结束，停顿 %.1fs 待奖励光团与距离标记生成稳定后再开始寻找...", POST_COMBAT_SETTLE_S)
+            ctx.sleep(POST_COMBAT_SETTLE_S)
         for resume_try in range(4):
             outcome = _walk_to_reward_and_open(ctx, timeout_s=cfg.reward_timeout_s)
             if outcome != "combat":
                 break
             if resume_try >= 3:
                 raise TaskTimeoutError("多次从寻光团阶段重新检测到战斗状态，已安全中止")
-            _run_combat_loop(ctx, wait_entry=False, combat_config=cfg)
+            _run_combat_loop(ctx, wait_entry=False, max_combat_s=max_combat_s, combat_config=cfg)
         is_cap = rounds >= cap
         for claim_try in range(3):
             try:
@@ -1327,6 +1785,9 @@ def _run_stamina_target_core(
                     rounds,
                     force_exit=(is_cap and (force_exit_on_cap or cap < MAX_ROUNDS_SAFE)),
                     prefer_double=(cfg.claim_mode != "single"),
+                    single_cost=spec.single_cost,
+                    allow_double=spec.allow_double,
+                    weekly_remaining=weekly_rem,
                 )
                 break
             except TaskTimeoutError as exc:
@@ -1336,15 +1797,35 @@ def _run_stamina_target_core(
                 ctx.hold_key("S", 0.35, cooldown_s=0.2)
                 outcome = _walk_to_reward_and_open(ctx, timeout_s=cfg.reward_timeout_s)
                 if outcome == "combat":
-                    _run_combat_loop(ctx, wait_entry=False, combat_config=cfg)
+                    _run_combat_loop(ctx, wait_entry=False, max_combat_s=max_combat_s, combat_config=cfg)
                     _walk_to_reward_and_open(ctx, timeout_s=cfg.reward_timeout_s)
         total_spent += spent
         stamina = remain
+        if weekly_rem is not None and spent > 0:
+            weekly_rem = max(0, weekly_rem - 1)
         if spent == 0 and remain == 0:
             blocked_refill = True
             break
         if not cont:
-            break
+            # 重案回顾结算页仅有单个「确认」（点完返回大世界），若仍有配额、精力与周次数则自动重进下一轮
+            can_reenter = (
+                spec.direct_stage_page
+                and rounds < cap
+                and stamina >= spec.single_cost
+                and (weekly_rem is None or weekly_rem > 0)
+            )
+            if not can_reenter:
+                break
+            log.info(
+                "「%s」本轮已确认退出，剩余精力约 %d、剩余配额 %d 轮，重新进入下一轮...",
+                spec.name, stamina, cap - rounds,
+            )
+            _reopen_todo_or_lilian(ctx)
+            stamina, next_weekly = _enter_lilian_session(ctx, spec, stage_tier=cfg.stage_tier)
+            if next_weekly is not None:
+                weekly_rem = next_weekly
+            if stamina < spec.single_cost or (weekly_rem is not None and weekly_rem <= 0):
+                break
     return rounds, total_spent, stamina, blocked_refill
 
 
@@ -1390,18 +1871,24 @@ def run_stamina_target(
     target_name: str = DEFAULT_STAMINA_TARGET,
     combat_config: CombatConfig | None = None,
 ) -> str:
-    """执行指定日常筹备副本的清体力闭环。"""
+    """执行指定历练副本的清体力闭环。"""
     spec = resolve_stamina_target(target_name)
     cfg = normalize_combat_config(combat_config)
     if ctx.dry_run:
         frame = ctx.grab()
         st = parse_stamina(ctx.read_ocr(frame, roi=ROI_HUB_STAMINA))
         st_txt = f"{st[0]}/{st[1]}" if st else "未知"
-        return f"[演练] 历练清体力目标「{spec.name}」（精力={st_txt}，战斗={combat_mode_label(cfg.mode)}/主C{cfg.main_slot}）"
+        tier_txt = f"，选阶={stage_tier_label(cfg.stage_tier)}" if cfg.stage_tier else ""
+        return (
+            f"[演练] 历练清体力目标「{spec.category} · {spec.name}」"
+            f"（精力={st_txt}，单次消耗={spec.single_cost}，战斗={combat_mode_label(cfg.mode)}/主C{cfg.main_slot}{tier_txt}）"
+        )
 
     rounds, total_spent, stamina, _ = _run_stamina_target_core(ctx, spec, cfg)
-    if rounds == 0 and stamina < SINGLE_COST:
-        return f"当前精力 {stamina} 不足 {SINGLE_COST}，无需刷取「{spec.name}」"
+    if rounds == 0 and stamina < spec.single_cost:
+        return f"当前精力 {stamina} 不足 {spec.single_cost}，无需刷取「{spec.name}」"
+    if rounds == 0 and spec.has_weekly_limit:
+        return f"「{spec.name}」本周可收取奖励次数已耗尽，已安全跳过（当前精力 {stamina}）"
     return f"「{spec.name}」清体力完成：共 {rounds} 轮，消耗精力约 {total_spent}，剩余约 {stamina}"
 
 
@@ -1412,7 +1899,7 @@ def run_stamina_queue(
     *,
     default_target: str = DEFAULT_STAMINA_TARGET,
 ) -> str:
-    """按排班队列轮换刷取日常筹备副本；队列为空时退回单目标连刷逻辑。"""
+    """按排班队列轮换刷取历练副本；队列为空时退回单目标连刷逻辑。"""
     plan = normalize_stamina_queue(queue)
     if not plan:
         return run_stamina_target(ctx, default_target, combat_config=combat_config)
@@ -1429,13 +1916,21 @@ def run_stamina_queue(
 
     total_rounds = 0
     total_spent = 0
-    last_stamina = 0
+    last_stamina: int | None = None
     parts: list[str] = []
+    need_reopen = False
     for idx, item in enumerate(plan):
         ctx.check_stop()
         spec = resolve_stamina_target(item.target)
-        if idx > 0:
-            log.info("排班切换下一目标：「%s」（配额 %d 轮，预计剩余精力 %d）", spec.name, item.rounds, last_stamina)
+        # 若已知剩余精力低于本项单次消耗（例如剩 50 不够刷 60 精力重案回顾），跳过本项继续后续低消耗副本
+        if last_stamina is not None and last_stamina < spec.single_cost:
+            log.info(
+                "当前预计精力 %d 不足「%s」单次消耗 %d，跳过该排班项",
+                last_stamina, spec.name, spec.single_cost,
+            )
+            continue
+        if need_reopen:
+            log.info("排班切换下一目标：「%s」（配额 %d 轮，预计剩余精力 %s）", spec.name, item.rounds, last_stamina)
             _reopen_todo_or_lilian(ctx)
         has_next = idx < len(plan) - 1
         rounds, spent, remain, blocked = _run_stamina_target_core(
@@ -1450,17 +1945,23 @@ def run_stamina_queue(
         last_stamina = remain
         if rounds > 0:
             parts.append(f"{spec.name}{rounds}轮")
+            need_reopen = True
         if blocked:
             log.warning("排班期间触发补充精力拦截，安全结束整个队列")
             break
-        if remain < SINGLE_COST:
+        remaining_min_cost = min(
+            (resolve_stamina_target(p.target).single_cost for p in plan[idx + 1:]),
+            default=SINGLE_COST,
+        )
+        if remain < min(SINGLE_COST, remaining_min_cost):
             log.info("当前预计精力 %d（<%d），排班队列提前结束", remain, SINGLE_COST)
             break
 
     detail = " / ".join(parts) if parts else "无执行轮次"
-    return f"历练排班完成（{detail}）：共 {total_rounds} 轮，消耗精力约 {total_spent}，剩余约 {last_stamina}"
+    final_st = 0 if last_stamina is None else last_stamina
+    return f"历练排班完成（{detail}）：共 {total_rounds} 轮，消耗精力约 {total_spent}，剩余约 {final_st}"
 
 
-@register_task("stamina", "历练清体力", "自动前往日常筹备副本、4人轮切战斗并领奖连刷至精力不足30")
+@register_task("stamina", "历练清体力", "自动前往 5 大分类历练副本、选阶战斗并领奖连刷至精力耗尽")
 def run_stamina(ctx: BotContext) -> str:
     return run_stamina_target(ctx, DEFAULT_STAMINA_TARGET)

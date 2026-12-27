@@ -1094,3 +1094,489 @@ def test_exit_result_waits_for_settled_button_and_retries_if_swallowed():
     # 所有点击均命中落稳后的真实中心 y=988，绝未点到滑入半路 y=1032
     assert state["click_ys"] == [988, 988]
     assert state["phase"] == "hud"
+
+
+def test_all_stamina_categories_and_specs_metadata():
+    """验证 5 大分类 25 个副本注册完整且前 3 项日常筹备保持向后兼容。"""
+    from svhp.tasks.stamina import (
+        STAMINA_CATEGORIES,
+        list_stamina_categories,
+        resolve_stamina_target,
+        stamina_targets_by_category,
+    )
+
+    assert list_stamina_categories() == STAMINA_CATEGORIES
+    assert STAMINA_CATEGORIES == ("日常筹备", "行装整顿", "手法积累", "潜质探索", "重案回顾")
+    assert [t.name for t in STAMINA_TARGETS[:3]] == ["实战锻炼", "动机分析", "资金筹集"]
+    assert len(stamina_targets_by_category("日常筹备")) == 3
+    assert len(stamina_targets_by_category("行装整顿")) == 8
+    assert len(stamina_targets_by_category("手法积累")) == 6
+    assert len(stamina_targets_by_category("潜质探索")) == 7
+    assert len(stamina_targets_by_category("重案回顾")) == 1
+    assert len(STAMINA_TARGETS) == 25
+
+    wolf = resolve_stamina_target("狼王的狩猎")
+    assert wolf.category == "行装整顿" and wolf.layout == "tall" and wolf.scroll_axis == "horizontal"
+    assert wolf.single_cost == 30 and wolf.allow_double is True and wolf.direct_stage_page is False
+
+    elec = resolve_stamina_target("电激实验")
+    decay = resolve_stamina_target("腐化实验")
+    assert elec.category == "潜质探索" and decay.scroll_axis == "vertical"
+
+    boss = resolve_stamina_target("永恒与瞬息")
+    assert boss.category == "重案回顾" and boss.single_cost == 60 and boss.allow_double is False
+    assert boss.direct_stage_page is True and boss.has_weekly_limit is True
+    assert boss.has_team_confirm is True and boss.has_intro_cg is True
+
+
+def test_cross_category_horizontal_drag_and_vertical_scroll():
+    """验证跨分类切换：行装整顿横向左拖定位「逃犯的计谋」，潜质探索向下滚动露出「腐化实验」前往按钮。"""
+    from svhp.tasks.stamina import (
+        ROI_CARDS_AREA,
+        _ensure_category_and_find_go,
+        resolve_stamina_target,
+    )
+
+    # 1) 行装整顿：切分类后需左拖 2 次才滑出最右侧的「逃犯的计谋」
+    h_state = {"cat": "日常筹备", "drags": 0}
+
+    class _GearOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_LEFT_CATS:
+                return [_box("日常筹备", 350, 422), _box("行装整顿", 350, 616)]
+            if roi == ROI_CARDS_AREA:
+                if h_state["cat"] != "行装整顿":
+                    return [_box("实战锻炼", 848, 325), _box("前往", 870, 460)]
+                if h_state["drags"] < 2:
+                    return [
+                        _box("狼王的狩猎", 614, 320), _box("前往", 674, 837),
+                        _box("督察的管制", 898, 320), _box("前往", 956, 837),
+                    ]
+                return [
+                    _box("异国的挑战", 614, 320), _box("前往", 674, 837),
+                    _box("逃犯的计谋", 1463, 320), _box("前往", 1524, 837),
+                ]
+            return []
+
+    class _GearInp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if 300 <= x <= 420 and 580 <= y <= 660:
+                h_state["cat"] = "行装整顿"
+
+        def drag(self, x0: int, y0: int, x1: int, y1: int, *, duration_s: float = 0.35, steps: int = 12) -> None:
+            super().drag(x0, y0, x1, y1, duration_s=duration_s, steps=steps)
+            assert x1 < x0  # 必须向左拖拽翻页
+            h_state["drags"] += 1
+
+    inp1 = _GearInp()
+    s1, c1 = _fast_clock()
+    ctx1 = BotContext(_DummySource(), ocr=_GearOcr(), input_backend=inp1, dry_run=False, sleep_fn=s1, clock_fn=c1)
+    _, go_hit = _ensure_category_and_find_go(ctx1, ctx1.grab(), resolve_stamina_target("逃犯的计谋"))
+    assert go_hit is not None and go_hit.center == (1524, 837)
+    assert h_state["drags"] == 2
+
+    # 2) 潜质探索：首屏「腐化实验」标题露出但「前往」被底部裁切，须向下滚动后才匹配其「前往」
+    v_state = {"cat": "日常筹备", "scrolled": 0}
+
+    class _PotOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_LEFT_CATS:
+                return [_box("潜质探索", 350, 520)]
+            if roi == ROI_CARDS_AREA:
+                if v_state["cat"] != "潜质探索":
+                    return []
+                if v_state["scrolled"] == 0:
+                    return [
+                        _box("重力实验", 850, 531), _box("前往", 870, 666),
+                        _box("腐化实验", 849, 738),  # 底部「前往」尚未滚出
+                    ]
+                return [
+                    _box("重力实验", 850, 430), _box("前往", 870, 564),
+                    _box("腐化实验", 849, 637), _box("前往", 870, 770),
+                ]
+            return []
+
+    class _PotInp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if 300 <= x <= 420 and 480 <= y <= 560:
+                v_state["cat"] = "潜质探索"
+
+        def scroll(self, x: int, y: int, clicks: int) -> None:
+            super().scroll(x, y, clicks)
+            assert clicks < 0  # 必须向下滚动
+            v_state["scrolled"] += 1
+
+    inp2 = _PotInp()
+    s2, c2 = _fast_clock()
+    ctx2 = BotContext(_DummySource(), ocr=_PotOcr(), input_backend=inp2, dry_run=False, sleep_fn=s2, clock_fn=c2)
+    _, go_hit2 = _ensure_category_and_find_go(ctx2, ctx2.grab(), resolve_stamina_target("腐化实验"))
+    assert go_hit2 is not None and go_hit2.center == (870, 770)
+    assert v_state["scrolled"] == 1
+
+
+def test_select_stage_tier_matches_generic_tier_suffix_and_fallback():
+    """选阶页按通用后缀「二阶」选关，兼容任意关卡前缀；点击未解锁阶不崩溃。"""
+    from svhp.tasks.stamina import ROI_STAGE_DETAIL, ROI_STAGE_LIST, _select_stage_tier
+
+    cur = {"detail": "英雄的道路·三阶"}
+
+    class _TierOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_STAGE_LIST:
+                return [
+                    _box("英雄的道路·一阶", 173, 141),
+                    _box("英雄的道路·二阶", 173, 222),
+                    _box("英雄的道路·三阶", 173, 302),
+                    _box("英雄的道路·四阶", 173, 384),
+                ]
+            if roi == ROI_STAGE_DETAIL:
+                return [_box(cur["detail"], 1551, 121)]
+            return []
+
+    class _TierInp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if 100 <= x <= 260 and 200 <= y <= 245:
+                cur["detail"] = "英雄的道路·二阶"
+            # 四阶模拟未解锁，点击后不切换详情标题
+
+    inp = _TierInp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=_TierOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+
+    _select_stage_tier(ctx, ctx.grab(), 2)
+    assert cur["detail"] == "英雄的道路·二阶"
+    # 尝试未解锁的四阶应安全回退，不抛异常
+    _select_stage_tier(ctx, ctx.grab(), 4)
+    assert cur["detail"] == "英雄的道路·二阶"
+
+
+def test_weekly_boss_skips_under_60_and_when_weekly_exhausted():
+    """重案回顾：50 精力（<60）安全跳过；精力足够但本周次数 0/3 时选阶页按 ESC 安全退出。"""
+    from svhp.tasks.stamina import ROI_CARDS_AREA, ROI_STAGE_WEEKLY, parse_weekly_remaining
+
+    assert parse_weekly_remaining([_box("本周可收取奖励次数：3/3", 150, 115)]) == (3, 3)
+    assert parse_weekly_remaining([_box("本周可收取奖励次数：0/3", 150, 115)]) == (0, 3)
+    assert parse_weekly_remaining([_box("无关文本 1/3", 150, 115)]) is None
+
+    # 1) 50 精力不可进重案回顾（单次耗 60）
+    class _St50Ocr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_HUB_STAMINA:
+                return [_box("50/240", 1632, 61)]
+            if roi == ROI_LEFT_CATS:
+                return [_box("重案回顾", 350, 775)]
+            return []
+
+    inp50 = DryRunInput()
+    s1, c1 = _fast_clock()
+    ctx50 = BotContext(_DummySource(), ocr=_St50Ocr(), input_backend=inp50, dry_run=False, sleep_fn=s1, clock_fn=c1)
+    msg50 = run_stamina_target(ctx50, "永恒与瞬息")
+    assert "不足 60" in msg50
+    assert inp50.actions == []
+
+    # 2) 120 精力但本周次数 0/3：点前往直达选阶页后按 ESC 退出，绝不点进入历练
+    state = {"phase": "lilian"}
+
+    class _ZeroWeeklyOcr:
+        def read(self, _img, *, roi=None):
+            if state["phase"] == "lilian":
+                if roi == ROI_HUB_STAMINA:
+                    return [_box("120/240", 1632, 61)]
+                if roi == ROI_LEFT_CATS:
+                    return [_box("重案回顾", 350, 775)]
+                if roi == ROI_CARDS_AREA:
+                    return [_box("永恒与瞬息", 612, 320), _box("前往", 672, 837)]
+            elif state["phase"] == "stage":
+                if roi == ROI_STAGE_STAMINA:
+                    return [_box("120/240", 1688, 60)]
+                if roi == ROI_STAGE_WEEKLY:
+                    return [_box("本周可收取奖励次数：0/3", 150, 115)]
+                if roi == ROI_STAGE_ENTER:
+                    return [_box("进入历练", 1670, 987)]
+            return []
+
+    class _ZeroInp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if state["phase"] == "lilian" and 620 <= x <= 720 and y >= 780:
+                state["phase"] = "stage"
+
+    inp0 = _ZeroInp()
+    s2, c2 = _fast_clock()
+    ctx0 = BotContext(_DummySource(), ocr=_ZeroWeeklyOcr(), input_backend=inp0, dry_run=False, sleep_fn=s2, clock_fn=c2)
+    msg0 = run_stamina_target(ctx0, "永恒与瞬息")
+    assert "本周可收取奖励次数已耗尽" in msg0
+    assert any(a["kind"] == "press" and a["key"] == "ESC" for a in inp0.actions)
+    assert not any(a["kind"] == "click" and a["x"] >= 1500 for a in inp0.actions)
+
+
+def test_weekly_boss_full_flow_direct_stage_team_cg_boss_and_single60_claim():
+    """完整离线模拟重案回顾「永恒与瞬息」：直达选阶 -> 搭档开始战斗 -> 10s CG -> Boss 击败“生与死” -> 历练完成 -> 单倍60领奖 -> 周次数归零退出。"""
+    from svhp.tasks.stamina import ROI_CARDS_AREA, ROI_STAGE_WEEKLY, ROI_TEAM_START
+
+    s_fn, c_fn = _fast_clock()
+    sim = {"phase": "lilian", "stamina": 172, "cg_until": 0.0, "hits": 0}
+
+    class _BossOcr:
+        def read(self, _img, *, roi=None):
+            p = sim["phase"]
+            if p == "lilian":
+                if roi == ROI_HUB_STAMINA:
+                    return [_box(f"{sim['stamina']}/240", 1632, 61)]
+                if roi == ROI_LEFT_CATS:
+                    return [_box("重案回顾", 350, 775)]
+                if roi == ROI_CARDS_AREA:
+                    return [_box("永恒与瞬息", 612, 320), _box("前往", 672, 837)]
+            elif p == "stage":
+                if roi == ROI_STAGE_STAMINA:
+                    return [_box(f"{sim['stamina']}/240", 1688, 60)]
+                if roi == ROI_STAGE_WEEKLY:
+                    return [_box("本周可收取奖励次数：1/3", 150, 115)]
+                if roi == ROI_STAGE_ENTER:
+                    return [_box("进入历练", 1670, 987)]
+            elif p == "team":
+                if roi == ROI_TEAM_START:
+                    return [_box("开始战斗", 1716, 988)]
+            elif p == "cg":
+                # 10 秒开场 CG 无任何 HUD
+                if c_fn() >= sim["cg_until"]:
+                    sim["phase"] = "combat"
+                else:
+                    return []
+            if sim["phase"] == "combat":
+                if roi == ROI_COMBAT_OBJ:
+                    return [_box("击败“生与死”", 144, 269)]
+                if roi == ROI_COMBAT_HINTS:
+                    return [_box("简化模式", 1810, 510), _box("锁定", 1810, 550), _box("闪避", 1810, 635)]
+            elif sim["phase"] == "post_done":
+                if roi == ROI_COMBAT_OBJ:
+                    return [_box("历练完成", 119, 270)]
+                if roi == ROI_INTERACT:
+                    return [_box("领取奖励", 1102, 564)]
+            elif sim["phase"] == "popup":
+                if roi == ROI_POPUP_STAMINA:
+                    return [_box(f"{sim['stamina']}/240", 1784, 60)]
+                if roi == ROI_POPUP_BODY:
+                    return [
+                        _box("可消耗精力领取对应奖励，请确认是否领取", 774, 374),
+                        _box("消耗x60获取奖励", 803, 478),
+                        _box("放弃奖励", 787, 762),
+                    ]
+                if roi == ROI_POPUP_CONFIRM:
+                    return [_box("领取奖励", 1133, 762)]
+            elif sim["phase"] == "result":
+                if roi == ROI_RESULT_TITLE:
+                    return [_box("历练成功", 960, 240)]
+                if roi == ROI_RESULT_BTNS:
+                    # 重案回顾结算页底部为居中单个「确认」按钮（无「再来一次 / 退出历练」）
+                    return [_box("确认", 964, 988)]
+            elif sim["phase"] == "hud" and roi == ROI_HUD_KEYS:
+                return [_box("跳跃", 1795, 910), _box("功能轮盘", 1780, 1030)]
+            return []
+
+    class _BossInp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            p = sim["phase"]
+            if p == "lilian" and 620 <= x <= 720:
+                sim["phase"] = "stage"
+            elif p == "stage" and x >= 1500:
+                sim["phase"] = "team"
+            elif p == "team" and x >= 1600:
+                sim["phase"] = "cg"
+                sim["cg_until"] = c_fn() + 10.5
+            elif p == "combat" and button == "left":
+                sim["hits"] += 1
+                if sim["hits"] >= 3:
+                    sim["phase"] = "post_done"
+            elif p == "popup":
+                # 严禁点击左侧放弃奖励 (x < 960)
+                assert x >= 960, f"误点了弹窗左侧区域: x={x}"
+                sim["stamina"] -= 60
+                sim["phase"] = "result"
+            elif p == "result":
+                # 重案回顾结算页应点击居中「确认」按钮 (x ≈ 964)
+                assert 880 <= x <= 1040, f"重案结算页未点击居中「确认」按钮: x={x}"
+                sim["phase"] = "hud"
+
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if key.upper() == "F" and sim["phase"] == "post_done":
+                sim["phase"] = "popup"
+
+    inp = _BossInp()
+    ctx = BotContext(_DummySource(), ocr=_BossOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    msg = run_stamina_target(ctx, "永恒与瞬息")
+    assert "共 1 轮" in msg and "消耗精力约 60" in msg and "剩余约 112" in msg
+    assert sim["phase"] == "hud"
+    # 直达选阶页，全程不应触发地图快速移动或 W 接近沙漏
+    assert not any(a["kind"] == "key_down" and a["key"] == "W" for a in inp.actions)
+
+
+def test_stamina_queue_skips_60_cost_boss_when_50_remains_and_runs_30_target(monkeypatch):
+    """排班剩 50 精力时应跳过 60 精力的重案回顾，继续刷取后续 30 精力的行装整顿副本。"""
+    from svhp.tasks import stamina as st_mod
+    from svhp.tasks.stamina import StaminaPlanItem, run_stamina_queue
+
+    calls: list[str] = []
+
+    def _fake_core(_ctx, spec, _cfg, *, max_rounds=10, force_exit_on_cap=False):
+        calls.append(spec.name)
+        if spec.name == "实战锻炼":
+            return 1, 60, 50, False  # 剩 50：不够 60 的永恒与瞬息，但够 30 的狼王的狩猎
+        if spec.name == "狼王的狩猎":
+            return 1, 30, 20, False
+        raise AssertionError(f"不应进入 60 精力副本: {spec.name}")
+
+    monkeypatch.setattr(st_mod, "_run_stamina_target_core", _fake_core)
+    monkeypatch.setattr(st_mod, "_reopen_todo_or_lilian", lambda _c: None)
+
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=None, input_backend=DryRunInput(), dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    msg = run_stamina_queue(
+        ctx,
+        [
+            StaminaPlanItem("实战锻炼", 1),
+            StaminaPlanItem("永恒与瞬息", 1),
+            StaminaPlanItem("狼王的狩猎", 1),
+        ],
+    )
+    assert calls == ["实战锻炼", "狼王的狩猎"]
+    assert "实战锻炼1轮 / 狼王的狩猎1轮" in msg
+    assert "消耗精力约 90" in msg and "剩余约 20" in msg
+
+
+def test_find_reward_glow_rejects_blue_sky_and_clouds():
+    """实机回归：晴朗大世界的蓝天（青蓝 H≈103）+ 白云不得被误判为蓝紫奖励光团。"""
+    import cv2
+    from svhp.tasks.stamina import find_reward_glow
+
+    # 1) 纯晴朗蓝天背景 + 白云（BGR: 天空 (235, 190, 115) 对应 OpenCV H≈102，高亮度）
+    sky = np.full((1080, 1920, 3), (235, 190, 115), dtype=np.uint8)
+    cv2.ellipse(sky, (1120, 340), (70, 26), 0, 0, 360, (255, 255, 255), -1)
+    assert find_reward_glow(sky) is None
+
+    # 2) 即使是暗背景下纯青蓝光晕（无蓝紫特征 H≈104），也应拒绝
+    cyan_noise = _synth_reward_glow_frame(1120, 380, halo_bgr=(240, 190, 80))
+    assert find_reward_glow(cyan_noise) is None
+
+
+def test_walk_to_reward_breaks_away_from_distant_false_glow():
+    """实机回归：若人物正常前进（地面纹理在移动）但纯视觉光团连续前进后面积停滞（远景伪目标），应自动大幅右转重扫。"""
+    sim = {"turned_away": False, "near": False, "step": 0}
+    base_fake = _synth_reward_glow_frame(960, 390, rx=30, ry=14)
+    rng = np.random.default_rng(42)
+
+    class _DistantFakeSource:
+        def grab(self) -> CapturedFrame:
+            if sim["near"]:
+                img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            else:
+                img = base_fake.copy()
+                # 底部地面纹理随移动变化（不卡墙），但空中伪光团位置与面积保持不变
+                sim["step"] += 1
+                img[650:900, 350:1550] = rng.integers(20, 90, size=(250, 1200, 3), dtype=np.uint8)
+            return CapturedFrame(img, img, CanvasTransform((0, 0), (1920, 1080)), "fake")
+
+    class _Ocr:
+        def read(self, _img, *, roi=None):
+            if sim["near"] and roi == ROI_INTERACT:
+                return [_box("领取奖励", 1102, 564)]
+            return []
+
+    class _Inp(DryRunInput):
+        def move_rel(self, dx: int, dy: int = 0) -> None:
+            super().move_rel(dx, dy)
+            if dx >= 1000 or sum(a["dx"] for a in self.actions if a["kind"] == "move_rel") >= 1000:
+                sim["turned_away"] = True
+                sim["near"] = True
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DistantFakeSource(), ocr=_Ocr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    assert _walk_to_reward_and_open(ctx, timeout_s=25.0) == "opened"
+    assert sim["turned_away"] is True
+    assert any(a["kind"] == "move_rel" and a["dx"] > 0 for a in inp.actions)
+
+
+def test_walk_to_reward_detects_ocr_marker_on_every_scan_tick_and_post_combat_settle():
+    """实机回归：1) 扫描第 2 拍（tick==1）出现面前 9m 标记必须当拍命中绝不跳帧甩飞；2) 战后默认停顿 2.5s 再寻光团。"""
+    from svhp.tasks.stamina import POST_COMBAT_SETTLE_S
+
+    assert 2.0 <= POST_COMBAT_SETTLE_S <= 3.0
+
+    sim = {"turns": 0, "near": False}
+
+    class _ScanTick1Ocr:
+        def read(self, _img, *, roi=None):
+            if sim["near"] and roi == ROI_INTERACT:
+                return [_box("领取奖励", 1102, 564)]
+            # 第 1 拍空，转 1 次镜头后（tick==1，旧代码会因 tick%3!=0 跳过！）正前方出现 9m
+            if sim["turns"] >= 1 and not sim["near"] and roi == ROI_REWARD_MARKER:
+                return [_box("9m", 940, 293)]
+            return []
+
+    class _Inp(DryRunInput):
+        def move_rel(self, dx: int, dy: int = 0) -> None:
+            super().move_rel(dx, dy)
+            sim["turns"] += 1
+
+        def key_down(self, key: str) -> None:
+            super().key_down(key)
+            if key.upper() == "W":
+                sim["near"] = True
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=_ScanTick1Ocr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    assert _walk_to_reward_and_open(ctx, timeout_s=15.0) == "opened"
+    # 扫描步长收敛后只转一次就立刻命中 9m 并前进，绝不再多转跳过
+    assert sum(a["dx"] for a in inp.actions if a["kind"] == "move_rel") <= 2000
+    assert any(a["kind"] == "key_down" and a["key"] == "W" for a in inp.actions)
+
+
+def test_overworld_quest_mentioning_defeat_does_not_trigger_combat():
+    """实机回归：大世界支线追踪文案含「击败」（如「使用阁楼的镜子，击败小型金库」）时，绝不得误判为战斗中。"""
+    from svhp.tasks.stamina import _inspect_combat_frame, is_in_combat
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    # 1) 支线任务中间包含「击败」（即使未读右下角 HUD 也不匹配前缀）
+    class _SideQuestOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_COMBAT_OBJ:
+                return [
+                    _box("心境突破·三", 150, 240),
+                    _box("使用阁楼的镜子，击败小型金库“重蚌型”", 200, 280),
+                ]
+            if roi == ROI_HUD_KEYS:
+                return [_box("跳跃", 1795, 910), _box("功能轮盘", 1780, 1030)]
+            return []
+
+    assert is_in_combat(img, _SideQuestOcr()) is False
+    assert _inspect_combat_frame(img, _SideQuestOcr())[0] is False
+
+    # 2) 即使大世界支线任务以「击败」开头，但右下角存在大世界「功能轮盘/跳跃」键位，也必须排除战斗
+    class _PrefixSideQuestOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_COMBAT_OBJ:
+                return [_box("击败小型金库“重蚌型”", 160, 270)]
+            if roi == ROI_HUD_KEYS:
+                return [_box("召唤马匹", 1785, 860), _box("功能轮盘", 1780, 1030)]
+            return []
+
+    assert is_in_combat(img, _PrefixSideQuestOcr()) is False
+    assert _inspect_combat_frame(img, _PrefixSideQuestOcr())[0] is False
+
+    # 3) 真正的重案回顾 Boss 战（「击败“生与死”」且无大世界探索键位）仍稳定判为战斗中
+    class _RealBossOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_COMBAT_OBJ:
+                return [_box("击败“生与死”", 144, 269)]
+            return []
+
+    assert is_in_combat(img, _RealBossOcr()) is True
+    assert _inspect_combat_frame(img, _RealBossOcr()) == (True, None)

@@ -566,6 +566,10 @@ def create_radar_overlay(
             self._hide_skipped = bool(hide_skipped)
             self.update()
 
+        def set_collected_ids(self, collected_ids: set[str]) -> None:
+            self._collected = set(collected_ids)
+            self.update()
+
         def set_skipped_ids(self, skipped_ids: set[str]) -> None:
             self._skipped = set(skipped_ids)
             self.update()

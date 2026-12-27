@@ -340,3 +340,46 @@ class BotContext:
         self.input.move_rel(int(dx), int(dy))
         if cooldown_s > 0 and not self.dry_run:
             self.sleep(cooldown_s)
+
+    def drag_norm(
+        self,
+        nx0: float,
+        ny0: float,
+        nx1: float,
+        ny1: float,
+        *,
+        duration_s: float = 0.42,
+        steps: int = 14,
+        cooldown_s: float = 0.35,
+    ) -> None:
+        """按比例坐标执行鼠标拖拽（用于横版/竖版列表平滑翻页）。"""
+        self._guard_live_input(need_foreground=True)
+        f = self.last_frame or self.grab()
+        sx0, sy0 = f.transform.norm_to_screen(nx0, ny0)
+        sx1, sy1 = f.transform.norm_to_screen(nx1, ny1)
+        mode = "演练" if self.dry_run else "实机"
+        log.info(
+            "[%s] 拖拽比例坐标 (%.3f, %.3f) -> (%.3f, %.3f) screen=(%d, %d)->(%d, %d)",
+            mode, nx0, ny0, nx1, ny1, sx0, sy0, sx1, sy1,
+        )
+        self.input.drag(sx0, sy0, sx1, sy1, duration_s=duration_s, steps=steps)
+        if cooldown_s > 0 and not self.dry_run:
+            self.sleep(cooldown_s)
+
+    def scroll_norm(
+        self,
+        nx: float,
+        ny: float,
+        clicks: int,
+        *,
+        cooldown_s: float = 0.35,
+    ) -> None:
+        """按比例坐标执行鼠标滚轮滚动（clicks<0 向下滚，clicks>0 向上滚）。"""
+        self._guard_live_input(need_foreground=True)
+        f = self.last_frame or self.grab()
+        sx, sy = f.transform.norm_to_screen(nx, ny)
+        mode = "演练" if self.dry_run else "实机"
+        log.info("[%s] 滚轮比例坐标 (%.3f, %.3f) clicks=%d -> screen=(%d, %d)", mode, nx, ny, int(clicks), sx, sy)
+        self.input.scroll(sx, sy, int(clicks))
+        if cooldown_s > 0 and not self.dry_run:
+            self.sleep(cooldown_s)

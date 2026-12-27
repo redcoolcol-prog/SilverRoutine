@@ -18,8 +18,9 @@ from svhp.activities import discover_activities
 discover_activities()
 from svhp.capture import CaptureError, FrameSource, ImageFileSource, open_window_source
 from svhp.config import DAILY_LEDGER_PATH, DAILY_PROGRESS_PATH, REF_HEIGHT, REF_WIDTH, SAMPLES_DIR
-from svhp.diagnostics import run_samples_check, save_failure_snapshot
+from svhp.diagnostics import detect_display_scale_percent, run_samples_check, save_failure_snapshot
 from svhp.engine import BotContext, StopRequested, TaskTimeoutError, get_task, list_tasks
+from svhp.errors import format_error_message
 from svhp.input import DryRunInput, Win32Input
 from svhp.launcher import ensure_game_running
 from svhp.vision import OcrEngine
@@ -63,6 +64,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         "python": sys.version.split()[0],
         "is_admin": is_admin(),
         "dpi_mode": dpi_mode,
+        "display_scale_pct": detect_display_scale_percent(),
         "ref_canvas": f"{REF_WIDTH}x{REF_HEIGHT}",
         "dependencies": deps,
         "game_windows": win_summaries,
@@ -205,7 +207,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             snap = save_failure_snapshot(args.task, exc, ctx.last_frame, ocr_stats=stats)
             if snap is not None:
                 print(f"已保存脱敏诊断快照: {snap}", file=sys.stderr)
-        print(f"已停止: {exc}", file=sys.stderr)
+        print(f"已停止: {format_error_message(exc, task_id=args.task)}", file=sys.stderr)
         return 1
     finally:
         source.close()

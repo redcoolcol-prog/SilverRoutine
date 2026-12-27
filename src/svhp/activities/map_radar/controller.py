@@ -7,7 +7,7 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
@@ -320,6 +320,8 @@ class MapRadarController(QObject):
                 on_filter_changed=self._on_radar_filter_changed,
                 on_route_changed=self._on_radar_route_changed,
                 on_collect_and_next=self._on_radar_collect_and_next,
+                on_batch_collect=self._on_radar_batch_collect,
+                on_undo_batch_collect=self._on_radar_undo_batch_collect,
                 on_import_progress=self._on_radar_import_progress,
                 on_export_progress=self._on_radar_export_progress,
                 on_reload_pack=self.reload_external_map_pack,
@@ -334,8 +336,10 @@ class MapRadarController(QObject):
 
     def _sync_radar_views(self) -> None:
         self._radar_last_render_key = None
+        self._bigmap_last_key = None
         if self._radar_overlay is not None:
             self._radar_overlay.set_target_marker(self._radar_target_id)
+            self._radar_overlay.set_collected_ids(self._radar_progress.collected)
             self._radar_overlay.set_skipped_ids(self._radar_progress.skipped)
             self._radar_overlay.set_user_notes(self._radar_progress.notes)
             if self._radar_sync_filter:
@@ -354,6 +358,7 @@ class MapRadarController(QObject):
                 skipped=self._radar_progress.skipped,
                 notes=self._radar_progress.notes,
                 coord_overrides=self._radar_progress.coord_overrides,
+                undo_batch_count=self._radar_progress.undoable_batch_count,
             )
 
     def _get_radar_overlay_settings(self) -> dict:
@@ -522,8 +527,9 @@ class MapRadarController(QObject):
         self._sync_radar_views()
         self._log(f"已保存本地备注：{marker_id}")
 
-    def _on_radar_import_progress(self, path: Path, mode: str) -> tuple[int, int]:
+    def _on_radar_import_progress(self, path: Path, mode: str) -> tuple[int, int, int]:
         added, total = self._radar_progress.import_progress_json(path, mode=mode)
+        notes_cnt = self._radar_progress.last_import_notes_count
         self._radar_progress.save_json(self._progress_path)
         self._radar_markers = apply_coord_overrides(self._radar_raw_markers, self._radar_progress.coord_overrides)
         if self._radar_overlay is not None:
@@ -531,8 +537,9 @@ class MapRadarController(QObject):
         if self._radar_bigmap is not None:
             self._radar_bigmap.set_markers_only(self._radar_markers)
         self._sync_radar_views()
-        self._log(f"已导入进度（{mode}）：新增 {added} 项，总计 {total} 项。")
-        return added, total
+        note_log = f"，备注 {notes_cnt} 条" if notes_cnt > 0 else ""
+        self._log(f"已导入进度（{mode}）：新增 {added} 项{note_log}，总计 {total} 项。")
+        return added, total, notes_cnt
 
     def _on_radar_export_progress(self, path: Path, fmt: str) -> None:
         all_ids = [m.id for m in self._radar_markers]
@@ -618,6 +625,7 @@ class MapRadarController(QObject):
             skipped=self._radar_progress.skipped,
             notes=self._radar_progress.notes,
             coord_overrides=self._radar_progress.coord_overrides,
+            undo_batch_count=self._radar_progress.undoable_batch_count,
         )
         target_marker = (
             next((m for m in self._radar_markers if m.id == self._radar_target_id and m.id not in self._radar_progress.collected), None)
@@ -781,6 +789,26 @@ class MapRadarController(QObject):
         self._advance_target_after_collect(marker_id, force_advance=True, action_label="已收集")
         self._radar_progress.save_json(self._progress_path)
         self._sync_radar_views()
+
+    def _on_radar_batch_collect(self, marker_ids: Sequence[str]) -> int:
+        added_ids = self._radar_progress.mark_collected_batch(marker_ids)
+        if not added_ids:
+            return 0
+        self._radar_progress.save_json(self._progress_path)
+        if self._radar_target_id and self._radar_target_id in self._radar_progress.collected:
+            self._advance_target_after_collect(self._radar_target_id, force_advance=False, action_label="批量标为已收集")
+        self._sync_radar_views()
+        self._log(f"大地图已批量标为已收集：{len(added_ids)} 项（可整批撤销）。")
+        return len(added_ids)
+
+    def _on_radar_undo_batch_collect(self) -> int:
+        reverted_ids = self._radar_progress.undo_last_batch()
+        if not reverted_ids:
+            return 0
+        self._radar_progress.save_json(self._progress_path)
+        self._sync_radar_views()
+        self._log(f"已整批撤销上次批量标记：还原 {len(reverted_ids)} 项。")
+        return len(reverted_ids)
 
     def _radar_worker(self, pack) -> None:
         source = None
@@ -1085,6 +1113,7 @@ class MapRadarController(QObject):
                     self._radar_target_id,
                     skipped=self._radar_progress.skipped,
                     notes=self._radar_progress.notes,
+                    undo_batch_count=self._radar_progress.undoable_batch_count,
                 )
         dec = decide_overlay_state(self._radar_overlay.mode, page=("hud" if in_hud else "other"), game_foreground=game_fg)
         if not dec.visible:

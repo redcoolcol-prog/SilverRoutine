@@ -14,9 +14,18 @@ body:
     attributes:
       label: "SilverRoutine 版本"
       description: "可在软件窗口标题或 Release 下载文件名查看"
-      placeholder: "例如：v1.0.0（安装版 / 便携版 / 源码运行）"
+      placeholder: "例如：v1.0.2（安装版 / 便携版 / 源码运行）"
     validations:
       required: true
+
+  - type: input
+    id: error_code
+    attributes:
+      label: "错误代码（如有）"
+      description: "日志或脱敏快照中的 SR-xxxx 编号，可先对照 docs/ERROR_CODES.md 自查"
+      placeholder: "例如：SR-3002 / SR-4002（无则留空）"
+    validations:
+      required: false
 
   - type: dropdown
     id: module
@@ -64,7 +73,7 @@ body:
     id: diagnostics
     attributes:
       label: "日志 / 脱敏诊断快照（可选但强烈推荐）"
-      description: "可将 `report.json`、`svhp doctor` 输出粘贴在此，或直接拖入脱敏后的 `frame.png`"
+      description: "推荐直接在软件「行动卷宗 → 复制诊断信息」后粘贴于此，也可附带 `.tmp/diagnostics/` 中的脱敏 `frame.png` 或 `data/logs/` 中的脱敏日志"
       render: text
 
   - type: checkboxes

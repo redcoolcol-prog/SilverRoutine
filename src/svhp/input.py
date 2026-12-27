@@ -30,6 +30,13 @@ _MOUSEEVENTF_RIGHTUP = 0x0010
 _MOUSEEVENTF_MIDDLEDOWN = 0x0020
 _MOUSEEVENTF_MIDDLEUP = 0x0040
 _MOUSEEVENTF_WHEEL = 0x0800
+_MOUSEEVENTF_VIRTUALDESK = 0x4000
+_MOUSEEVENTF_ABSOLUTE = 0x8000
+
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
 
 _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_SCANCODE = 0x0008
@@ -429,21 +436,43 @@ class Win32Input:
         flags = (_KEYEVENTF_SCANCODE if scan else 0) | _KEYEVENTF_KEYUP
         self._send(_INPUT(type=_INPUT_KEYBOARD, ki=_KEYBDINPUT(0 if scan else vk, scan, flags, 0, 0)))
 
-    def drag(self, x0: int, y0: int, x1: int, y1: int, *, duration_s: float = 0.38, steps: int = 16) -> None:
-        n = max(4, int(steps))
-        step_sleep = max(0.008, duration_s / n)
+    @classmethod
+    def _move_abs_hw(cls, x: int, y: int) -> None:
+        """通过 SendInput 发送硬件级绝对移动事件，确保 UE5 Slate 拖动控件完整收到 OnMouseMove/OnDragDetected。"""
+        if not _IS_WINDOWS:
+            return
+        vx = int(_user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+        vy = int(_user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+        vw = int(_user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN))
+        vh = int(_user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN))
+        if vw <= 1 or vh <= 1:
+            cls._move(x, y)
+            return
+        ax = int(round((int(x) - vx) * 65535.0 / (vw - 1)))
+        ay = int(round((int(y) - vy) * 65535.0 / (vh - 1)))
+        flags = _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK
+        cls._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(ax, ay, 0, flags, 0, 0)))
+
+    def drag(self, x0: int, y0: int, x1: int, y1: int, *, duration_s: float = 0.42, steps: int = 18) -> None:
+        n = max(6, int(steps))
+        step_sleep = max(0.010, duration_s / n)
         self._ensure_front()
         self._human_move(x0, y0)
-        time.sleep(0.06)
+        self._move_abs_hw(x0, y0)
+        time.sleep(0.08)
         self._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(0, 0, 0, _MOUSEEVENTF_LEFTDOWN, 0, 0)))
+        # 留足 UE5 捕获 PointerCapture 的帧时间，避免按下后 0ms 跳走导致拖动失效
+        time.sleep(0.06)
         try:
             for i in range(1, n + 1):
                 t = i / n
                 ease = t * t * (3.0 - 2.0 * t)
-                self._move(int(round(x0 + (x1 - x0) * ease)), int(round(y0 + (y1 - y0) * ease)))
+                nx = int(round(x0 + (x1 - x0) * ease))
+                ny = int(round(y0 + (y1 - y0) * ease))
+                self._move_abs_hw(nx, ny)
                 time.sleep(step_sleep)
         finally:
-            time.sleep(0.03)
+            time.sleep(0.06)
             self._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(0, 0, 0, _MOUSEEVENTF_LEFTUP, 0, 0)))
 
     def scroll(self, x: int, y: int, clicks: int) -> None:

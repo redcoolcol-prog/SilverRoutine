@@ -46,8 +46,8 @@ SilverRoutine（代码包名 `svhp`）是一款面向《白银之城》的轻量
 ### 发行包选择
 | 产物文件 | 适用场景 | 数据存储位置 |
 |---|---|---|
-| `SilverRoutine-Setup-1.0.0.exe` | **Windows 安装向导（推荐）**：一键安装（默认 `D:\SilverRoutine`），自动创建桌面与开始菜单快捷方式，自带卸载程序 | 安装目录同级 `data\` |
-| `SilverRoutine-Portable-1.0.0.zip` | **绿色免安装便携包**：解压到任意非系统受保护目录后双击 `SilverRoutine.exe` 即用 | 解压目录同级 `data\` |
+| `SilverRoutine-Setup-<版本>.exe` | **Windows 安装向导（推荐）**：一键安装（默认 `D:\SilverRoutine`），自动创建桌面与开始菜单快捷方式，自带卸载程序 | 安装目录同级 `data\` |
+| `SilverRoutine-Portable-<版本>.zip` | **绿色免安装便携包**：解压到任意非系统受保护目录后双击 `SilverRoutine.exe` 即用（升级时请保留原有 `data\` 目录） | 解压目录同级 `data\` |
 | `SHA256SUMS.txt` | 官方校验文件：可在 PowerShell 中运行 `Get-FileHash <文件名> -Algorithm SHA256` 核对完整性 | — |
 
 ### 首次运行须知
@@ -58,13 +58,12 @@ SilverRoutine（代码包名 `svhp`）是一款面向《白银之城》的轻量
 
 ---
 
-## 离线地图包分离指引
+## 离线地图包分离指引（第三方独立声明）
 
-为了保持仓库纯粹与尊重第三方资源版权，**本仓库与所有发行包均不包含任何第三方地图底图、点位坐标或游戏截图素材**。
+为了保持仓库纯粹与严格尊重原作者权益，**本仓库与所有发行包均不包含、不打包、不分发任何第三方地图底图、点位坐标或游戏截图素材**。地图雷达仅作为通用的本机离线目录只读查看器运行。
 
-如需使用「城中玩法 → 地图雷达探索」，请前往社区开源地图项目自行下载离线地图包：
-- **开源离线地图仓库**：<https://github.com/Mercynuonuo/gucia-library-map>
-- 下载并解压到本地目录后，在软件内 **「城中玩法 → 地图雷达探索」** 中点击绑定地图目录即可使用（软件内「侦探守则」与雷达面板均提供直达链接）。
+- **独立性声明**：社区开源离线地图项目（如 <https://github.com/Mercynuonuo/gucia-library-map>）为完全独立的第三方作品，**与 SilverRoutine 不存在任何合作、隶属、官方适配或额外数据授权关系**。
+- 如需使用「城中玩法 → 地图雷达探索」，请在严格遵守原项目代码与地图数据各自许可范围的前提下，由用户自行准备本机离线目录，并在软件内 **「城中玩法 → 地图雷达探索」** 绑定本地路径。
 
 ---
 
@@ -94,7 +93,7 @@ uv run --extra gui --extra dev python -X utf8 -m pytest
 
 ## 问题反馈与版本规划
 
-- **遇到识别异常或报错？** 请前往 [GitHub Issues](https://github.com/redcoolcol-prog/SilverRoutine/issues/new/choose) 提交反馈。运行异常时软件会自动在 `.tmp/diagnostics/` 生成**已遮挡左下角 UID 的脱敏快照**（`frame.png` + `report.json`），附带上传可极大加快排查。
+- **遇到识别异常或报错？** 可先在软件 **「行动卷宗 → 一键环境体检」** 自检，并对照 [错误代码速查手册（`SR-xxxx`）](docs/ERROR_CODES.md) 快速排查；若仍需协助，请点击 **「行动卷宗 → 复制诊断信息」** 并前往 [GitHub Issues](https://github.com/redcoolcol-prog/SilverRoutine/issues/new/choose) 提交反馈。运行异常时软件会自动在 `.tmp/diagnostics/` 生成**已遮挡左下角 UID 的脱敏快照**（`frame.png` + `report.json`），附带上传可极大加快排查。
 - **后续演进方向**：
   - `v1.0.x`：自动化 CI 测试与云端构建发版、收集真实机型/分辨率反馈与快速热修复。
   - `v1.1.0`：跨屏幕比例（16:10 / 21:9）与不同画质/缩放环境适配加固、版本更新副本配置解耦、日常完成通知与省心收尾选项。

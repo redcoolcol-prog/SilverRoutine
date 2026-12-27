@@ -45,6 +45,7 @@ from svhp.config import (
     DAILY_LEDGER_PATH,
     DAILY_PROGRESS_PATH,
     DIAGNOSTICS_DIR,
+    ERROR_CODES_DOC_URL,
     GITHUB_RELEASES_URL,
     GITHUB_REPO_URL,
     LAUNCHER_PREFS_PATH,
@@ -57,8 +58,16 @@ from svhp.updater import (
     format_version_tag,
     normalize_version_tag,
 )
-from svhp.diagnostics import build_issue_diagnostic_summary, save_failure_snapshot
+from svhp.diagnostics import (
+    EnvCheckItem,
+    SessionLogWriter,
+    build_issue_diagnostic_summary,
+    format_environment_check_report,
+    run_environment_check,
+    save_failure_snapshot,
+)
 from svhp.engine import BotContext, StopRequested, TaskTimeoutError
+from svhp.errors import extract_error_code, format_error_message
 from svhp.gui import theme as T
 from svhp.gui.activities_page import ActivitiesPage
 from svhp.gui.theme import font
@@ -97,6 +106,8 @@ from svhp.tasks.stamina import (
     DEFAULT_STAMINA_QUEUE,
     DEFAULT_STAMINA_TARGET,
     MAX_ROUNDS_SAFE,
+    STAGE_TIERS,
+    STAMINA_CATEGORIES,
     STAMINA_TARGETS,
     CombatConfig,
     StaminaPlanItem,
@@ -105,6 +116,8 @@ from svhp.tasks.stamina import (
     normalize_combat_config,
     normalize_stamina_queue,
     resolve_stamina_target,
+    stage_tier_label,
+    stamina_targets_by_category,
 )
 from svhp.window import (
     bring_to_foreground,
@@ -117,7 +130,7 @@ from svhp.window import (
 )
 
 STEP_COPY: dict[str, str] = {
-    "stamina": "日常筹备 · 自动4人轮切战斗与双倍领奖",
+    "stamina": "历练清体力 · 5大分类副本自动战斗与领奖",
     "todo": "城中漫游 · 任务奖励与活跃度礼盒",
     "estate": "城市地产 · 收益领取、协助一键续派与沙龙巡检",
     "battle_pass": "侦探行令 · 纪事领经验与升级补领",
@@ -129,7 +142,7 @@ _RULES = (
         "游戏客户端建议保持 16:9 分辨率（推荐 1920×1080 窗口化或无边框），自动运行期间请勿手动最小化窗口。",
         "软件会自动探测《白银之城》官方启动器；若未自动识别，请前往左侧「设置」页点击「自动探查」或「手动选择」。",
         "在「今日行程」勾选想执行的项目（可自定义历练目标或排班配额），点击「开始日常」即可出发；任意时刻按 F8 秒停。",
-        "如需使用「城中玩法 → 地图雷达探索」，可点击下方或雷达面板的「下载离线地图」前往 GitHub 自行下载解压后绑定目录。",
+        "如需使用「城中玩法 → 地图雷达探索」，请自行准备本地离线地图目录并在雷达面板绑定（第三方社区地图项目与本软件无任何合作、隶属或授权关系，本软件不内置或分发任何地图素材）。",
     )),
     ("安全红线 · 开源免责声明", (
         "开源免费、严禁倒卖：本软件为免费开源学习项目，从未授权任何收费售卖或有偿代挂；若你付费购得请立即维权退款。",
@@ -498,12 +511,17 @@ class LauncherWindow(QMainWindow):
         prefs_path: Path | None = None,
         progress_path: Path | None = None,
         ledger_path: Path | None = None,
+        logs_dir: Path | None = None,
     ) -> None:
         super().__init__()
         enable_dpi_awareness()
         self._prefs_path = Path(prefs_path) if prefs_path is not None else LAUNCHER_PREFS_PATH
         self._progress_path = Path(progress_path) if progress_path is not None else DAILY_PROGRESS_PATH
         self._ledger_path = Path(ledger_path) if ledger_path is not None else DAILY_LEDGER_PATH
+        self._logs_dir = Path(logs_dir) if logs_dir is not None else (self._prefs_path.parent / "logs")
+        self._session_log = SessionLogWriter(self._logs_dir)
+        self._env_check_dlg: QDialog | None = None
+        self._current_step_id: str = ""
         self._loading_prefs = True
         prefs = load_launcher_prefs([s.id for s in DAILY_STEPS], self._prefs_path)
         self._launcher_path: str = prefs.launcher_path
@@ -721,18 +739,26 @@ class LauncherWindow(QMainWindow):
         lay.addLayout(tiles)
 
         head = QHBoxLayout()
-        head.setSpacing(10)
+        head.setSpacing(8)
         head.addWidget(_label("行程清单", "serif", 12, T.GOLD_HI, bold=True))
         self.lbl_count = _label("", "sans", 8.8, T.MIST)
         head.addWidget(self.lbl_count)
         head.addStretch(1)
         head.addWidget(_label("历练目标", "sans", 8.8, T.MIST))
+        init_spec = resolve_stamina_target(self._initial_stamina_target)
+        self.combo_stamina_cat = QComboBox()
+        self.combo_stamina_cat.setMinimumWidth(98)
+        for cat in STAMINA_CATEGORIES:
+            self.combo_stamina_cat.addItem(cat, cat)
+        cat_idx = self.combo_stamina_cat.findData(init_spec.category)
+        if cat_idx >= 0:
+            self.combo_stamina_cat.setCurrentIndex(cat_idx)
+        self.combo_stamina_cat.currentIndexChanged.connect(self._on_stamina_category_changed)
+        head.addWidget(self.combo_stamina_cat)
+
         self.combo_stamina = QComboBox()
-        for spec in STAMINA_TARGETS:
-            self.combo_stamina.addItem(f"{spec.name} · {spec.desc.split('（')[0]}", spec.name)
-        idx = self.combo_stamina.findData(self._initial_stamina_target)
-        if idx >= 0:
-            self.combo_stamina.setCurrentIndex(idx)
+        self.combo_stamina.setMinimumWidth(196)
+        self._populate_stamina_combo(self.combo_stamina, init_spec.category, selected=init_spec.name)
         self.combo_stamina.currentIndexChanged.connect(self._on_stamina_target_changed)
         head.addWidget(self.combo_stamina)
         self.cb_stamina_schedule = DiamondCheck("排班")
@@ -740,7 +766,7 @@ class LauncherWindow(QMainWindow):
         self.cb_stamina_schedule.setChecked(self._initial_schedule_enabled)
         self.cb_stamina_schedule.toggled.connect(self._on_stamina_schedule_toggled)
         head.addWidget(self.cb_stamina_schedule)
-        head.addSpacing(6)
+        head.addSpacing(4)
         links = QLabel(
             f'<a href="all" style="color:{T.GOLD};text-decoration:none">◆ 全选</a>&nbsp;&nbsp;&nbsp;'
             f'<a href="none" style="color:{T.SILVER};text-decoration:none">◇ 清空</a>'
@@ -751,42 +777,77 @@ class LauncherWindow(QMainWindow):
         head.addWidget(links)
         lay.addLayout(head)
 
-        # 可选体力排班编辑条（液银两行排布，彻底杜绝按钮与顺序文案截断）
+        # 可选多副本自由排班面板（支持全 5 大分类 25 个副本自由组合与轮数微调）
         self.stamina_queue_bar = OrnateCard(notch=False, alpha=165, variant="silver")
         q_outer = QVBoxLayout(self.stamina_queue_bar)
         q_outer.setContentsMargins(16, 10, 16, 10)
         q_outer.setSpacing(8)
 
         ql_top = QHBoxLayout()
-        ql_top.setSpacing(14)
+        ql_top.setSpacing(8)
         ql_top.addWidget(_label("排班配额", "sans", 9.2, T.GOLD_HI, bold=True))
-        init_map = {item.target: item.rounds for item in self._initial_stamina_queue}
-        self.queue_spins: dict[str, QSpinBox] = {}
-        for spec in STAMINA_TARGETS:
-            grp = QHBoxLayout()
-            grp.setSpacing(6)
-            grp.addWidget(_label(spec.name, "sans", 9.0, T.IVORY))
-            sp = QSpinBox()
-            sp.setFixedWidth(92)
-            sp.setRange(0, MAX_ROUNDS_SAFE)
-            sp.setSuffix(" 轮")
-            sp.setValue(int(init_map.get(spec.name, 0)))
-            sp.valueChanged.connect(self._on_stamina_target_changed)
-            self.queue_spins[spec.name] = sp
-            grp.addWidget(sp)
-            ql_top.addLayout(grp)
+        self.combo_queue_cat = QComboBox()
+        self.combo_queue_cat.setMinimumWidth(96)
+        for cat in STAMINA_CATEGORIES:
+            self.combo_queue_cat.addItem(cat, cat)
+        # 排班添加器默认定位到高优先级「行装整顿」，方便玩家一键加入新副本
+        qcat_idx = self.combo_queue_cat.findData("行装整顿")
+        if qcat_idx >= 0:
+            self.combo_queue_cat.setCurrentIndex(qcat_idx)
+        self.combo_queue_cat.currentIndexChanged.connect(self._on_queue_category_changed)
+        ql_top.addWidget(self.combo_queue_cat)
+
+        self.combo_queue_target = QComboBox()
+        self.combo_queue_target.setMinimumWidth(180)
+        self._populate_stamina_combo(
+            self.combo_queue_target,
+            str(self.combo_queue_cat.currentData() or STAMINA_CATEGORIES[0]),
+        )
+        ql_top.addWidget(self.combo_queue_target)
+
+        self.spin_queue_rounds = QSpinBox()
+        self.spin_queue_rounds.setFixedWidth(82)
+        self.spin_queue_rounds.setRange(1, MAX_ROUNDS_SAFE)
+        self.spin_queue_rounds.setSuffix(" 轮")
+        self.spin_queue_rounds.setValue(1)
+        ql_top.addWidget(self.spin_queue_rounds)
+
+        self.btn_queue_add = GoldButton("+ 加入", compact=True)
+        self.btn_queue_add.setMinimumWidth(78)
+        self.btn_queue_add.clicked.connect(self._on_queue_add_clicked)
+        ql_top.addWidget(self.btn_queue_add)
         ql_top.addStretch(1)
+
+        self.btn_queue_clear = GoldButton("清空", compact=True)
+        self.btn_queue_clear.setMinimumWidth(68)
+        self.btn_queue_clear.clicked.connect(self.clear_stamina_queue)
+        ql_top.addWidget(self.btn_queue_clear)
+
         self.btn_queue_preset = GoldButton("默认 1-2-1", compact=True)
         self.btn_queue_preset.setMinimumWidth(98)
         self.btn_queue_preset.clicked.connect(self._apply_default_queue)
         ql_top.addWidget(self.btn_queue_preset)
         q_outer.addLayout(ql_top)
 
+        self._queue_items_host = QWidget()
+        self._queue_items_host.setStyleSheet("background: transparent;")
+        self._queue_items_grid = QGridLayout(self._queue_items_host)
+        self._queue_items_grid.setContentsMargins(0, 0, 0, 0)
+        self._queue_items_grid.setHorizontalSpacing(14)
+        self._queue_items_grid.setVerticalSpacing(6)
+        q_outer.addWidget(self._queue_items_host)
+
+        self.queue_spins: dict[str, QSpinBox] = {}
+        self._queue_remove_btns: list[GoldButton] = []
+        self._queue_order: list[str] = []
+        self._rebuild_queue_items(list(self._initial_stamina_queue))
+
         self.lbl_queue_preview = _label("", "mono", 8.8, T.SILVER)
         self.lbl_queue_preview.setWordWrap(True)
         q_outer.addWidget(self.lbl_queue_preview)
 
         self.stamina_queue_bar.setVisible(self._initial_schedule_enabled)
+        self.combo_stamina_cat.setEnabled(not self._initial_schedule_enabled)
         self.combo_stamina.setEnabled(not self._initial_schedule_enabled)
         lay.addWidget(self.stamina_queue_bar)
 
@@ -960,6 +1021,24 @@ class LauncherWindow(QMainWindow):
         row_main.addStretch(1)
         ml.addLayout(row_main)
 
+        row_stage = QHBoxLayout()
+        row_stage.setSpacing(12)
+        row_stage.addWidget(_label("历练难度阶级", "sans", 9.5, T.IVORY))
+        self.combo_stage_tier = QComboBox()
+        self.combo_stage_tier.setMinimumWidth(200)
+        for tier_val, tier_text in STAGE_TIERS:
+            self.combo_stage_tier.addItem(tier_text, tier_val)
+        tidx = self.combo_stage_tier.findData(cfg.stage_tier)
+        if tidx >= 0:
+            self.combo_stage_tier.setCurrentIndex(tidx)
+        self.combo_stage_tier.currentIndexChanged.connect(self._on_prefs_changed)
+        row_stage.addWidget(self.combo_stage_tier)
+        row_stage.addWidget(
+            _label("通用按「一阶~六阶」匹配，未解锁目标阶时自动回退至最高已解锁阶", "sans", 8.6, T.MIST),
+            1,
+        )
+        ml.addLayout(row_stage)
+
         tip = _label(
             "说明：「主C站场 + 队友放Q」会以所选主C位为主输出，按设定间隔轮流切出勾选的队友放 E/Q 后立刻切回主C；"
             "「官方简化模式」下也会按需切队友放Q并回到主C（留空或间隔设为 0 则全程驻场不切人）。",
@@ -1029,6 +1108,14 @@ class LauncherWindow(QMainWindow):
         row_timeout.addWidget(self.spin_reward_timeout)
         row_timeout.addStretch(1)
         sl.addLayout(row_timeout)
+
+        self.cb_auto_night_time = DiamondCheck(
+            "清体力前自动将游戏时间调至深夜 0:00（推荐）\n"
+            "仅在白天/黄昏（04:00~21:59）自动调整，已在深夜（22:00~03:59）自动跳过，避免室外晴天干扰光团识别"
+        )
+        self.cb_auto_night_time.setChecked(cfg.auto_night_time)
+        self.cb_auto_night_time.toggled.connect(self._on_prefs_changed)
+        sl.addWidget(self.cb_auto_night_time)
         lay.addWidget(sub_card)
 
         # 卡片三：界面风格与收尾提醒
@@ -1084,19 +1171,29 @@ class LauncherWindow(QMainWindow):
         vl.addWidget(self.log_full)
         lay.addWidget(card, 1)
         row = QHBoxLayout()
-        row.setSpacing(10)
-        self.btn_copy_diag = GoldButton("复制诊断信息")
-        self.btn_copy_diag.setMinimumWidth(144)
-        self.btn_copy_diag.setToolTip("汇总已脱敏的版本、分辨率体检、最近失败快照与日志尾部到剪贴板，便于提交 GitHub Issue")
+        row.setSpacing(8)
+        self.btn_env_check = GoldButton("一键环境体检", compact=True)
+        self.btn_env_check.setMinimumWidth(124)
+        self.btn_env_check.setToolTip("只读检测管理员权限、系统缩放、启动器路径、游戏窗口 16:9 比例、抓帧与 OCR 引擎")
+        self.btn_env_check.clicked.connect(self.open_environment_check_dialog)
+        self.btn_copy_diag = GoldButton("复制诊断信息", compact=True)
+        self.btn_copy_diag.setMinimumWidth(124)
+        self.btn_copy_diag.setToolTip("汇总已脱敏的版本、错误码、分辨率体检、最近失败快照与日志尾部到剪贴板，便于提交 GitHub Issue")
         self.btn_copy_diag.clicked.connect(self.copy_diagnostic_summary)
-        self.btn_open_diag = GoldButton("打开诊断目录")
-        self.btn_open_diag.setMinimumWidth(144)
+        self.btn_open_diag = GoldButton("打开诊断目录", compact=True)
+        self.btn_open_diag.setMinimumWidth(124)
         self.btn_open_diag.clicked.connect(self.open_diagnostics_dir)
+        self.btn_open_data = GoldButton("打开数据目录", compact=True)
+        self.btn_open_data.setMinimumWidth(124)
+        self.btn_open_data.setToolTip("打开 data/ 配置、进度与脱敏运行日志目录（便携版升级时请保留此目录）")
+        self.btn_open_data.clicked.connect(self.open_data_dir)
+        row.addWidget(self.btn_env_check)
         row.addStretch(1)
         row.addWidget(self.btn_copy_diag)
         row.addWidget(self.btn_open_diag)
-        btn = GoldButton("清空卷宗")
-        btn.setMinimumWidth(112)
+        row.addWidget(self.btn_open_data)
+        btn = GoldButton("清空卷宗", compact=True)
+        btn.setMinimumWidth(96)
         btn.clicked.connect(lambda: (self.log_full.clear(), self.log_brief.clear()))
         row.addWidget(btn)
         lay.addLayout(row)
@@ -1155,21 +1252,28 @@ class LauncherWindow(QMainWindow):
         self.btn_check_update.clicked.connect(lambda: self.start_update_check(manual=True))
         self.lbl_update_status = _label(f"当前版本 v{__version__}", "sans", 9.0, T.SILVER)
         self.lbl_update_status.setWordWrap(True)
+        self.btn_error_codes = GoldButton("错误码速查", compact=True)
+        self.btn_error_codes.setMinimumWidth(116)
+        self.btn_error_codes.setToolTip(f"对照 SR-xxxx 错误码查询原因与自救步骤：{ERROR_CODES_DOC_URL}")
+        self.btn_error_codes.clicked.connect(self.open_error_codes_doc)
         self.btn_open_github = GoldButton("项目主页 (GitHub)", compact=True)
         self.btn_open_github.setMinimumWidth(164)
         self.btn_open_github.setToolTip(f"在默认浏览器打开官方开源仓库：{GITHUB_REPO_URL}")
         self.btn_open_github.clicked.connect(self.open_github_repo_page)
         update_row.addWidget(self.btn_check_update)
         update_row.addWidget(self.lbl_update_status, 1)
+        update_row.addWidget(self.btn_error_codes)
         update_row.addWidget(self.btn_open_github)
         ul.addLayout(update_row)
         il.addWidget(update_card)
 
         action_row = QHBoxLayout()
         action_row.setSpacing(10)
-        self.btn_download_offline_map = GoldButton("下载离线地图 (GitHub)", compact=True)
-        self.btn_download_offline_map.setMinimumWidth(176)
-        self.btn_download_offline_map.setToolTip(f"打开默认浏览器前往 GitHub 自行下载离线地图包：{OFFLINE_MAP_GITHUB_URL}")
+        self.btn_download_offline_map = GoldButton("社区地图项目 (第三方)", compact=True)
+        self.btn_download_offline_map.setMinimumWidth(182)
+        self.btn_download_offline_map.setToolTip(
+            f"打开第三方独立开源地图项目页（与本软件无任何合作或授权关系，请遵循原项目数据许可自行准备本地目录）：{OFFLINE_MAP_GITHUB_URL}"
+        )
         self.btn_download_offline_map.clicked.connect(self.open_offline_map_download_page)
         self.btn_show_disclaimer = GoldButton("查看免责声明弹窗", compact=True)
         self.btn_show_disclaimer.setMinimumWidth(154)
@@ -1185,15 +1289,21 @@ class LauncherWindow(QMainWindow):
         return page
 
     def open_offline_map_download_page(self) -> bool:
-        """在系统默认浏览器中打开外部离线地图包 GitHub 下载页。"""
+        """在系统默认浏览器中打开第三方独立开源地图项目页（无合作/授权关系）。"""
         opened = bool(QDesktopServices.openUrl(QUrl(OFFLINE_MAP_GITHUB_URL)))
-        self._append_log(f"已在默认浏览器打开离线地图包下载页：{OFFLINE_MAP_GITHUB_URL}")
+        self._append_log(f"已在默认浏览器打开第三方独立社区地图项目页：{OFFLINE_MAP_GITHUB_URL}")
         return opened
 
     def open_github_repo_page(self) -> bool:
         """在系统默认浏览器中打开官方 GitHub 项目主页。"""
         opened = bool(QDesktopServices.openUrl(QUrl(GITHUB_REPO_URL)))
         self._append_log(f"已在默认浏览器打开项目主页：{GITHUB_REPO_URL}")
+        return opened
+
+    def open_error_codes_doc(self) -> bool:
+        """在系统默认浏览器中打开 SR-xxxx 错误代码对照速查手册。"""
+        opened = bool(QDesktopServices.openUrl(QUrl(ERROR_CODES_DOC_URL)))
+        self._append_log(f"已在默认浏览器打开错误代码速查手册：{ERROR_CODES_DOC_URL}")
         return opened
 
     def open_update_release_page(self) -> bool:
@@ -1314,15 +1424,17 @@ class LauncherWindow(QMainWindow):
             auto_defend=self.cb_auto_defend.isChecked(),
             reward_timeout_s=float(self.spin_reward_timeout.value()),
             claim_mode=str(self.combo_claim_mode.currentData() or "double"),
+            stage_tier=int(self.combo_stage_tier.currentData() or 0) if hasattr(self, "combo_stage_tier") else 0,
+            auto_night_time=self.cb_auto_night_time.isChecked() if hasattr(self, "cb_auto_night_time") else True,
         ))
 
     def selected_stamina_queue(self) -> tuple[StaminaPlanItem, ...]:
         if not hasattr(self, "queue_spins"):
             return ()
         items = [
-            StaminaPlanItem(spec.name, int(self.queue_spins[spec.name].value()))
-            for spec in STAMINA_TARGETS
-            if int(self.queue_spins[spec.name].value()) > 0
+            StaminaPlanItem(name, int(self.queue_spins[name].value()))
+            for name in self._queue_order
+            if name in self.queue_spins and int(self.queue_spins[name].value()) > 0
         ]
         return normalize_stamina_queue(items)
 
@@ -1458,6 +1570,119 @@ class LauncherWindow(QMainWindow):
         except Exception as exc:
             self._append_log(f"无法打开诊断目录：{exc}", logging.WARNING)
 
+    def open_data_dir(self) -> None:
+        """打开本地 data/ 目录（含配置文件、收集进度与 data/logs/ 脱敏日志）。"""
+        target = self._prefs_path.parent
+        target.mkdir(parents=True, exist_ok=True)
+        try:
+            if os.name == "nt":
+                os.startfile(str(target))  # type: ignore[attr-defined]
+        except Exception as exc:
+            self._append_log(f"无法打开数据目录：{exc}", logging.WARNING)
+
+    def open_environment_check_dialog(self, *, items: list[EnvCheckItem] | None = None) -> QDialog:
+        """执行纯只读一键环境体检并展示结果弹窗（带 SR-xxxx 错误码与修复建议）。"""
+        checked = (
+            list(items)
+            if items is not None
+            else run_environment_check(launcher_path=self._launcher_path or None)
+        )
+        report_text = format_environment_check_report(checked, app_version=__version__)
+
+        if self._env_check_dlg is not None:
+            try:
+                self._env_check_dlg.close()
+            except Exception:
+                pass
+            self._env_check_dlg = None
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"SilverRoutine · 一键环境体检 v{__version__}")
+        dlg.setStyleSheet(
+            "QDialog { background: #10162B; color: #EFE7D4; font-size: 12px; }"
+            "QScrollArea { border: none; background: transparent; }"
+        )
+        vl = QVBoxLayout(dlg)
+        vl.setContentsMargins(16, 14, 16, 14)
+        vl.setSpacing(10)
+
+        err_cnt = sum(1 for it in checked if it.status == "error")
+        warn_cnt = sum(1 for it in checked if it.status == "warn")
+        if err_cnt == 0 and warn_cnt == 0:
+            hdr_txt, hdr_col = "✓ 全部体检项均通过，当前环境可直接运行。", T.JADE
+        elif err_cnt == 0:
+            hdr_txt, hdr_col = f"⚠ 检测到 {warn_cnt} 项提醒，建议按下方指引检查（仍可尝试运行）。", "#E8B058"
+        else:
+            hdr_txt, hdr_col = f"✕ 检测到 {err_cnt} 项异常、{warn_cnt} 项提醒，请先按错误码指引处理。", "#F06A5A"
+        hdr = _label(hdr_txt, "serif", 11.2, hdr_col, bold=True)
+        hdr.setWordWrap(True)
+        vl.addWidget(hdr)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        body.setStyleSheet("background: transparent;")
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(0, 0, 4, 0)
+        bl.setSpacing(8)
+
+        badge_map = {
+            "ok": ("✓ 通过", T.JADE),
+            "warn": ("⚠ 提醒", "#E8B058"),
+            "error": ("✕ 异常", "#F06A5A"),
+        }
+        for it in checked:
+            card = OrnateCard(notch=False, alpha=170, variant="silver")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(14, 10, 14, 10)
+            cl.setSpacing(4)
+            top = QHBoxLayout()
+            top.addWidget(_label(it.name, "sans", 9.6, T.GOLD_HI, bold=True))
+            if it.error_code:
+                top.addWidget(_label(f"[{it.error_code}]", "mono", 9.0, "#F0B35A", bold=True))
+            top.addStretch(1)
+            b_txt, b_col = badge_map.get(it.status, (it.status, T.MIST))
+            top.addWidget(_label(b_txt, "sans", 9.2, b_col, bold=True))
+            cl.addLayout(top)
+            lbl_sum = _label(it.summary, "sans", 9.0, T.IVORY)
+            lbl_sum.setWordWrap(True)
+            cl.addWidget(lbl_sum)
+            if it.advice:
+                lbl_adv = _label(f"建议：{it.advice}", "sans", 8.6, T.MIST)
+                lbl_adv.setWordWrap(True)
+                cl.addWidget(lbl_adv)
+            bl.addWidget(card)
+        bl.addStretch(1)
+        scroll.setWidget(body)
+        vl.addWidget(scroll, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_copy = GoldButton("复制体检报告", compact=True)
+
+        def _copy_report() -> None:
+            cb = QGuiApplication.clipboard()
+            if cb is not None:
+                cb.setText(report_text)
+            self._append_log("已复制脱敏环境体检报告到剪贴板。")
+
+        btn_copy.clicked.connect(_copy_report)
+        btn_doc = GoldButton("错误码速查", compact=True)
+        btn_doc.clicked.connect(self.open_error_codes_doc)
+        btn_close = GoldButton("关闭", compact=True)
+        btn_close.clicked.connect(dlg.close)
+        btn_row.addWidget(btn_copy)
+        btn_row.addWidget(btn_doc)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_close)
+        vl.addLayout(btn_row)
+
+        dlg.resize(560, 480)
+        self._env_check_dlg = dlg
+        dlg.show()
+        self._append_log(f"已完成一键环境体检：{hdr_txt}")
+        return dlg
+
     def copy_diagnostic_summary(self) -> str:
         """生成已脱敏诊断摘要并复制到剪贴板，便于玩家提交 GitHub Issue 反馈。"""
         log_text = self.log_full.toPlainText() if hasattr(self, "log_full") else ""
@@ -1488,19 +1713,159 @@ class LauncherWindow(QMainWindow):
         self._sync_sub_q_checks()
         self._on_prefs_changed()
 
+    def _populate_stamina_combo(self, combo: QComboBox, category: str, *, selected: str | None = None) -> None:
+        combo.blockSignals(True)
+        combo.clear()
+        specs = stamina_targets_by_category(category) or stamina_targets_by_category(STAMINA_CATEGORIES[0])
+        for spec in specs:
+            short_desc = spec.desc.split("（")[0]
+            if spec.single_cost != 30:
+                label = f"{spec.name} · {spec.single_cost}精力"
+            else:
+                label = f"{spec.name} · {short_desc}"
+            combo.addItem(label, spec.name)
+        if selected is not None:
+            idx = combo.findData(selected)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
+
+    def _on_stamina_category_changed(self) -> None:
+        cat = str(self.combo_stamina_cat.currentData() or STAMINA_CATEGORIES[0])
+        self._populate_stamina_combo(self.combo_stamina, cat)
+        self._on_stamina_target_changed()
+
+    def set_stamina_target(self, target_name: str) -> None:
+        """按副本名称同步切换「历练分类 + 目标副本」两级下拉框。"""
+        spec = resolve_stamina_target(target_name)
+        self.combo_stamina_cat.blockSignals(True)
+        cidx = self.combo_stamina_cat.findData(spec.category)
+        if cidx >= 0:
+            self.combo_stamina_cat.setCurrentIndex(cidx)
+        self.combo_stamina_cat.blockSignals(False)
+        self._populate_stamina_combo(self.combo_stamina, spec.category, selected=spec.name)
+        self._on_stamina_target_changed()
+
+    def _on_queue_category_changed(self) -> None:
+        cat = str(self.combo_queue_cat.currentData() or STAMINA_CATEGORIES[0])
+        self._populate_stamina_combo(self.combo_queue_target, cat)
+
+    def _rebuild_queue_items(self, items: Sequence[StaminaPlanItem]) -> None:
+        """重建当前排班队列的可编辑条目区（每行 3 项，支持任意 25 个副本自由增删）。"""
+        while self._queue_items_grid.count():
+            child = self._queue_items_grid.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.deleteLater()
+        self.queue_spins = {}
+        self._queue_remove_btns = []
+        self._queue_order = []
+
+        dedup: list[StaminaPlanItem] = []
+        seen: set[str] = set()
+        for item in normalize_stamina_queue(list(items)):
+            if item.target in seen:
+                continue
+            seen.add(item.target)
+            dedup.append(item)
+
+        if not dedup:
+            empty_lbl = _label("当前排班为空：请从上方选择分类与副本并点击「+ 加入」，或点击「默认 1-2-1」", "sans", 8.6, T.MIST)
+            self._queue_items_grid.addWidget(empty_lbl, 0, 0, 1, 3)
+            return
+
+        running = self._is_running()
+        for idx, item in enumerate(dedup):
+            spec = resolve_stamina_target(item.target)
+            cell = QWidget()
+            cell.setStyleSheet("background: transparent;")
+            cl = QHBoxLayout(cell)
+            cl.setContentsMargins(0, 0, 0, 0)
+            cl.setSpacing(6)
+            name_lbl = _label(spec.name, "sans", 9.0, T.IVORY)
+            name_lbl.setToolTip(f"{spec.category} · 单次消耗 {spec.single_cost} 精力")
+            cl.addWidget(name_lbl)
+            sp = QSpinBox()
+            sp.setFixedWidth(84)
+            sp.setRange(0, MAX_ROUNDS_SAFE)
+            sp.setSuffix(" 轮")
+            sp.setValue(int(item.rounds))
+            sp.setEnabled(not running)
+            sp.valueChanged.connect(self._on_stamina_target_changed)
+            self.queue_spins[spec.name] = sp
+            self._queue_order.append(spec.name)
+            cl.addWidget(sp)
+            btn_rm = GoldButton("×", compact=True)
+            btn_rm.setFixedWidth(28)
+            btn_rm.setToolTip(f"从排班中移除「{spec.name}」")
+            btn_rm.setEnabled(not running)
+            btn_rm.clicked.connect(lambda _checked=False, tname=spec.name: self.remove_stamina_queue_item(tname))
+            self._queue_remove_btns.append(btn_rm)
+            cl.addWidget(btn_rm)
+            cl.addStretch(1)
+            self._queue_items_grid.addWidget(cell, idx // 3, idx % 3)
+
+    def _on_queue_add_clicked(self) -> None:
+        target = str(self.combo_queue_target.currentData() or "")
+        rounds = int(self.spin_queue_rounds.value())
+        if target:
+            self.add_stamina_queue_item(target, rounds)
+
+    def add_stamina_queue_item(self, target_name: str, rounds: int = 1) -> None:
+        """向排班队列添加副本（若已存在则累加轮数，上限 MAX_ROUNDS_SAFE）。"""
+        if self._is_running():
+            return
+        spec = resolve_stamina_target(target_name)
+        add_r = max(1, min(MAX_ROUNDS_SAFE, int(rounds)))
+        if spec.name in self.queue_spins:
+            cur_val = int(self.queue_spins[spec.name].value())
+            self.queue_spins[spec.name].setValue(min(MAX_ROUNDS_SAFE, cur_val + add_r))
+            return
+        existing = [
+            StaminaPlanItem(name, int(self.queue_spins[name].value()))
+            for name in self._queue_order
+            if name in self.queue_spins and int(self.queue_spins[name].value()) > 0
+        ]
+        existing.append(StaminaPlanItem(spec.name, add_r))
+        self._loading_prefs = True
+        self._rebuild_queue_items(existing)
+        self._loading_prefs = False
+        self._on_stamina_target_changed()
+
+    def remove_stamina_queue_item(self, target_name: str) -> None:
+        if self._is_running():
+            return
+        remaining = [
+            StaminaPlanItem(name, int(self.queue_spins[name].value()))
+            for name in self._queue_order
+            if name != target_name and name in self.queue_spins and int(self.queue_spins[name].value()) > 0
+        ]
+        self._loading_prefs = True
+        self._rebuild_queue_items(remaining)
+        self._loading_prefs = False
+        self._on_stamina_target_changed()
+
+    def clear_stamina_queue(self) -> None:
+        if self._is_running():
+            return
+        self._loading_prefs = True
+        self._rebuild_queue_items(())
+        self._loading_prefs = False
+        self._on_stamina_target_changed()
+
     def _apply_default_queue(self) -> None:
         if self._is_running():
             return
-        preset = {item.target: item.rounds for item in DEFAULT_STAMINA_QUEUE}
         self._loading_prefs = True
-        for spec in STAMINA_TARGETS:
-            self.queue_spins[spec.name].setValue(int(preset.get(spec.name, 0)))
+        self._rebuild_queue_items(DEFAULT_STAMINA_QUEUE)
         self._loading_prefs = False
         self._on_stamina_target_changed()
 
     def _on_stamina_schedule_toggled(self, on: bool) -> None:
         if hasattr(self, "stamina_queue_bar"):
             self.stamina_queue_bar.setVisible(bool(on))
+        if hasattr(self, "combo_stamina_cat"):
+            self.combo_stamina_cat.setEnabled(not on and not self._is_running())
         if hasattr(self, "combo_stamina"):
             self.combo_stamina.setEnabled(not on and not self._is_running())
         self._on_stamina_target_changed()
@@ -1515,14 +1880,26 @@ class LauncherWindow(QMainWindow):
             q_all = self.selected_stamina_queue()
             self.lbl_queue_preview.setText(f"顺序：{format_stamina_queue(q_all)}")
         spec = resolve_stamina_target(self.selected_stamina_target())
-        target_txt = f"排班 {format_stamina_queue(queue)}" if (sched_on and queue) else spec.name
+        if sched_on and queue:
+            prefix = "多本排班"
+            target_txt = format_stamina_queue(queue)
+        else:
+            prefix = spec.category
+            target_txt = spec.name
         if hasattr(self, "combo_main_slot"):
             cfg = self.selected_combat_config()
-            mult_txt = "单倍30" if cfg.claim_mode == "single" else "双倍优先"
-            card.desc = f"日常筹备 · {target_txt} · {combat_mode_label(cfg.mode)} · {mult_txt}"
-            card.setToolTip(f"{target_txt} · 领奖：{mult_txt} · 战斗：{combat_mode_label(cfg.mode)} / 主C {cfg.main_slot} 号位")
+            if not (sched_on and queue) and not spec.allow_double:
+                mult_txt = f"单次{spec.single_cost}"
+            else:
+                mult_txt = "单倍30" if cfg.claim_mode == "single" else "双倍优先"
+            tier_seg = f" · {stage_tier_label(cfg.stage_tier)}" if cfg.stage_tier else ""
+            card.desc = f"{prefix} · {target_txt} · {combat_mode_label(cfg.mode)} · {mult_txt}{tier_seg}"
+            card.setToolTip(
+                f"{prefix}：{target_txt} · 领奖：{mult_txt} · 阶级：{stage_tier_label(cfg.stage_tier)} · "
+                f"战斗：{combat_mode_label(cfg.mode)} / 主C {cfg.main_slot} 号位"
+            )
         else:
-            card.desc = f"日常筹备 · {target_txt}"
+            card.desc = f"{prefix} · {target_txt}"
             card.setToolTip(card.desc)
         card.update()
 
@@ -1639,8 +2016,8 @@ class LauncherWindow(QMainWindow):
             return True
         reply = QMessageBox.warning(
             self,
-            "建议调整游戏窗口分辨率",
-            f"检测到当前游戏客户区为 {w.client_width}×{w.client_height}（{geom.summary}）。\n\n"
+            "建议调整游戏窗口分辨率 [SR-1003]",
+            f"[SR-1003] 检测到当前游戏客户区为 {w.client_width}×{w.client_height}（{geom.summary}）。\n\n"
             f"{geom.advice}\n\n"
             "是否仍要以当前窗口继续尝试？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1665,18 +2042,30 @@ class LauncherWindow(QMainWindow):
         self.btn_manual_launcher.setEnabled(not running)
         self.cb_close_after.setEnabled(not running)
         self.cb_stamina_schedule.setEnabled(not running)
+        self.combo_stamina_cat.setEnabled(not running and not self.cb_stamina_schedule.isChecked())
         self.combo_stamina.setEnabled(not running and not self.cb_stamina_schedule.isChecked())
+        self.combo_queue_cat.setEnabled(not running)
+        self.combo_queue_target.setEnabled(not running)
+        self.spin_queue_rounds.setEnabled(not running)
+        self.btn_queue_add.setEnabled(not running)
+        self.btn_queue_clear.setEnabled(not running)
         self.btn_queue_preset.setEnabled(not running)
         for sp in self.queue_spins.values():
             sp.setEnabled(not running)
+        for btn_rm in self._queue_remove_btns:
+            btn_rm.setEnabled(not running)
         self.btn_resume.setEnabled(not running)
         self.btn_resume_reset.setEnabled(not running)
         self.combo_combat_mode.setEnabled(not running)
         self.combo_main_slot.setEnabled(not running)
         self.combo_claim_mode.setEnabled(not running)
+        if hasattr(self, "combo_stage_tier"):
+            self.combo_stage_tier.setEnabled(not running)
         self.spin_sub_q_interval.setEnabled(not running)
         self.cb_auto_defend.setEnabled(not running)
         self.spin_reward_timeout.setEnabled(not running)
+        if hasattr(self, "cb_auto_night_time"):
+            self.cb_auto_night_time.setEnabled(not running)
         if hasattr(self, "btn_recheck_simplified"):
             self.btn_recheck_simplified.setEnabled(not running and self._simplified_combat_checked)
         self._sync_sub_q_checks()
@@ -1700,8 +2089,8 @@ class LauncherWindow(QMainWindow):
         if not is_admin():
             reply = QMessageBox.warning(
                 self,
-                "建议以管理员权限运行",
-                "《白银之城》官方启动器与游戏本体以管理员权限运行。\n"
+                "建议以管理员权限运行 [SR-1001]",
+                "[SR-1001] 《白银之城》官方启动器与游戏本体以管理员权限运行。\n"
                 "当前为普通权限，模拟点击大概率会被 Windows 拦截。\n\n"
                 "请关闭后右键主程序选择「以管理员身份运行」重新打开。\n"
                 "是否仍要继续尝试？",
@@ -1712,7 +2101,12 @@ class LauncherWindow(QMainWindow):
                 return
 
         if not find_game_windows(include_minimized=True) and resolve_launcher_path(self._launcher_path or None) is None:
-            QMessageBox.warning(self, "未找到官方启动器", "未检测到运行中的游戏，也未探测到 Launcher.exe。\n请先前往左侧「设置」页点击「自动探查」或「手动选择」绑定官方启动器。")
+            QMessageBox.warning(
+                self,
+                "未找到官方启动器 [SR-2001]",
+                "[SR-2001] 未检测到运行中的游戏，也未探测到 Launcher.exe。\n"
+                "请先前往左侧「设置」页点击「自动探查」或「手动选择」绑定官方启动器。",
+            )
             return
         if not self._confirm_window_geometry_before_run():
             return
@@ -1720,6 +2114,7 @@ class LauncherWindow(QMainWindow):
         for card in self.step_cards.values():
             card.set_state("idle")
         self._stop_event.clear()
+        self._current_step_id = ""
         self._run_started_at = time.monotonic()
         orig_fg = get_foreground_window()
         launcher_path = self._launcher_path or None
@@ -1793,9 +2188,15 @@ class LauncherWindow(QMainWindow):
                 close_window_gracefully(gw.hwnd, pid=gw.pid)
             self._bridge.finished.emit(True, summary)
         except (StopRequested, TaskTimeoutError, CaptureError, RuntimeError) as exc:
-            self._bridge.finished.emit(False, str(exc))
+            self._bridge.finished.emit(
+                False,
+                format_error_message(exc, task_id="daily", step_id=self._current_step_id),
+            )
         except Exception as exc:  # noqa: BLE001
-            self._bridge.finished.emit(False, f"未预期异常：{exc}")
+            self._bridge.finished.emit(
+                False,
+                format_error_message(f"未预期异常：{exc}", task_id="daily", step_id=self._current_step_id),
+            )
         finally:
             if source is not None:
                 try:
@@ -1819,8 +2220,8 @@ class LauncherWindow(QMainWindow):
         if not is_admin():
             reply = QMessageBox.warning(
                 self,
-                "建议以管理员权限运行",
-                "《白银之城》官方启动器与游戏本体以管理员权限运行。\n"
+                "建议以管理员权限运行 [SR-1001]",
+                "[SR-1001] 《白银之城》官方启动器与游戏本体以管理员权限运行。\n"
                 "当前为普通权限，模拟点击大概率会被 Windows 拦截。\n\n"
                 "请关闭后右键主程序选择「以管理员身份运行」重新打开。\n"
                 "是否仍要继续尝试？",
@@ -1831,12 +2232,18 @@ class LauncherWindow(QMainWindow):
                 return False
 
         if not find_game_windows(include_minimized=True) and resolve_launcher_path(self._launcher_path or None) is None:
-            QMessageBox.warning(self, "未找到官方启动器", "未检测到运行中的游戏，也未探测到 Launcher.exe。\n请先前往左侧「设置」页点击「自动探查」或「手动选择」绑定官方启动器。")
+            QMessageBox.warning(
+                self,
+                "未找到官方启动器 [SR-2001]",
+                "[SR-2001] 未检测到运行中的游戏，也未探测到 Launcher.exe。\n"
+                "请先前往左侧「设置」页点击「自动探查」或「手动选择」绑定官方启动器。",
+            )
             return False
         if not self._confirm_window_geometry_before_run():
             return False
 
         self._stop_event.clear()
+        self._current_step_id = ""
         self._run_started_at = time.monotonic()
         self._active_auto_task = name
         orig_fg = get_foreground_window()
@@ -1875,14 +2282,22 @@ class LauncherWindow(QMainWindow):
                 snap = save_failure_snapshot(activity_id, exc, ctx.last_frame, ocr_stats=stats)
                 if snap is not None:
                     self._bridge.log_line.emit(f"已保存脱敏诊断快照：{snap}", logging.WARNING)
-            self._bridge.auto_activity_done.emit(False, str(exc), on_done)
+            self._bridge.auto_activity_done.emit(
+                False,
+                format_error_message(exc, task_id=activity_id),
+                on_done,
+            )
         except Exception as exc:  # noqa: BLE001
             if ctx is not None:
                 stats = ctx.ocr.cache_stats() if hasattr(ctx.ocr, "cache_stats") else None
                 snap = save_failure_snapshot(activity_id, exc, ctx.last_frame, ocr_stats=stats)
                 if snap is not None:
                     self._bridge.log_line.emit(f"已保存脱敏诊断快照：{snap}", logging.WARNING)
-            self._bridge.auto_activity_done.emit(False, f"未预期异常：{exc}", on_done)
+            self._bridge.auto_activity_done.emit(
+                False,
+                format_error_message(f"未预期异常：{exc}", task_id=activity_id),
+                on_done,
+            )
         finally:
             if source is not None:
                 try:
@@ -1904,9 +2319,11 @@ class LauncherWindow(QMainWindow):
         self._active_auto_task = None
         self._worker = None
         self._set_running(False)
+        is_user_stop = (not ok) and (extract_error_code(msg) == "SR-9001")
+        lvl = logging.INFO if ok else (logging.WARNING if is_user_stop else logging.ERROR)
         self._append_log(
             f"=== {task_name} {'完成' if ok else '已停止'}{elapsed_suffix}：{msg} ===",
-            logging.INFO if ok else logging.ERROR,
+            lvl,
         )
         self._notify_run_finished()
         if callable(on_done):
@@ -1921,6 +2338,8 @@ class LauncherWindow(QMainWindow):
         self._append_log("已请求停止，等待当前步骤安全退出……", logging.WARNING)
 
     def _on_step_state(self, step_id: str, state: str, detail: str) -> None:
+        if state == "running":
+            self._current_step_id = step_id
         card = self.step_cards.get(step_id)
         if card is not None:
             card.set_state(state, detail)
@@ -1930,13 +2349,16 @@ class LauncherWindow(QMainWindow):
         if self._run_started_at is not None:
             elapsed_suffix = f"（用时 {format_elapsed_duration(time.monotonic() - self._run_started_at)}）"
             self._run_started_at = None
+        is_user_stop = (not ok) and (extract_error_code(msg) == "SR-9001")
+        lvl = logging.INFO if ok else (logging.WARNING if is_user_stop else logging.ERROR)
         self._append_log(
             f"=== {'行程完成' if ok else '已停止'}{elapsed_suffix}：{msg} ===",
-            logging.INFO if ok else logging.ERROR,
+            lvl,
         )
         for card in self.step_cards.values():
             if card.state == "running":
                 card.set_state("failed", msg)
+        self._current_step_id = ""
         self._worker = None
         self._set_running(False)
         self._notify_run_finished()
@@ -1947,6 +2369,7 @@ class LauncherWindow(QMainWindow):
     def _append_log(self, text: str, level: int = logging.INFO) -> None:
         if not (len(text) > 8 and text[2] == ":" and text[5] == ":"):
             text = f"{datetime.now():%H:%M:%S} {text}"
+        self._session_log.write(text)
         line = log_to_html(text, level)
         for view in (self.log_brief, self.log_full):
             view.appendHtml(line)
@@ -1958,8 +2381,15 @@ class LauncherWindow(QMainWindow):
         self._timer.stop()
         if hasattr(self, "_update_timer"):
             self._update_timer.stop()
+        if self._env_check_dlg is not None:
+            try:
+                self._env_check_dlg.close()
+            except Exception:
+                pass
+            self._env_check_dlg = None
         if hasattr(self, "_activities_page"):
             self._activities_page.shutdown()
+        self._session_log.close()
         logging.getLogger("svhp").removeHandler(self._log_handler)
         super().closeEvent(event)
 
