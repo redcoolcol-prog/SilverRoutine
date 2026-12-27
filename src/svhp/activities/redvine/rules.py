@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 # 四种 HSV 色相正交花色
 SUITS: tuple[str, ...] = ("star", "moon", "feather", "rose")
@@ -235,7 +237,7 @@ class Card:
 
     rank: int
     suit: str
-    enhancement: str = ""  # "" | "stone"（无点数花色高传闻附带牌，如混沌印记）
+    enhancement: str = ""  # 印记类型。混沌无点数和花色，形变可替代任意花色。
     seal: str = ""
     bonus_chips: int = 0
     bonus_mult: float = 0.0
@@ -320,10 +322,21 @@ class InformantEffect:
     trigger_scope: str = "hand"  # "hand" | "per_card"
     max_cards: int | None = None
     conditional_uncertain: bool = False  # 含概率/未建模苛刻条件/尚未叠层的成长描述，牌桌保底算分时不虚高计入
+    hand_rule: str = ""  # 改变可组成的牌型、计分范围或重触发方式
+    condition: str = ""  # 可以从本手与剩余行动精确判定的条件
+    variant_rumor: int = 0
+    variant_cred: float = 0.0
+    variant_multiplier: float = 1.0
+    extra_hand: int = 0
+    extra_plays: int = 0
+    extra_discards: int = 0
+    unmarked_only: bool = False
 
     @property
     def is_recognized(self) -> bool:
-        return self.add_rumor != 0 or self.add_cred != 0.0 or self.mult_cred != 1.0
+        return bool(self.hand_rule or self.add_rumor or self.add_cred or self.mult_cred != 1.0
+                    or self.variant_rumor or self.variant_cred or self.variant_multiplier != 1.0
+                    or self.extra_hand or self.extra_plays or self.extra_discards)
 
     def matches_hand(self, hand_type: str, cards: Sequence[Card]) -> bool:
         if self.max_cards is not None and len(cards) > self.max_cards:
@@ -332,14 +345,21 @@ class InformantEffect:
             return False
         return True
 
-    def matches_card(self, card: Card) -> bool:
-        if self.required_suit is not None and card.suit != self.required_suit:
+    def matches_card(self, card: Card, *, merge_suits: bool = False, all_faces: bool = False) -> bool:
+        if self.unmarked_only and (card.enhancement or card.bonus_chips or card.bonus_mult
+                                   or card.mult_factor != 1 or card.hold_mult != 1):
+            return False
+        if card.is_stone and (self.required_suit or self.required_ranks or self.face_only or self.parity):
+            return False
+        if self.required_suit is not None and card.enhancement != "wild" and (
+            suit_group(card.suit, merge_suits) != suit_group(self.required_suit, merge_suits)
+        ):
             return False
         if self.required_ranks and card.rank not in self.required_ranks:
             return False
-        if self.face_only and not card.is_face:
+        if self.face_only and not (card.is_face or all_faces):
             return False
-        if self.parity == "odd" and (card.rank % 2 == 0 or card.rank == 14):
+        if self.parity == "odd" and card.rank not in (3, 5, 7, 9, 14):
             return False
         if self.parity == "even" and (card.rank % 2 != 0 or card.rank >= 11):
             return False
@@ -350,7 +370,12 @@ def _hand_contains(actual_type: str, required_type: str, cards: Sequence[Card]) 
     """判断打出的牌是否「包含」某牌型（如葫芦包含三条和成对，同花顺包含同花和顺子）。"""
     if actual_type == required_type:
         return True
-    counts = Counter(c.rank for c in cards)
+    if actual_type == "straight_flush" and required_type in ("straight", "flush"):
+        return True
+    if required_type == "flush" and actual_type in ("flush_house", "flush_five"):
+        return True
+    regular = [c for c in cards if not c.is_stone]
+    counts = Counter(c.rank for c in regular)
     freq_values = sorted(counts.values(), reverse=True)
     if required_type == "one_pair":
         return bool(freq_values and freq_values[0] >= 2)
@@ -361,9 +386,9 @@ def _hand_contains(actual_type: str, required_type: str, cards: Sequence[Card]) 
     if required_type == "four_of_a_kind":
         return bool(freq_values and freq_values[0] >= 4)
     if required_type == "flush":
-        return actual_type in ("straight_flush", "flush_house", "flush_five") or (len(cards) == 5 and len({c.suit for c in cards}) == 1)
+        return len(regular) == 5 and len({c.suit for c in regular}) == 1
     if required_type == "straight":
-        return actual_type == "straight_flush" or _is_straight(cards)
+        return _is_straight(regular)
     if required_type == "full_house":
         return actual_type in ("full_house", "flush_house")
     if required_type == "five_of_a_kind":
@@ -376,13 +401,60 @@ def _hand_contains(actual_type: str, required_type: str, cards: Sequence[Card]) 
 def _normalize_effect_text(text: str) -> str:
     s = str(text or "")
     s = s.replace("＋", "+").replace("×", "x").replace("✕", "x").replace("X", "x").replace("*", "x")
-    s = s.replace(" ", "").replace("\n", "")
-    return s
+    s = s.replace("−", "-").replace("－", "-").replace("–", "-")
+    return re.sub(r"[\s\u200b\u2066-\u2069]+", "", s)
+
+
+def suit_group(suit: str, merge: bool) -> str:
+    """同盟只合并指定的两组花色，实体牌和记牌器保留原花色。"""
+    if not merge:
+        return suit
+    return "moon" if suit in ("moon", "rose") else "feather"
+
+
+def _hand_rule(name: str, text: str) -> str:
+    """优先按明确的效果描述识别，缺字时只接受完整的短名称。"""
+    if any(word in text for word in ("概率", "随机", "几率", "有机会")):
+        return ""
+    if name == "宽容" or (
+        any(w in text for w in ("同族", "同花")) and any(w in text for w in ("连环", "顺子"))
+        and re.search(r"(?:由|需|用|以)[4四]张", text)
+    ):
+        return "four_cards"
+    if name == "同盟" or ("月牙" in text and "蔷薇" in text and ("同一花色" in text or "同花色" in text)):
+        return "merge_suits"
+    if name == "跳跃" or (("连环" in text or "顺子" in text) and re.search(r"(?:相隔|跳过)[一1]个点数", text)):
+        return "skip_rank"
+    if name == "辐射" or "都会被计分" in text or "打出的传闻全部计分" in text:
+        return "all_scored"
+    if ("视为人物" in text or "视作人物" in text) and any(w in text for w in ("全部", "所有", "每张")):
+        return "all_faces"
+    if any(w in text for w in ("额外触发1次", "额外触发一次", "再次触发1次")):
+        for word, rule in (("人物", "repeat_face"), ("奇数", "repeat_odd"), ("偶数", "repeat_even")):
+            if word in text and not any(w in text for w in ("首次", "第一", "最后", "若", "如果")):
+                return rule
+    return ""
 
 
 def parse_informant_effect(name: str, text: str) -> InformantEffect:
     """用通用正则从 OCR 效果描述中提取条件与数值加成。"""
-    norm = _normalize_effect_text(text)
+    # 商店和弹窗会把独立一行的稀有度、价格并到说明中。仅去掉明确分隔的界面文字，
+    # 保留原文判断宿命、出售限制等，同时不能删掉「可信度 + 10」末尾的真实加成。
+    body = re.sub(r"^\s*(?:普通|罕见|稀有|至高|史诗|传说)\s+", "", str(text or ""))
+    body = re.sub(r"(?<=[闻度毁命。])\s+\d{1,2}\s*$", "", body)
+    norm = _normalize_effect_text(body)
+    norm = re.sub(r"[，,；;。]?宿命[：:]?无法卖出或摧毁[。.]?", "", norm)
+    norm = re.sub(r"^【?宿命】?", "", norm)
+    rule = _hand_rule(str(name or "").strip(), norm)
+    # 附加版本只结算一次，不随同一张知情者的逐张效果重复计算。
+    variants = {}
+    for tag, pattern in (("rumor", r"恐惧[：:]?传闻\+(\d+)"),
+                         ("cred", r"狡猾[：:]?可信度\+(\d+(?:\.\d+)?)"),
+                         ("multiplier", r"愉悦[：:]?可信度x(\d+(?:\.\d+)?)")):
+        match = re.search(pattern, norm)
+        if match:
+            variants[tag] = float(match[1])
+            norm = norm[:match.start()] + norm[match.end():]
 
     required_hand: str | None = None
     for kw, htype in _HAND_KEYWORDS:
@@ -429,7 +501,7 @@ def parse_informant_effect(name: str, text: str) -> InformantEffect:
 
     # 解析 +N 传闻 / +N 可信度 / xN 倍率：
     # 若文本显式写出「当前+N / 当前xM」实际叠加值，优先只从当前段提取生效数值，避免把成长增量错当成基础值叠加。
-    cur_match = re.search(r"(?:当前|目前|已有|已累计)[^。；\n]{0,24}", norm)
+    cur_match = re.search(r"(?:当前|目前|已有|已累计)(?=[：:，,（(]?(?:[+x]|传闻[+x]|可信度[+x]))[^。；\n]{0,24}", norm)
     val_scope = cur_match.group(0) if cur_match is not None else norm
 
     # 识别成长叠层型（未提供「当前」实际值时初始为 0/x1）与概率/未建模苛刻前置条件，避免算牌器虚高误判一击斩杀
@@ -437,6 +509,9 @@ def parse_informant_effect(name: str, text: str) -> InformantEffect:
         kw in norm
         for kw in (
             "这名知情者获得",
+            "这名知情者便获得",
+            "每打出",
+            "每在桌边服务",
             "每回合获得",
             "每次打出",
             "每弃",
@@ -509,13 +584,14 @@ def parse_informant_effect(name: str, text: str) -> InformantEffect:
     for m in re.finditer(r"\+(\d+(?:\.\d+)?)\s*(传闻|筹码|点数)", val_scope):
         add_rumor += int(round(float(m.group(1))))
     if add_rumor == 0:
-        for m in re.finditer(r"(传闻|筹码)\+(\d+(?:\.\d+)?)", val_scope):
+        # 「人物传闻+6可信度」中的传闻是触发对象，后缀单位优先，不能再多加 6 传闻。
+        for m in re.finditer(r"(传闻|筹码)\+(\d+(?:\.\d+)?)(?!\d|\.\d|可信|倍率)", val_scope):
             add_rumor += int(round(float(m.group(2))))
 
     for m in re.finditer(r"\+(\d+(?:\.\d+)?)\s*(可信度|可信|倍率)", val_scope):
         add_cred += float(m.group(1))
     if add_cred == 0.0:
-        for m in re.finditer(r"(可信度|可信|倍率)\+(\d+(?:\.\d+)?)", val_scope):
+        for m in re.finditer(r"(可信度|可信|倍率)\+(\d+(?:\.\d+)?)(?!\d|\.\d|传闻|筹码|点数)", val_scope):
             add_cred += float(m.group(2))
 
     for m in re.finditer(r"x(\d+(?:\.\d+)?)\s*(?:可信度|可信|倍率)?", val_scope):
@@ -528,6 +604,60 @@ def parse_informant_effect(name: str, text: str) -> InformantEffect:
             if 1.0 < val <= 15.0:
                 mult_cred *= val
 
+    # 条件成立才计分。成长、概率、带有额外限制的文本不能因部分匹配而变成无条件加成。
+    condition = ""
+    if not any(w in norm for w in ("概率", "随机", "几率", "累计", "每次打出", "每打出", "永久", "提升等级")):
+        if re.search(r"(?:每回合的)?最后(?:一|1)次出牌[，,时：:]*(?:x|\+)", norm):
+            condition = "last_play"
+        elif re.search(r"剩余弃牌次数(?:≥|>=|大于等于|不少于)2时", norm):
+            condition = "two_discards"
+        elif re.search(r"剩余弃牌次数(?:为|等于|=)0时", norm):
+            condition = "no_discards"
+        elif "只有2张参与计分" in norm or "仅有2张参与计分" in norm:
+            condition = "two_scoring"
+        elif "5张传闻均参与计分" in norm or "5张传闻全部参与计分" in norm:
+            condition = "five_scoring"
+        elif "仅有2张传闻不参与计分" in norm:
+            condition = "two_unused"
+        elif "每有1张不计分" in norm:
+            condition = "per_unused"
+        elif "每有1次剩余弃牌次数" in norm:
+            condition = "per_discard"
+        elif "每有1名知情者" in norm:
+            condition = "per_informant"
+        elif "可计分传闻不少于2张且点数各不相同" in norm:
+            condition = "different_ranks"
+        elif "包含连环类型且有3张相同族色" in norm:
+            # 「相同族色」含有「同族」字样，实际主条件仍然是连环。
+            required_hand = "straight"
+            condition = "straight_suit"
+        elif required_hand and re.fullmatch(
+            r"(?:若|如果)?打出的?传闻包含.{1,5}类型[时，,]*(?:则)?(?:这名知情者)?(?:获得|给予)?"
+            r"(?:\+|x)\d+(?:\.\d+)?(?:传闻|可信度)[。.]?(?:宿命(?:[：:]?无法卖出或摧毁)?)?", norm
+        ):
+            conditional_uncertain = False
+    # 牌型等级总和增加的是固定可信度，不能把文字中的 ×2 当成本手总倍率。
+    if not any(w in norm for w in ("概率", "随机", "几率", "永久", "若", "如果", "首次", "仅当")):
+        level_sum = re.search(r"传闻类型等级总和x([1-9])增加至可信度", norm)
+        if level_sum:
+            condition = "level_sum"
+            add_cred, mult_cred = float(level_sum[1]), 1.0
+        elif "打出的传闻类型每有1级" in norm and add_rumor:
+            condition = "per_level"
+    resources = {}
+    # 只接受固定的资源变化。不要把「剩余弃牌次数，每次 +25 传闻」解释成多给弃牌。
+    if not conditional_uncertain and not is_scaling_rule:
+        for label, attr in (("手牌上限", "extra_hand"), ("出牌次数", "extra_plays"), ("弃牌次数", "extra_discards")):
+            delta = re.search(rf"{label}([+-][123])(?![\d.传可])", norm)
+            if delta:
+                resources[attr] = int(delta[1])
+    if rule:
+        required_hand = required_suit = parity = None
+        required_ranks = ()
+        per_card = face_only = False
+    if condition:
+        conditional_uncertain = True
+    unmarked_only = "每有1张未强化的传闻" in norm
     return InformantEffect(
         name=str(name or "").strip(),
         raw_text=str(text or "").strip(),
@@ -539,9 +669,16 @@ def parse_informant_effect(name: str, text: str) -> InformantEffect:
         required_ranks=required_ranks,
         parity=parity,
         face_only=face_only,
-        trigger_scope="per_card" if per_card else "hand",
+        trigger_scope="per_card" if per_card or unmarked_only else "hand",
+        unmarked_only=unmarked_only,
         max_cards=max_cards,
         conditional_uncertain=conditional_uncertain,
+        hand_rule=rule,
+        condition=condition,
+        variant_rumor=int(variants.get("rumor", 0)),
+        variant_cred=variants.get("cred", 0.0),
+        variant_multiplier=variants.get("multiplier", 1.0),
+        **resources,
     )
 
 
@@ -557,7 +694,46 @@ def _is_straight(cards: Sequence[Card]) -> bool:
     return ranks == [2, 3, 4, 5, 14]
 
 
-def classify_hand(cards: Sequence[Card]) -> HandEvaluation:
+@lru_cache(maxsize=4)
+def straight_windows(size: int, skip_rank: bool = False) -> tuple[tuple[int, ...], ...]:
+    """A 只能位于一端。「跳跃」保守地至多允许一次中间缺点。"""
+    windows = []
+    for length in range(size, size + 1 + int(skip_rank)):
+        for start in range(1, 16 - length):
+            ranks = tuple(14 if r == 1 else r for r in range(start, start + length))
+            if length == size:
+                windows.append(ranks)
+            else:
+                for i in range(1, size):
+                    windows.append(ranks[:i] + ranks[i + 1:])
+    return tuple(windows)
+
+
+@lru_cache(maxsize=4)
+def _straight_sets(size: int, skip_rank: bool) -> frozenset[frozenset[int]]:
+    return frozenset(map(frozenset, straight_windows(size, skip_rank)))
+
+
+def _flexible_groups(
+    cards: list[Card], rules: frozenset[str],
+) -> tuple[tuple[Card, ...], tuple[Card, ...]]:
+    """分别选择同族和连环的参与牌，未成型的第五张不能白算传闻。"""
+    merge = "merge_suits" in rules
+    skip = "skip_rank" in rules
+    minimum = 4 if "four_cards" in rules else 5
+    flush = run = ()
+    for n in range(len(cards), minimum - 1, -1):
+        for group in itertools.combinations(cards, n):
+            if len({suit_group(c.suit, merge) for c in group if c.enhancement != "wild"}) <= 1:
+                if not flush or (len(flush) == n and sum(c.chip_value for c in group) > sum(c.chip_value for c in flush)):
+                    flush = group
+            if frozenset(c.rank for c in group) in _straight_sets(n, skip):
+                if not run or (len(run) == n and sum(c.chip_value for c in group) > sum(c.chip_value for c in run)):
+                    run = group
+    return flush, run
+
+
+def classify_hand(cards: Sequence[Card], *, hand_rules: frozenset[str] = frozenset()) -> HandEvaluation:
     """判定 1~5 张牌的最强扑克牌型（含高阶隐藏牌型、经典 9 大牌型，以及无点数花色的混沌/石刻附带计分牌）。"""
     if not cards:
         raise ValueError("至少需要 1 张牌才能判定牌型")
@@ -569,8 +745,14 @@ def classify_hand(cards: Sequence[Card]) -> HandEvaluation:
     if not regular:
         return HandEvaluation("high_card", HAND_TYPE_NAMES_ZH["high_card"], stones, HAND_TYPE_RANK["high_card"])
 
-    is_flush = len(regular) == 5 and len({c.suit for c in regular}) == 1
-    is_straight = _is_straight(regular)
+    if len(regular) >= 4 and (hand_rules or any(c.enhancement == "wild" for c in regular)):
+        flush, run = _flexible_groups(regular, hand_rules)
+    else:
+        flush = tuple(regular) if len(regular) == 5 and len({c.suit for c in regular}) == 1 else ()
+        run = tuple(regular) if _is_straight(regular) else ()
+    # 仅确认四张可成同族/连环，不能直接外推到族中秘闻或隐藏牌型。
+    is_flush = len(flush) == 5
+    is_straight = len(run) == 5
 
     by_rank: dict[int, list[Card]] = {}
     for c in regular:
@@ -591,10 +773,10 @@ def classify_hand(cards: Sequence[Card]) -> HandEvaluation:
         return HandEvaluation("four_of_a_kind", HAND_TYPE_NAMES_ZH["four_of_a_kind"], tuple(groups[0][:4]) + stones, HAND_TYPE_RANK["four_of_a_kind"])
     if sizes == [3, 2]:
         return HandEvaluation("full_house", HAND_TYPE_NAMES_ZH["full_house"], tuple(groups[0] + groups[1]) + stones, HAND_TYPE_RANK["full_house"])
-    if is_flush:
-        return HandEvaluation("flush", HAND_TYPE_NAMES_ZH["flush"], tuple(regular) + stones, HAND_TYPE_RANK["flush"])
-    if is_straight:
-        return HandEvaluation("straight", HAND_TYPE_NAMES_ZH["straight"], tuple(regular) + stones, HAND_TYPE_RANK["straight"])
+    if flush:
+        return HandEvaluation("flush", HAND_TYPE_NAMES_ZH["flush"], flush + stones, HAND_TYPE_RANK["flush"])
+    if run:
+        return HandEvaluation("straight", HAND_TYPE_NAMES_ZH["straight"], run + stones, HAND_TYPE_RANK["straight"])
     if sizes[0] == 3:
         return HandEvaluation("three_of_a_kind", HAND_TYPE_NAMES_ZH["three_of_a_kind"], tuple(groups[0]) + stones, HAND_TYPE_RANK["three_of_a_kind"])
     if len(sizes) >= 2 and sizes[0] == 2 and sizes[1] == 2:
@@ -605,6 +787,54 @@ def classify_hand(cards: Sequence[Card]) -> HandEvaluation:
 
     highest = max(regular, key=lambda c: c.rank)
     return HandEvaluation("high_card", HAND_TYPE_NAMES_ZH["high_card"], (highest,) + stones, HAND_TYPE_RANK["high_card"])
+
+
+@dataclass(frozen=True)
+class RoundProfile:
+    hand_size: int
+    plays: int
+    discards: int
+    informants_cap: int
+
+
+def round_profile(
+    character_index: int, difficulty: int, informants: Sequence[InformantEffect] = (),
+) -> RoundProfile:
+    """仅为未识别的初值提供回退，实测行动次数和槽位优先。"""
+    cid = int(character_index)
+    reduce_discard = int(difficulty) >= (7 if cid == 1 else 2)
+    size, plays = (10 if cid == 5 else 8), (3 if cid == 2 else 4)
+    discards = 3 if reduce_discard or not 1 <= cid <= 6 or not difficulty else 4
+    for effect in informants:
+        size += effect.extra_hand
+        plays += effect.extra_plays
+        discards += effect.extra_discards
+    return RoundProfile(max(1, size), max(1, plays), max(0, discards),
+                        6 if cid == 2 else 4 if cid == 5 else 5)
+
+
+# 常规回合的参考分数。只给商店评估下一关，不回填牌桌，更不拿它判断斩杀。
+# 资料对照 https://silverpalace.life/zh-hans/database/scarlet-gambit/
+_NORMAL_TARGETS = (
+    (120, 225, 300, 1000, 1500, 2000),
+    (150, 225, 300, 1000, 1500, 2000, 3000, 4500),
+    (150, 225, 300, 1000, 1500, 2000, 3000, 4500, 6000, 7000),
+    (150, 225, 300, 1000, 1500, 2000, 3000, 4500, 6000, 7000, 10500, 14000),
+    (150, 225, 300, 1100, 1650, 2200, 3500, 5250, 7000, 8000, 12000, 16000),
+    (150, 225, 300, 1100, 1650, 2200, 3500, 5250, 7000, 8000, 12000, 16000),
+    (150, 225, 300, 1100, 1650, 2200, 3500, 5250, 7000, 8000, 12000, 16000, 20000, 30000),
+    (150, 225, 300, 1500, 2250, 3000, 4000, 6000, 8000, 10000, 15000, 20000, 25000, 37500),
+)
+
+
+def next_round_target(character_index: int, difficulty: int, index: int, current: int) -> int | None:
+    """角色关卡、轮次和已读目标都吻合才查表。红藤尽头、版本变化和识别冲突沿用估计。"""
+    if not (1 <= character_index <= 6 and 1 <= difficulty <= (8 if character_index == 1 else 3)):
+        return None
+    targets = _NORMAL_TARGETS[difficulty - 1 if character_index == 1 else difficulty + 4]
+    if 1 <= index < len(targets) and targets[index - 1] == current:
+        return targets[index]
+    return None
 
 
 @dataclass
@@ -648,6 +878,11 @@ class TableState:
     def apply_drink_upgrade(self, hand_type: str, *, levels: int = 1, add_rumor: int = 0, add_cred: float = 0.0) -> None:
         if hand_type not in DEFAULT_HAND_BASE_SCORES:
             return
+        # 同一款饮品可能只识别出升级，也可能读到完整的升级数值。两项都精确匹配才折算等级。
+        spec = DEFAULT_HAND_BASE_SCORES[hand_type]
+        steps, remainder = divmod(add_rumor, spec.step_rumor)
+        if steps > 0 and not remainder and add_cred == steps * spec.step_cred:
+            levels, add_rumor, add_cred = steps, 0, 0.0
         if add_rumor or add_cred:
             self.hand_bonus_rumor[hand_type] = self.hand_bonus_rumor.get(hand_type, 0) + int(add_rumor)
             self.hand_bonus_cred[hand_type] = self.hand_bonus_cred.get(hand_type, 0.0) + float(add_cred)
@@ -673,52 +908,116 @@ class ScoreBreakdown:
     total_score: int
 
 
+def _effect_count(e: InformantEffect, st: TableState, used: int, played: int, owned: int, hand_type: str) -> int:
+    """可以通过画面和本手确定的触发次数，未解析的条件一律不预支。"""
+    match e.condition:
+        case "last_play":
+            return int(st.plays_left == 1)
+        case "two_discards":
+            return int(st.discards_left >= 2)
+        case "no_discards":
+            return int(st.discards_left == 0)
+        case "two_scoring":
+            return int(used == 2)
+        case "five_scoring":
+            return int(used == 5)
+        case "two_unused":
+            return int(played - used == 2)
+        case "per_unused":
+            return max(0, played - used)
+        case "per_discard":
+            return max(0, st.discards_left)
+        case "per_informant":
+            return max(owned, st.informants_used)
+        case "per_level":
+            return st.hand_levels.get(hand_type, 1)
+        case "level_sum":
+            # 只统计常规九类公开牌型。上游另外预留的三种牌型不默认贡献等级。
+            return sum(st.hand_levels.get(kind, 1) for kind in HAND_TYPES_ORDER[-9:])
+        case _:
+            return int(not e.conditional_uncertain)
+
+
 def score_hand(
     cards: Sequence[Card],
     state: TableState | None = None,
     *,
     informants: Sequence[InformantEffect] | None = None,
+    held_multiplier: float = 1.0,
 ) -> ScoreBreakdown:
-    """按「传闻 × 可信度」计算精确保底得分。"""
-    ev = classify_hand(cards)
+    """依次结算参与牌、留手效果和实际槽位顺序的知情者。"""
     st = state or TableState()
+    effects = informants if informants is not None else st.informants
+    flags = frozenset(e.hand_rule for e in effects if e.hand_rule)
+    ev = classify_hand(cards, hand_rules=flags)
     base_rumor, base_cred = st.hand_base(ev.hand_type)
+    # 判型器按组和点数返回，逐张结算要恢复出牌顺序。身份区分同点同色的副本。
+    if "all_scored" in flags or len(ev.scoring_cards) == len(cards):
+        scoring = tuple(cards)
+    else:
+        included = {id(c) for c in ev.scoring_cards}
+        scoring = tuple(c for c in cards if id(c) in included)
 
-    card_rumor = 0
-    card_cred = 0.0
-    mult_factor = 1.0
-    for c in ev.scoring_cards:
-        card_rumor += c.chip_value
-        card_cred += float(c.bonus_mult)
-        if c.mult_factor > 0:
-            mult_factor *= float(c.mult_factor)
-
-    inf_list = informants if informants is not None else st.informants
-    inf_rumor = 0
+    card_rumor = inf_rumor = 0
     inf_cred = 0.0
-    for eff in inf_list:
-        if eff.conditional_uncertain:
-            continue
-        if not eff.matches_hand(ev.hand_type, cards):
-            continue
-        if eff.trigger_scope == "per_card":
-            for c in ev.scoring_cards:
-                if eff.matches_card(c):
-                    inf_rumor += eff.add_rumor
-                    inf_cred += eff.add_cred
-                    if eff.mult_cred > 0:
-                        mult_factor *= eff.mult_cred
+    total_cred = float(base_cred)
+    mult_factor = 1.0
+    merge, faces = "merge_suits" in flags, "all_faces" in flags
+    per_card, per_hand = [], []
+    for e in effects:
+        if e.condition == "different_ranks":
+            count = int(len(scoring) >= 2 and len({c.rank for c in scoring if not c.is_stone}) == len(scoring))
+        elif e.condition == "straight_suit":
+            suits = Counter(suit_group(c.suit, merge) for c in cards if not c.is_stone and c.enhancement != "wild")
+            count = int(max(suits.values(), default=0) + sum(c.enhancement == "wild" for c in cards) >= 3)
         else:
-            if eff.required_suit or eff.required_ranks or eff.face_only or eff.parity:
-                if not any(eff.matches_card(c) for c in ev.scoring_cards):
+            count = _effect_count(e, st, len(scoring), len(cards), len(effects), ev.hand_type)
+        if count and not e.matches_hand(ev.hand_type, cards):
+            count = 0
+        if e.trigger_scope == "per_card" and count:
+            per_card.append((e, count))
+            count = 0
+        per_hand.append((e, count))
+
+    for c in scoring:
+        repeat = 1
+        if flags and not c.is_stone:
+            for e in effects:
+                if (e.hand_rule == "repeat_face" and (faces or c.is_face)
+                        or e.hand_rule == "repeat_odd" and c.rank in (3, 5, 7, 9, 14)
+                        or e.hand_rule == "repeat_even" and c.rank in (2, 4, 6, 8, 10)):
+                    repeat += 1
+        for _ in range(repeat):
+            card_rumor += c.chip_value
+            total_cred += c.bonus_mult
+            if c.mult_factor > 0:
+                mult_factor *= c.mult_factor
+                total_cred *= c.mult_factor
+            for e, count in per_card:
+                if not e.matches_card(c, merge_suits=merge, all_faces=faces):
                     continue
-            inf_rumor += eff.add_rumor
-            inf_cred += eff.add_cred
-            if eff.mult_cred > 0:
-                mult_factor *= eff.mult_cred
+                inf_rumor += e.add_rumor * count
+                inf_cred += e.add_cred * count
+                factor = e.mult_cred ** count if e.mult_cred > 0 else 1.0
+                total_cred = (total_cred + e.add_cred * count) * factor
+                mult_factor *= factor
+
+    total_cred *= held_multiplier
+    mult_factor *= held_multiplier
+    for e, count in per_hand:
+        if count and (e.required_suit or e.required_ranks or e.face_only or e.parity):
+            if not any(e.matches_card(c, merge_suits=merge, all_faces=faces) for c in scoring):
+                count = 0
+        # 恐惧、狡猾、愉悦是知情者自身的版本加成，每次出牌只结算一次。
+        inf_rumor += e.variant_rumor + e.add_rumor * count
+        additive = e.variant_cred + e.add_cred * count
+        inf_cred += additive
+        factor = e.variant_multiplier * (e.mult_cred ** count if e.mult_cred > 0 else 1.0)
+        total_cred = (total_cred + additive) * factor
+        mult_factor *= factor
 
     total_rumor = max(0, int(base_rumor) + int(card_rumor) + int(inf_rumor))
-    total_cred = max(1.0, float(base_cred) + float(card_cred) + float(inf_cred)) * float(mult_factor)
+    total_cred = max(1.0, total_cred)
     raw_score = float(total_rumor) * float(total_cred)
     # 若存在实机出牌得分自校准系数（优先按该牌型实测校准，其次全局校准），应用校准以贴合真实对局输出
     cal_scale = float(st.score_scale_by_hand.get(ev.hand_type, st.global_score_scale))
@@ -729,7 +1028,7 @@ def score_hand(
     return ScoreBreakdown(
         hand_type=ev.hand_type,
         hand_name=ev.hand_name,
-        scoring_cards=ev.scoring_cards,
+        scoring_cards=scoring,
         base_rumor=base_rumor,
         base_cred=base_cred,
         card_rumor=card_rumor,
@@ -838,33 +1137,34 @@ def deck_for_character(character_index: int = 0) -> list[Card]:
 
 
 class DeckTracker:
-    """纯内存动态记牌器：追踪本回合已见/已耗牌 + 本局火漆永久改牌库（染色/摧毁/混沌/复制），给出精准剩余花色与点数分布。"""
+    """按每张实体牌追踪本回合是否已见，跨回合保留火漆对底牌库的永久改造。"""
 
     def __init__(self, initial_cards: Iterable[Card] | None = None, *, character_index: int = 0) -> None:
-        self._full: list[Card] = list(initial_cards) if initial_cards is not None else deck_for_character(character_index)
-        self._seen_counts: Counter[tuple[int, str]] = Counter()
-        self._round_seen: set[tuple[int, str]] = set()
+        self._full: list[tuple[Card, bool]]
+        self.reset_run(initial_cards, character_index=character_index)
 
     def reset_run(self, initial_cards: Iterable[Card] | None = None, *, character_index: int = 0) -> None:
         """新开一局时按当前角色专属规则恢复底牌库并清空已见记录。"""
-        self._full = list(initial_cards) if initial_cards is not None else deck_for_character(character_index)
-        self._seen_counts.clear()
-        self._round_seen.clear()
+        cards = initial_cards if initial_cards is not None else deck_for_character(character_index)
+        self._full = [(c, False) for c in cards]
+        self._removed: Counter[tuple[int, str]] = Counter()
 
     def reset_round(self) -> None:
         """新回合洗牌重置本回合已见记录（保留本局火漆对底牌库的永久改造）。"""
-        self._seen_counts.clear()
-        self._round_seen.clear()
+        self._full = [(c, False) for c, _ in self._full]
+        self._removed.clear()
 
     def _replace_one_in_deck(self, old_card: Card, new_card: Card | None) -> bool:
-        for i, c in enumerate(self._full):
-            if c.key == old_card.key:
-                if new_card is None:
-                    self._full.pop(i)
-                else:
-                    self._full[i] = new_card
-                return True
-        return False
+        # 火漆优先改造已见的手牌副本，染色或转为混沌后仍不能从牌库抽到它。
+        matches = (i for i, (c, _) in enumerate(self._full) if c.key == old_card.key)
+        i = max(matches, key=lambda idx: self._full[idx][1], default=None)
+        if i is None:
+            return False
+        if new_card is None:
+            self._full.pop(i)
+        else:
+            self._full[i] = (new_card, self._full[i][1])
+        return True
 
     def apply_suit_convert(self, cards: Iterable[Card], target_suit: str) -> int:
         """永久染色火漆生效后更新底牌库花色分布，提高后续冲同花概率估算精度。"""
@@ -907,28 +1207,58 @@ class DeckTracker:
                 changed += 1
         return changed
 
+    def apply_insignia(self, cards: Iterable[Card], description: str) -> int:
+        """仅落库单一、确定的印记。无法区分同点同色的副本时不能把效果赋给所有副本。"""
+        effects = {
+            "劫夺": dict(enhancement="chips", bonus_chips=30),
+            "重啸": dict(enhancement="cred", bonus_mult=4.0),
+            "形变": dict(enhancement="wild"),
+            "献身": dict(enhancement="sacrifice", mult_factor=2.0),
+            "蛰伏": dict(enhancement="dormant", hold_mult=1.5),
+            "挟持": dict(enhancement="hostage"),
+            "契机": dict(enhancement="chance"),
+        }
+        marks = [value for key, value in effects.items() if key in description]
+        if len(marks) != 1 or "随机" in description:
+            return 0
+        changed = 0
+        for card in cards:
+            if card.is_stone or sum(c.key == card.key for c, _ in self._full) != 1:
+                continue
+            # 印记互斥。概率触发的传闻和线索不计入保底分。
+            updated = Card(card.rank, card.suit, seal=card.seal, **marks[0])
+            changed += int(self._replace_one_in_deck(card, updated))
+        return changed
+
+    def known_cards(self, cards: Sequence[Card]) -> list[Card]:
+        """把本局已确认的印记还原到画面中的牌，重复牌或缺失牌面保持原样。"""
+        copies = Counter(c.key for c, _ in self._full)
+        seen = Counter(c.key for c in cards)
+        known = {c.key: c for c, _ in self._full if c.enhancement and copies[c.key] == seen[c.key] == 1}
+        return [known.get(c.key, c) if not c.enhancement else c for c in cards]
+
+    def commit_move(self, hand: Sequence[Card], indices: Sequence[int]) -> None:
+        """每次确认行动完成后调用一次。刚弃掉的同点同色牌与新补的副本分开计。"""
+        self.mark_seen(hand)
+        self._removed.update(hand[i].key for i in set(indices))
+
     def mark_seen(self, cards: Iterable[Card]) -> None:
-        """标记已经出现在牌桌（已出/已弃）的牌，幂等记录当前回合唯一集合。"""
-        for c in cards:
-            key = c.key
-            if key not in self._round_seen:
-                self._round_seen.add(key)
-                self._seen_counts[key] += 1
+        """按同屏张数补记已见副本，重复读帧或短暂漏识时不重复扣牌。"""
+        needed = Counter(c.key for c in cards)
+        needed.update(self._removed)
+        needed.subtract(c.key for c, seen in self._full if seen)
+        for i, (c, seen) in enumerate(self._full):
+            if not seen and needed[c.key] > 0:
+                self._full[i] = (c, True)
+                needed[c.key] -= 1
 
     def observe_hand(self, hand: Iterable[Card]) -> None:
-        """观测当前手牌，自动将其纳入本回合已见集合。"""
+        """观测当前手牌，更新本回合已见的各牌张数。"""
         self.mark_seen(hand)
 
     def remaining_cards(self) -> list[Card]:
         """返回牌库中尚未出现的剩余牌列表。"""
-        used = Counter(self._seen_counts)
-        rem: list[Card] = []
-        for c in self._full:
-            if used[c.key] > 0:
-                used[c.key] -= 1
-            else:
-                rem.append(c)
-        return rem
+        return [c for c, seen in self._full if not seen]
 
     @property
     def total_deck_size(self) -> int:
@@ -1055,8 +1385,8 @@ def informant_order_priority(effect: InformantEffect) -> tuple[int, float, float
     """
     norm = _normalize_effect_text(f"{effect.name} {effect.raw_text}")
     is_growth_xmult = bool(re.search(r"获得x\d|x0\.\d|xk可信度|每[^\s]{1,12}x\d|可信度x\d", norm))
-    has_xmult = effect.mult_cred > 1.0 or is_growth_xmult
-    has_add_cred = effect.add_cred > 0.0
+    has_xmult = effect.mult_cred > 1.0 or effect.variant_multiplier > 1.0 or is_growth_xmult
+    has_add_cred = effect.add_cred > 0.0 or effect.variant_cred > 0.0
     if has_xmult and not has_add_cred:
         bucket = 3
     elif has_xmult and has_add_cred:
@@ -1132,8 +1462,9 @@ def score_owned_informant(effect: InformantEffect, *, rarity_text: str = "") -> 
         score += 24.0
     if any(kw in norm for kw in ("额外触发", "再次触发", "重新触发", "复制")):
         score += 22.0
-    if any(kw in norm for kw in ("4张传闻组成", "视作同花色", "相隔一个点数", "都会被计分", "视为人物", "等级总和", "少1张")):
+    if effect.hand_rule or any(kw in norm for kw in ("4张传闻组成", "视作同花色", "相隔一个点数", "都会被计分", "视为人物", "等级总和", "少1张")):
         score += 20.0
+    score += effect.variant_cred * 0.8 + effect.variant_rumor * 0.1
     if effect.add_cred > 0:
         score += effect.add_cred * (1.2 if effect.trigger_scope == "per_card" else 0.8)
     if effect.add_rumor > 0:
@@ -1169,6 +1500,12 @@ def parse_drink_upgrade(name: str, text: str) -> tuple[str | None, int, float]:
 def classify_shop_offer_kind(name: str, text: str) -> str:
     """根据商品名称与描述文字粗分品类：知情者 / 饮品(拉格汽水) / 火漆印章。"""
     combo = f"{name} {text}"
+    if not any(w in combo for w in ("选定", "火漆", "印章")) and (
+        "宿命" in combo or "无法卖出或摧毁" in combo
+        or _hand_rule(str(name).strip(), _normalize_effect_text(text))
+        or re.search(r"(?:狡猾|恐惧|愉悦)[：:]\s*(?:可信度|传闻)", combo)
+    ):
+        return "informant"
     if any(kw in combo for kw in ("拉格", "汽水", "饮品", "鸡尾酒", "咖啡", "红茶", "特调")):
         if any(kw in combo for kw, _ in _HAND_KEYWORDS) or any(tok in combo for tok in ("等级", "提升", "升级", "传闻")):
             return "drink"

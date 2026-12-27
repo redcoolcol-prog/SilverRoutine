@@ -1356,12 +1356,19 @@ def parse_stage_char_index(image: np.ndarray, ocr: OcrEngine) -> int | None:
     return None
 
 
-def is_result_victory(image: np.ndarray, ocr: OcrEngine) -> bool:
-    """判定整局结算页是通关胜利还是失败（默认未检出失败字样即视为通关）。"""
-    center_lines = ocr.read(image, roi=REDVINE_ROIS["result_center"])
+def read_result_outcome(image: np.ndarray, ocr: OcrEngine) -> bool | None:
+    """只认整局明确胜负。仅有宝箱、回合成功或按钮的截图不计作通关。"""
+    center_lines = ocr.read(image, roi=REDVINE_ROIS["result_center"], use_cache=False)
     if find_text(center_lines, ["竞秘失败", "挑战失败", "失败"], min_confidence=0.60) is not None:
         return False
-    return True
+    if find_text(center_lines, ["竞秘成功", "挑战成功", "竞秘胜利", "挑战胜利", "通关成功"], min_confidence=0.60):
+        return True
+    return None
+
+
+def is_result_victory(image: np.ndarray, ocr: OcrEngine) -> bool:
+    """兼容原有页面分支。统计使用 read_result_outcome 的三种状态。"""
+    return read_result_outcome(image, ocr) is not False
 
 
 def parse_wax_popup(image: np.ndarray, ocr: OcrEngine) -> tuple[str, str, MatchResult | None, MatchResult | None]:

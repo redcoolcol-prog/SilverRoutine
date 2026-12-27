@@ -295,6 +295,8 @@ class RedvinePanel(QWidget):
         self._cfg = self.current_config()
         if self._advisor is not None:
             self._advisor.keep_interest = self._cfg.keep_interest
+            self._advisor.character_index = self._cfg.character_index
+            self._advisor.difficulty = self._cfg.difficulty
             self._advisor.display_mode = self._cfg.advisor_display
         if self._overlay is not None:
             self._overlay.set_display_mode(self._cfg.advisor_display)
@@ -365,6 +367,8 @@ class RedvinePanel(QWidget):
             on_snapshot=lambda snap, geom: self._snapshot_sig.emit(snap, geom),
             on_status=lambda text: self._status_sig.emit(text),
             keep_interest=self._cfg.keep_interest,
+            character_index=self._cfg.character_index,
+            difficulty=self._cfg.difficulty,
             display_mode=self._cfg.advisor_display,
             overlay_hwnd_getter=lambda: int(self._overlay.winId()) if self._overlay is not None else 0,
         )

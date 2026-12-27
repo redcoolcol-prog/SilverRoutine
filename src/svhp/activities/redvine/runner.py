@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,11 +28,13 @@ from svhp.activities.redvine.rules import (
     TableState,
     WaxInstruction,
     informant_order_priority,
+    next_round_target,
     parse_drink_upgrade,
     parse_informant_effect,
     parse_wax_instruction,
     plan_informant_reorder_moves,
     rank_label,
+    round_profile,
     score_hand,
     score_owned_informant,
 )
@@ -41,6 +43,7 @@ from svhp.activities.redvine.solver import (
     ActionRecommendation,
     ShopRecommendation,
     find_shop_swap_upgrade,
+    held_multiplier,
     recommend_action,
     recommend_shop,
     should_sell_for_shop_upgrade,
@@ -56,12 +59,13 @@ from svhp.activities.redvine.vision import (
     STAGE_DIFFICULTY_POINTS,
     WAX_SLOT_POINTS,
     RankMatcherFn,
+    RedvinePageResult,
     compute_informant_slot_points,
     compute_wax_slot_points,
     detect_card_slots,
     detect_hand_cards,
     detect_redvine_page,
-    is_result_victory,
+    read_result_outcome,
     max_difficulty_for_character,
     parse_char_index,
     parse_char_progress,
@@ -450,7 +454,7 @@ def _create_overlay_widget(
                 if rec.action == "play":
                     head = f"{'斩杀出牌' if rec.win_now else '推荐出牌'} · {rec.hand_name} · 预计 {rec.estimated_score} 分"
                 elif rec.action == "discard":
-                    head = f"推荐弃牌 · {rec.hand_name} (成牌率 {int(round(rec.discard_draw_prob * 100))}%)"
+                    head = f"推荐弃牌 · {rec.discard_summary}"
                 else:
                     head = rec.hand_name
                 p.setFont(font("serif", 9.0, bold=True))
@@ -497,6 +501,60 @@ def _create_overlay_widget(
     return _RedvineOverlay()
 
 
+def _restore_drinks(state: TableState, upgrades: dict[str, tuple[int, float, int]]) -> None:
+    """为本帧新建的牌桌或商店状态恢复饮品。固定加成和按等级的加成可同时存在。"""
+    for kind, (rumor, cred, levels) in upgrades.items():
+        if levels > 0:
+            state.apply_drink_upgrade(kind, levels=levels)
+        if rumor or cred:
+            state.apply_drink_upgrade(kind, add_rumor=rumor, add_cred=cred)
+
+
+def _result_stats_text(outcomes: list[bool | None]) -> str:
+    """本次任务的结果只在内存中聚合，未知结果不混进胜率。"""
+    won = outcomes.count(True)
+    lost = outcomes.count(False)
+    rate = f"{won / (won + lost):.1%}" if won + lost else "暂无"
+    return f"已确认 {won} 胜 {lost} 负，未识别 {outcomes.count(None)} 局，已确认胜率 {rate}"
+
+
+def _read_round_hud(
+    image: Any,
+    ocr: OcrEngine,
+    page: RedvinePageResult,
+    *,
+    last_round: int,
+    last_total_rounds: int,
+    last_target_score: int,
+    last_slots: tuple[int, int, int, int] | None,
+    read_speed: bool,
+    character_index: int = 0,
+    difficulty: int = 0,
+    last_actions: tuple[int, int] | None = None,
+    known_effects: Sequence[InformantEffect] = (),
+) -> TableState:
+    """漏读回合时沿用上一帧，避免默认的首轮触发整局重置。目标分只在同一轮内复用。"""
+    profile = round_profile(character_index, difficulty)
+    base = TableState(round_index=max(1, last_round), total_rounds=last_total_rounds, target_score=0,
+                      character_index=character_index, plays_left=-1, discards_left=-1,
+                      informants_cap=profile.informants_cap, deck_remaining=40 if character_index == 3 else 52)
+    if last_slots is not None:
+        base.informants_used, base.informants_cap, base.wax_used, base.wax_cap = last_slots
+    state = parse_table_hud(image, ocr, base_state=base, action_lines=page.action_lines, read_speed=read_speed)
+    if known_effects and state.informants_used == len(known_effects) and state.round_index >= last_round:
+        profile = round_profile(character_index, difficulty, known_effects)
+    # 0 是合法读数。同轮偶发漏字时不能凭空恢复已消耗的次数。
+    before = last_actions if last_actions and state.round_index == last_round else (profile.plays, profile.discards)
+    if state.plays_left < 0:
+        state.plays_left = before[0]
+    if state.discards_left < 0:
+        state.discards_left = before[1]
+    if state.target_score == 0 and state.round_index == last_round:
+        state.target_score = last_target_score
+    # 新一轮尚无目标时保留 0，求解器会正常算牌并跳过斩杀判断。
+    return state
+
+
 class RedvineAdvisorSession:
     """100% 纯只读后台算牌参谋会话（绝不调用任何键鼠输入接口）。"""
 
@@ -506,6 +564,8 @@ class RedvineAdvisorSession:
         on_snapshot: Callable[[AdvisorSnapshot, tuple[int, int, int, int] | None], None] | None = None,
         on_status: Callable[[str], None] | None = None,
         keep_interest: bool = False,
+        character_index: int = 0,
+        difficulty: int = 0,
         display_mode: str = "both",
         overlay_hwnd_getter: Callable[[], int] | None = None,
         poll_s: float = 0.65,
@@ -518,8 +578,14 @@ class RedvineAdvisorSession:
         self.poll_s = max(0.25, float(poll_s))
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
-        self._tracker = DeckTracker()
+        self.character_index = character_index
+        self._character_index = character_index
+        self.difficulty = self._difficulty = difficulty
+        self._last_actions: tuple[int, int] | None = None
+        self._tracker = DeckTracker(character_index=character_index)
         self._last_round = 0
+        self._last_total_rounds = 8
+        self._last_target_score = 0
         self._last_slot_state: tuple[int, int, int, int] | None = None
         self._last_frame_sig: Any = None
         self._last_snap: AdvisorSnapshot | None = None
@@ -657,6 +723,16 @@ class RedvineAdvisorSession:
 
     def analyze_frame(self, image: Any) -> AdvisorSnapshot:
         """纯只读分析单帧图像并返回浮窗快照（含静止帧极速跳过与零重复 OCR 优化）。"""
+        if self._character_index != self.character_index or self._difficulty != self.difficulty:
+            self._difficulty = self.difficulty
+            self._last_actions = None
+            self._character_index = self.character_index
+            self._tracker.reset_run(character_index=self._character_index)
+            self._last_round = 0
+            self._last_total_rounds = 8
+            self._last_target_score = 0
+            self._last_snap = None
+            self._last_slot_state = None
         sig = self._compute_frame_sig(image)
         if self._last_snap is not None and self._last_snap.page == "table" and self._frame_unchanged(sig):
             if self._last_snap_display != self.display_mode and self._last_snap.action_rec is not None:
@@ -679,12 +755,22 @@ class RedvineAdvisorSession:
         # 只读浮窗不点击重置/排序/倍速按钮，直接关闭其 OCR 提速 ~290ms
         page_res = detect_redvine_page(image, self._ocr, include_tools=False, include_speed=False)
         if page_res.page == "table":
-            state = parse_table_hud(
+            state = _read_round_hud(
                 image,
                 self._ocr,
-                action_lines=page_res.action_lines,
+                page_res,
+                last_round=self._last_round,
+                last_total_rounds=self._last_total_rounds,
+                last_target_score=self._last_target_score,
+                last_slots=self._last_slot_state,
                 read_speed=False,
+                character_index=self._character_index,
+                difficulty=self._difficulty,
+                last_actions=self._last_actions,
             )
+            self._last_actions = (state.plays_left, state.discards_left)
+            self._last_total_rounds = state.total_rounds
+            self._last_target_score = state.target_score
             self._last_slot_state = (
                 state.informants_used,
                 state.informants_cap,
@@ -705,10 +791,10 @@ class RedvineAdvisorSession:
                 hand_cards=tuple(hand_cards),
                 action_rec=rec,
                 suit_counts=self._tracker.suit_counts(),
-                deck_remaining=state.deck_remaining or self._tracker.remaining_count,
+                deck_remaining=min(state.deck_remaining, self._tracker.remaining_count),
                 clues=state.clues,
                 round_text=f"R{state.round_index}/{state.total_rounds}",
-                score_text=f"{state.my_score}/{state.target_score}",
+                score_text=f"{state.my_score}/{state.target_score or '?'}",
             )
             self._last_frame_sig = sig
             self._last_snap = snap
@@ -719,11 +805,16 @@ class RedvineAdvisorSession:
         self._last_frame_sig = None
 
         if page_res.page == "shop":
+            self._last_target_score = 0
             offers, clues = parse_shop_offers(image, self._ocr)
             live_slots = parse_shop_slots(image, self._ocr)
-            inf_used, inf_cap, wax_used, wax_cap = live_slots or self._last_slot_state or (0, 5, 0, 2)
+            profile = round_profile(self._character_index, self._difficulty)
+            inf_used, inf_cap, wax_used, wax_cap = live_slots or self._last_slot_state or (0, profile.informants_cap, 0, 2)
             st = TableState(
                 clues=clues or 0,
+                character_index=self._character_index,
+                plays_left=profile.plays,
+                discards_left=profile.discards,
                 informants_used=inf_used,
                 informants_cap=inf_cap,
                 wax_used=wax_used,
@@ -762,6 +853,8 @@ class RedvineAdvisorSession:
         if page_res.page in ("stage_select", "result_claim", "character_select"):
             self._tracker.reset_round()
             self._last_round = 0
+            self._last_total_rounds = 8
+            self._last_target_score = 0
             self._last_slot_state = None
 
         return AdvisorSnapshot(
@@ -1305,6 +1398,22 @@ def _reorder_informants_by_priority(
     return cur + list(effects[n:]), len(moves)
 
 
+def _merge_informant_scan(
+    previous: Sequence[InformantEffect], observed: dict[int, InformantEffect], count: int,
+) -> list[InformantEffect]:
+    """仅在槽位数及已读名称都吻合时，沿用本局漏读的已知卡，避免把后续槽位整体前移。"""
+    if (not observed or len(previous) != count or any(
+        not 0 <= slot < count or not current.name or current.name != previous[slot].name
+        for slot, current in observed.items()
+    )):
+        return [observed[i] for i in sorted(observed)]
+    result = list(previous)
+    for slot, current in observed.items():
+        if current.raw_text.strip() or not previous[slot].raw_text.strip():
+            result[slot] = current
+    return result
+
+
 def _scan_and_prune_informants(
     ctx: BotContext,
     state: TableState,
@@ -1400,8 +1509,11 @@ def _scan_and_prune_informants(
         ctx.click_norm(0.50, 0.25, cooldown_s=0.22)
 
     effects = [item[1] for item in scanned]
+    complete = len(effects) == count - int(sold)
+    if not sold and not in_shop and not allow_sell:
+        effects = _merge_informant_scan(state.informants, {i: e for i, e, _, _ in scanned}, count)
     # 扫描完整（每张槽位均被成功读取）且 >=2 张知情者时，按当前最新槽位数动态算坐标并把乘算卡拖至下方最晚结算位置
-    if reorder and len(effects) >= 2 and (len(effects) == count - (1 if sold else 0)):
+    if reorder and len(effects) >= 2 and complete:
         effects, drag_cnt = _reorder_informants_by_priority(ctx, last_frame, effects, in_shop=in_shop)
         if drag_cnt > 0:
             # 拖动完成后轻点空白处收起可能弹出的卡片详情浮层
@@ -1513,6 +1625,8 @@ def run_redvine(
     calibrator = ScoreCalibrator()
     # 记录最近一次出牌用于下一帧实测得分闭环自校准：(round_index, hand_type, raw_pred_score, score_before)
     pending_score_check: tuple[int, str, int, int] | None = None
+    last_actions: tuple[int, int] | None = None
+    pending_move = None
     # 记录本局商店购入的饮品牌型强化：hand_type -> (bonus_rumor, bonus_cred, levels)
     run_drink_upgrades: dict[str, tuple[int, float, int]] = {}
     counted_shop_drinks: set[tuple[int, int, str]] = set()
@@ -1527,13 +1641,14 @@ def run_redvine(
     last_sorted_informant_count = 0
     last_round = 0
     last_total_rounds = 8
-    last_target_score = 300
-    round_max_plays = 4
+    last_target_score = 0
+    round_max_plays = round_profile(active_character_index, cfg.difficulty).plays
     last_slot_state: tuple[int, int, int, int] | None = None
     wax_attempts_round = -1
     wax_attempts_count = 0
     wax_select_stuck = 0
     pending_wax_inst: WaxInstruction | None = None
+    pending_insignia = None
     round_protected_play_keys: set[tuple[int, str]] = set()
     round_hold_keys: set[tuple[int, str]] = set()
     informant_prune_last_round = -99
@@ -1550,6 +1665,8 @@ def run_redvine(
     char_locked_retries = 0
     completed_runs = 0
     cleared_runs = 0
+    outcomes: dict[tuple[int, int], list[bool | None]] = {}
+    result_counted = False
     claimed_runs = 0
     skipped_runs = 0
     pending_result_claim_done = False
@@ -1562,11 +1679,13 @@ def run_redvine(
         nonlocal shop_rerolled_round, shop_rerolls_in_round, shop_swaps_in_round, informant_synced_once
         nonlocal informant_order_dirty, last_sorted_informant_count
         nonlocal last_round, last_total_rounds, last_target_score, round_max_plays, last_slot_state
-        nonlocal wax_attempts_round, wax_attempts_count, wax_select_stuck, pending_wax_inst
+        nonlocal last_actions, pending_move
+        nonlocal wax_attempts_round, wax_attempts_count, wax_select_stuck, pending_wax_inst, pending_insignia
         nonlocal informant_prune_last_round, select_verify_retries, speed_bumped, pending_score_check
         tracker.reset_run(character_index=active_character_index)
         calibrator.reset()
         pending_score_check = None
+        last_actions = pending_move = None
         run_drink_upgrades.clear()
         counted_shop_drinks.clear()
         run_owned_informants.clear()
@@ -1574,6 +1693,7 @@ def run_redvine(
         round_protected_play_keys.clear()
         round_hold_keys.clear()
         pending_wax_inst = None
+        pending_insignia = None
         shop_rerolled_round = -1
         shop_rerolls_in_round = 0
         shop_swaps_in_round = 0
@@ -1582,8 +1702,8 @@ def run_redvine(
         last_sorted_informant_count = 0
         last_round = 0
         last_total_rounds = 8
-        last_target_score = 300
-        round_max_plays = 4
+        last_target_score = 0
+        round_max_plays = round_profile(active_character_index, current_difficulty).plays
         last_slot_state = None
         wax_attempts_round = -1
         wax_attempts_count = 0
@@ -1610,6 +1730,8 @@ def run_redvine(
             fresh_actions=True,
         )
         page = page_res.page
+        if page in ("table", "shop", "stage_select", "character_select"):
+            result_counted = False
         if page == "table":
             if "reset" in page_res.buttons:
                 cached_reset_btn = page_res.buttons["reset"]
@@ -1804,23 +1926,20 @@ def run_redvine(
             continue
 
         if page == "table":
-            # 继承上一帧有效槽位作为兜底，防止偶发动画遮挡漏识「知情者 X/Y」时跌回 0 误清整局知情者追踪表
-            base_hud = None
-            if last_slot_state is not None:
-                base_hud = TableState(
-                    informants_used=last_slot_state[0],
-                    informants_cap=last_slot_state[1],
-                    wax_used=last_slot_state[2],
-                    wax_cap=last_slot_state[3],
-                )
-            state = parse_table_hud(
+            state = _read_round_hud(
                 frame.image,
                 ctx.ocr,
-                base_state=base_hud,
-                action_lines=page_res.action_lines,
+                page_res,
+                last_round=last_round,
+                last_total_rounds=last_total_rounds,
+                last_target_score=last_target_score,
+                last_slots=last_slot_state,
                 read_speed=(cfg.auto_speed_up and not speed_bumped),
+                character_index=active_character_index,
+                difficulty=current_difficulty,
+                last_actions=last_actions,
+                known_effects=run_owned_informants,
             )
-            state.character_index = active_character_index
             # 跨局回退守卫：若回合号倒退（例如外部/重开进入新局），立刻清空上一局遗留的知情者与饮品状态
             if last_round > 1 and 1 <= state.round_index < last_round:
                 log.info("[红藤] 检测到回合从 R%d 回退至 R%d，自动重置单局知情者与饮品追踪状态", last_round, state.round_index)
@@ -1840,11 +1959,7 @@ def run_redvine(
                 del run_owned_informants[state.informants_used :]
                 informant_synced_once = False
 
-            for ht, (b_rumor, b_cred, b_lvl) in run_drink_upgrades.items():
-                if b_rumor or b_cred:
-                    state.apply_drink_upgrade(ht, add_rumor=b_rumor, add_cred=b_cred)
-                elif b_lvl > 0:
-                    state.apply_drink_upgrade(ht, levels=b_lvl)
+            _restore_drinks(state, run_drink_upgrades)
 
             # 实机得分闭环自校准：对比上一手实际得分增量与理论原始估算，自动纠偏虚高或隐藏倍率
             if pending_score_check is not None:
@@ -1867,6 +1982,12 @@ def run_redvine(
 
             calibrator.apply_to_state(state)
 
+            if pending_insignia is not None:
+                before_wax, marked, description = pending_insignia
+                if state.round_index == last_round and state.wax_used == before_wax - 1:
+                    tracker.apply_insignia(marked, description)
+                pending_insignia = None
+
             last_slot_state = (
                 state.informants_used,
                 state.informants_cap,
@@ -1875,6 +1996,7 @@ def run_redvine(
             )
             if state.round_index != last_round:
                 tracker.reset_round()
+                pending_move = None
                 round_protected_play_keys.clear()
                 round_hold_keys.clear()
                 pending_wax_inst = None
@@ -1883,10 +2005,15 @@ def run_redvine(
                 round_max_plays = max(1, int(state.plays_left))
             else:
                 round_max_plays = max(round_max_plays, int(state.plays_left))
+            last_actions = (state.plays_left, state.discards_left)
+            if pending_move is not None:
+                expected, previous, indices = pending_move
+                if last_actions == expected:
+                    tracker.commit_move(previous, indices)
+                    pending_move = None
             if state.total_rounds > 0:
                 last_total_rounds = int(state.total_rounds)
-            if state.target_score > 0:
-                last_target_score = int(state.target_score)
+            last_target_score = int(state.target_score)
 
             # 自动切高倍速（仅切一次）
             if cfg.auto_speed_up and not speed_bumped and state.speed <= 1.05 and "speed" in page_res.buttons:
@@ -1913,7 +2040,7 @@ def run_redvine(
                 informant_order_dirty = False
                 scanned_infs, _ = _scan_and_prune_informants(
                     ctx,
-                    state,
+                    replace(state, informants=list(run_owned_informants)),
                     allow_sell=False,
                     reorder=True,
                     in_shop=False,
@@ -1921,7 +2048,7 @@ def run_redvine(
                 if scanned_infs:
                     run_owned_informants = list(scanned_infs)
                     log.info(
-                        "[红藤] 已同步并按结算最优顺序排列 %d 张知情者（乘算卡 %d 张）",
+                        "[红藤] 当前计入 %d 张知情者（含乘算卡 %d 张）",
                         len(run_owned_informants),
                         sum(1 for e in run_owned_informants if informant_order_priority(e)[0] >= 2),
                     )
@@ -1937,9 +2064,11 @@ def run_redvine(
             # 实机发牌动画缓冲保护：
             # 刚弃牌/出牌后新牌从牌库飞入需要 ~1.5~2.2s 落定；一旦缺少任意 1 张手牌（或漏读 N/M 且识别 <5 张）
             # 绝不急着拿半成品手牌（尤其是弃牌刚归 0 时）强行出牌，最多等待 4 帧让手牌完整落稳。
+            normal_size = round_profile(active_character_index, current_difficulty, run_owned_informants).hand_size
             incomplete_hand = (
                 (expected_cnt is not None and expected_cnt >= 3 and len(hand_cards) < expected_cnt)
-                or (expected_cnt is None and len(hand_cards) < 5 and state.deck_remaining > 0)
+                or (expected_cnt is None and len(hand_cards) < (normal_size if low_hand_retries < 1 else 5)
+                    and state.deck_remaining > 0)
             )
             if not one_shot and not ctx.dry_run and incomplete_hand and low_hand_retries < 4:
                 low_hand_retries += 1
@@ -1954,7 +2083,7 @@ def run_redvine(
             low_hand_retries = 0
             wax_select_stuck = 0
 
-            cards = [hc.card for hc in hand_cards]
+            cards = tracker.known_cards([hc.card for hc in hand_cards])
             tracker.observe_hand(cards)
             rec = recommend_action(
                 cards,
@@ -2022,12 +2151,11 @@ def run_redvine(
             btn_key = "play" if rec.action == "play" else "discard"
             if btn_key == "play" and rec.cards:
                 # 记录未校准前的理论原始得分，用于下一帧计算真实/理论自校准比值
-                raw_st = TableState(
-                    hand_levels=dict(state.hand_levels),
-                    hand_bonus_rumor=dict(state.hand_bonus_rumor),
-                    hand_bonus_cred=dict(state.hand_bonus_cred),
-                )
-                raw_pred = score_hand(rec.cards, raw_st, informants=run_owned_informants or None).total_score
+                raw_st = replace(state, score_scale_by_hand={}, global_score_scale=1.0)
+                raw_pred = score_hand(
+                    rec.cards, raw_st, informants=run_owned_informants or None,
+                    held_multiplier=held_multiplier(cards, rec.indices),
+                ).total_score
                 pending_score_check = (state.round_index, rec.hand_type, raw_pred, state.my_score)
             else:
                 pending_score_check = None
@@ -2037,6 +2165,9 @@ def run_redvine(
                 # 兜底点击中下出牌/弃牌按钮实机位置（避免点到下方手牌区）
                 fallback_pt = (0.638, 0.640) if btn_key == "play" else (0.360, 0.641)
                 ctx.click_norm(*fallback_pt, cooldown_s=0.8)
+            # 只在后续画面确认次数扣减时记账。点击失败和换轮都不会重复扣牌。
+            expected = (state.plays_left - int(btn_key == "play"), state.discards_left - int(btn_key == "discard"))
+            pending_move = (expected, tuple(cards), rec.indices)
             actions_taken += 1
 
             if one_shot:
@@ -2088,7 +2219,10 @@ def run_redvine(
             pref_idxs: tuple[int, ...] = ()
             if hand_cards:
                 try:
-                    best_rec = recommend_action([hc.card for hc in hand_cards], tracker, TableState(discards_left=0))
+                    wax_state = TableState(plays_left=1, discards_left=0, character_index=active_character_index,
+                                           informants=list(run_owned_informants))
+                    _restore_drinks(wax_state, run_drink_upgrades)
+                    best_rec = recommend_action(tracker.known_cards([hc.card for hc in hand_cards]), tracker, wax_state)
                     if best_rec.action == "play" and best_rec.indices:
                         pref_idxs = best_rec.indices
                 except Exception:
@@ -2110,7 +2244,7 @@ def run_redvine(
                     picked_labels,
                     inst.target_mode,
                 )
-                _select_and_verify_cards(
+                selected_ok = _select_and_verify_cards(
                     ctx,
                     frame,
                     hand_cards,
@@ -2119,11 +2253,17 @@ def run_redvine(
                     hand_roi=REDVINE_ROIS["wax_hand_area"],
                     expected_count=expected_cnt,
                 )
+                if not selected_ok:
+                    wax_select_stuck += 1
+                    continue
                 if not ctx.dry_run:
                     ctx.sleep(0.2)
                 ctx.click_match(page_res.buttons["confirm"], frame, cooldown_s=0.9)
                 # 追踪刚强化的牌并同步记牌器永久改牌库（染色/摧毁/混沌转化实时刷新后续花色成牌概率）
-                picked_cards = [hand_cards[i].card for i in targets]
+                known = tracker.known_cards([hc.card for hc in hand_cards])
+                picked_cards = [known[i] for i in targets]
+                if inst.effect_kind in ("hold_buff", "play_buff") and last_slot_state:
+                    pending_insignia = (last_slot_state[2], picked_cards, f"{inst.name} {inst.raw_text}")
                 if inst.effect_kind == "hold_buff":
                     for i in targets:
                         round_hold_keys.add(hand_cards[i].card.key)
@@ -2158,10 +2298,14 @@ def run_redvine(
         if page == "shop":
             offers, clues = parse_shop_offers(frame.image, ctx.ocr)
             live_slots = parse_shop_slots(frame.image, ctx.ocr)
-            inf_used, inf_cap, wax_used, wax_cap = live_slots or last_slot_state or (0, 5, 0, 2)
+            profile = round_profile(active_character_index, current_difficulty, run_owned_informants)
+            inf_used, inf_cap, wax_used, wax_cap = live_slots or last_slot_state or (0, profile.informants_cap, 0, 2)
             st = TableState(
                 round_index=max(1, last_round),
+                total_rounds=last_total_rounds,
                 clues=clues or 0,
+                plays_left=profile.plays,
+                discards_left=profile.discards,
                 informants_used=inf_used,
                 informants_cap=inf_cap,
                 wax_used=wax_used,
@@ -2169,20 +2313,16 @@ def run_redvine(
                 character_index=active_character_index,
                 informants=list(run_owned_informants),
             )
-            for ht, (b_rumor, b_cred, b_lvl) in run_drink_upgrades.items():
-                if b_rumor or b_cred:
-                    st.apply_drink_upgrade(ht, add_rumor=b_rumor, add_cred=b_cred)
-                elif b_lvl > 0:
-                    st.apply_drink_upgrade(ht, levels=b_lvl)
-            # 战力缺口预测（中后期生死局检测）：
-            # 拿本局实测最高单手均分 × 单回合出牌数，对比下一关预期目标分 (last_target_score * 1.45)；
-            # 若战力明显不够且还缺独立乘算/有空槽，开启「危急破息连刷」死找救命乘算知情者，绝不揣着 25 线索死在 R12~R16！
+            _restore_drinks(st, run_drink_upgrades)
+            # 优先用对应难度下一关的门槛。当前目标有出入时保留原有增长估计。
             max_play_sc = calibrator.max_observed_play_score()
             est_round_power = max_play_sc * max(1, round_max_plays)
-            next_est_target = int(round(max(300, last_target_score) * 1.45))
+            known_target = next_round_target(active_character_index, current_difficulty, last_round, last_target_score)
+            next_est_target = known_target or int(round(max(300, last_target_score) * 1.45))
             owned_xmult_cnt = sum(1 for e in run_owned_informants if informant_order_priority(e)[0] >= 2)
             urgent_power_gap = (
-                last_round >= max(7, last_total_rounds // 2)
+                (last_round >= max(7, last_total_rounds // 2)
+                 or (known_target is not None and last_round >= 3 and known_target >= 2 * last_target_score))
                 and est_round_power > 0
                 and est_round_power < int(next_est_target * 1.05)
                 and (inf_used < inf_cap or owned_xmult_cnt < 2)
@@ -2274,6 +2414,8 @@ def run_redvine(
                 ctx.click_norm(0.64, 0.89, cooldown_s=0.8)
             if srec.buy_order:
                 calibrator.decay_after_shop()
+            # 商店结束后即使首帧回合和目标同时漏读，也不应沿用上一轮的斩杀线。
+            last_target_score = 0
             actions_taken += 1
 
             if one_shot:
@@ -2281,7 +2423,7 @@ def run_redvine(
             continue
 
         if page == "result_claim":
-            victory = is_result_victory(frame.image, ctx.ocr)
+            outcome = read_result_outcome(frame.image, ctx.ocr)
             has_claim_or_skip = ("claim" in page_res.buttons) or ("skip" in page_res.buttons)
             has_exit_or_retry = ("exit" in page_res.buttons) or ("retry" in page_res.buttons)
 
@@ -2316,7 +2458,8 @@ def run_redvine(
                 # 两屏分离的第一屏（仅有跳过/领取奖励，没有退出/重新挑战）：先暂存结果，等进入第二屏再退出或推进难度
                 if not has_exit_or_retry:
                     pending_result_claim_done = True
-                    pending_result_victory = victory
+                    if outcome is not None:
+                        pending_result_victory = outcome
                     pending_result_tag = result_tag
                     if one_shot:
                         return f"[演练] 结算领奖页：{result_tag}，等待进入退出/重开页"
@@ -2324,17 +2467,25 @@ def run_redvine(
                     continue
             else:
                 # 两屏分离的第二屏（仅含退出/重新挑战）：沿用第一屏的胜负与领奖文案，不重复领奖
-                if pending_result_claim_done and pending_result_victory is not None:
-                    victory = pending_result_victory
+                if pending_result_claim_done and (outcome is None or pending_result_victory is False):
+                    outcome = pending_result_victory
                 result_tag = pending_result_tag or "已完成结算"
 
             pending_result_claim_done = False
             pending_result_victory = None
             pending_result_tag = ""
 
-            completed_runs += 1
-            if victory:
-                cleared_runs += 1
+            if not result_counted:
+                completed_runs += 1
+                cleared_runs += int(outcome is True)
+                result_counted = True
+                records = outcomes.setdefault((active_character_index, current_difficulty), [])
+                records.append(outcome)
+                if not ctx.dry_run:
+                    log.info("[红藤] 本次运行 角色 %02d 难度 %s，%s", active_character_index,
+                             DIFFICULTY_ROMAN[max(1, min(8, current_difficulty)) - 1], _result_stats_text(records))
+            # 领奖/退出保持原有流程。只根据明确的失败结果触发重试。
+            victory = outcome is not False
             actions_taken += 1
 
             # 自动闯关模式：通关后退回选关页自动挑战下一难度（打通 VIII 后切下一已解锁角色）；
@@ -2368,7 +2519,8 @@ def run_redvine(
             if completed_runs >= cfg.loops:
                 if "exit" in page_res.buttons:
                     ctx.click_match(page_res.buttons["exit"], frame, cooldown_s=0.8)
-                return f"已完成 {completed_runs}/{cfg.loops} 局红藤秘弈（领奖 {claimed_runs}，跳过 {skipped_runs}；本次{result_tag}）"
+                summary = _result_stats_text([x for group in outcomes.values() for x in group])
+                return f"已完成 {completed_runs}/{cfg.loops} 局红藤秘弈（{summary}，领奖 {claimed_runs}，跳过 {skipped_runs}，本次{result_tag}）"
 
             if "retry" in page_res.buttons:
                 ctx.click_match(page_res.buttons["retry"], frame, cooldown_s=0.9)
