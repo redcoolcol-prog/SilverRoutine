@@ -134,7 +134,7 @@ def _open_menu_from_world(ctx: BotContext) -> None:
             try:
                 ctx.wait_for(
                     lambda f: r if (r := detect_page(f.image, ctx.ocr)).page == "menu" else None,
-                    timeout_s=3.5 if i < 2 else 5.0,
+                    timeout_s=5.0 if i < 2 else 8.0,
                     poll_s=0.35,
                     desc="Esc 菜单页",
                 )
@@ -150,7 +150,7 @@ def _wait_enter_coffee_after_teleport(
     ctx: BotContext,
     layout: CoffeeLayout,
     *,
-    timeout_s: float = 20.0,
+    timeout_s: float = 40.0,
     interact_interval_s: float = 0.65,
     walk_step_s: float = 0.70,
 ) -> None:
@@ -223,7 +223,7 @@ def _navigate_to_stage_select(ctx: BotContext, layout: CoffeeLayout, timeout_s: 
         if ctx.dry_run:
             ctx.press("f", cooldown_s=0.0)
             return
-        _wait_enter_coffee_after_teleport(ctx, layout, timeout_s=max(18.0, float(timeout_s)))
+        _wait_enter_coffee_after_teleport(ctx, layout, timeout_s=max(40.0, float(timeout_s)))
         return
 
     # 3) 大世界 HUD 场景：若人已经站在咖啡工坊柜台前（画面中央可见 3D 浮标/交互提示「咖啡工坊」），
@@ -236,7 +236,7 @@ def _navigate_to_stage_select(ctx: BotContext, layout: CoffeeLayout, timeout_s: 
             if ctx.dry_run:
                 ctx.press("f", cooldown_s=0.0)
                 return
-            _wait_enter_coffee_after_teleport(ctx, layout, timeout_s=max(18.0, float(timeout_s)))
+            _wait_enter_coffee_after_teleport(ctx, layout, timeout_s=max(40.0, float(timeout_s)))
             return
 
     # 4) 非大世界 HUD 的中途菜单/活动列表页衔接（严格限定在左侧活动列表区查「咖啡工坊」，避免误点 3D 场景文字）
@@ -292,7 +292,7 @@ def _navigate_to_stage_select(ctx: BotContext, layout: CoffeeLayout, timeout_s: 
         desc="快速移动按钮",
     )
     ctx.click_match(tp_btn)
-    _wait_enter_coffee_after_teleport(ctx, layout, timeout_s=max(18.0, float(timeout_s)))
+    _wait_enter_coffee_after_teleport(ctx, layout, timeout_s=max(40.0, float(timeout_s)))
 
 
 def _handle_stage_select(
@@ -382,14 +382,17 @@ def _handle_claim_result(
     """处理「营业完成」领奖页，严格执行票券安全保护（严禁点 + 号购买）。"""
     ticket_info = parse_ticket_count(frame.image, ctx.ocr, layout=layout)
     cost = parse_claim_cost(frame.image, ctx.ocr, layout=layout)
-    # 实机刚从战报页切入领奖页时，「消耗: N」或票券数字可能晚 0.2~0.4s 淡入，首次漏读则等待落稳重抓 1 帧再判
+    # 实机刚从战报页切入领奖页时，「消耗: N」或票券数字可能晚 0.2~1.0s 淡入，最多等待重抓 2 帧再判
     if cfg.claim_reward and not ctx.dry_run and (ticket_info is None or cost is None):
-        ctx.sleep(0.50)
-        frame = ctx.grab()
-        if ticket_info is None:
-            ticket_info = parse_ticket_count(frame.image, ctx.ocr, layout=layout)
-        if cost is None:
-            cost = parse_claim_cost(frame.image, ctx.ocr, layout=layout)
+        for _ in range(2):
+            ctx.sleep(0.55)
+            frame = ctx.grab()
+            if ticket_info is None:
+                ticket_info = parse_ticket_count(frame.image, ctx.ocr, layout=layout)
+            if cost is None:
+                cost = parse_claim_cost(frame.image, ctx.ocr, layout=layout)
+            if ticket_info is not None and cost is not None:
+                break
 
     tickets = ticket_info[0] if ticket_info is not None else stats.last_tickets
     if ticket_info is not None:
@@ -426,6 +429,11 @@ def _handle_claim_result(
         exit_hit = _find_button(ctx, frame, ["退出"], layout.roi_claim_buttons, min_confidence=0.65)
         if exit_hit is not None:
             return "fallback_post"
+        if not ctx.dry_run:
+            # 实机按钮淡入稍慢时温和等待下一帧重试，避免过早抛异常中止
+            log.info("咖啡工坊：营业完成页按钮尚未完全淡入，稍候重试识别")
+            ctx.sleep(0.45)
+            return "wait"
         raise RuntimeError("营业完成页未识别到「跳过」按钮，已安全中止（绝不盲点 + 号）")
     ctx.click_match(skip_hit, frame, cooldown_s=0.55 if not ctx.dry_run else 0.0)
     stats.skips_done += 1
@@ -493,7 +501,7 @@ def _handle_qte(
     initial_frame,
     layout: CoffeeLayout,
     *,
-    max_duration_s: float = 12.0,
+    max_duration_s: float = 20.0,
     poll_s: float = 0.04,
 ) -> bool:
     """处理咖啡工坊 Step 3/4 竖直 QTE 操作条（如牛奶打发）：高频纯像素追踪指针与亮金靶区，按住/松开 Space 稳控居中。
@@ -620,7 +628,7 @@ def run_coffee(
     own_library = library is None
     lib = library if library is not None else ShelfLibrary(layout=layout)
     stats = CoffeeStats()
-    loop_budget = int(max_loops) if max_loops is not None else max(600, int(cfg.max_rounds) * 450)
+    loop_budget = int(max_loops) if max_loops is not None else max(2400, int(cfg.max_rounds) * 1500)
 
     if not ctx.dry_run:
         log.info(
@@ -629,7 +637,7 @@ def run_coffee(
             cfg.tab,
             cfg.max_rounds,
         )
-        ctx.wait_foreground(timeout_s=8.0)
+        ctx.wait_foreground(timeout_s=10.0)
 
     nav_attempted = False
 
@@ -639,17 +647,34 @@ def run_coffee(
     no_order_streak = 0
     step_retry_streak = 0
     unknown_streak = 0
+    unknown_since: float | None = None
     in_making = False
     round_counted_this_run = False
     # 贴近人类手速的稳健点击节奏（至少 180ms 间隔，防止 60fps 游戏 UI 吞掉连续两次点击）
     human_click_interval = max(0.18, float(cfg.click_interval_s))
     round_deadline = ctx._clock() + max(5.0, float(cfg.round_timeout_s))
+    unknown_max_wait_s = min(35.0, max(25.0, float(cfg.nav_timeout_s)))
+
+    def _extend_round_deadline(min_remain_s: float = 90.0) -> None:
+        nonlocal round_deadline
+        round_deadline = max(round_deadline, ctx._clock() + max(5.0, float(min_remain_s)))
 
     for _ in range(max(1, loop_budget)):
         ctx.check_stop()
-        frame = ctx.grab()
+        try:
+            frame = ctx.grab()
+        except BlackFrameError:
+            # 切图/开局/进结算的短暂黑屏加载动画，耐心等待恢复，绝不直接中断
+            if ctx._clock() >= round_deadline:
+                raise TaskTimeoutError("咖啡工坊持续黑屏加载超时，已安全停止")
+            ctx.sleep(0.35 if not ctx.dry_run else 0.0)
+            continue
         status = detect_coffee_page(frame.image, ctx.ocr, layout=layout, fast_making=in_making)
         page = status.page
+
+        if page != "unknown":
+            unknown_streak = 0
+            unknown_since = None
 
         if page == "unknown" and cfg.start_mode == "navigate" and not nav_attempted:
             nav_attempted = True
@@ -732,7 +757,7 @@ def run_coffee(
             # 防呆：若当前帧仍未识别出任何 Step 1 原料（订单滑入过渡动画），等待下一帧滑稳，绝不空选盲按 Space！
             if not s1_items:
                 no_order_streak += 1
-                ctx.sleep(0.06 if not ctx.dry_run else 0.0)
+                ctx.sleep((0.15 if no_order_streak >= 5 else 0.06) if not ctx.dry_run else 0.0)
                 continue
 
             pending_order_slots = active
@@ -799,6 +824,7 @@ def run_coffee(
                 ctx.sleep(0.14)
             ctx.press("space", hold_s=0.07, cooldown_s=0.0 if ctx.dry_run else 0.34)
             stats.cups_served += 1
+            _extend_round_deadline(90.0)
             pending_order_slots = None
             pending_step1_indices.clear()
             continue
@@ -807,6 +833,7 @@ def run_coffee(
             in_making = True
             unknown_streak = 0
             _handle_qte(ctx, frame, layout)
+            _extend_round_deadline(90.0)
             pending_order_slots = None
             pending_step1_indices.clear()
             continue
@@ -814,6 +841,7 @@ def run_coffee(
         if page == "summary_banner":
             in_making = False
             unknown_streak = 0
+            _extend_round_deadline(90.0)
             pending_order_slots = None
             pending_step1_indices.clear()
             if not round_counted_this_run:
@@ -830,12 +858,15 @@ def run_coffee(
         if page == "claim_result":
             in_making = False
             unknown_streak = 0
+            _extend_round_deadline(90.0)
             pending_order_slots = None
             pending_step1_indices.clear()
             if not round_counted_this_run:
                 stats.rounds_done += 1
                 round_counted_this_run = True
             claim_act = _handle_claim_result(ctx, frame, cfg, layout, stats)
+            if claim_act == "wait":
+                continue
             if claim_act == "fallback_post":
                 action = _handle_post_result(
                     ctx, frame, cfg, layout, stats, already_counted_round=True
@@ -889,12 +920,19 @@ def run_coffee(
                 log.warning("咖啡工坊：%s", stats.stop_reason)
                 break
         unknown_streak += 1
-        if ctx._clock() >= round_deadline:
+        now = ctx._clock()
+        if unknown_since is None:
+            unknown_since = now
+        if now >= round_deadline:
             raise TaskTimeoutError("咖啡工坊单轮运行超时，已安全停止")
-        if unknown_streak >= 30:
-            stats.stop_reason = "连续未识别到咖啡工坊界面"
+        if ctx.dry_run:
+            if unknown_streak >= 30:
+                stats.stop_reason = "连续未识别到咖啡工坊界面"
+                break
+        elif unknown_streak >= 30 and (now - unknown_since) >= unknown_max_wait_s:
+            stats.stop_reason = f"连续 {now - unknown_since:.0f}s 未识别到咖啡工坊界面"
             break
-        ctx.sleep(0.15 if not ctx.dry_run else 0.0)
+        ctx.sleep(0.25 if not ctx.dry_run else 0.0)
 
     return _format_summary(stats, dry_run=ctx.dry_run)
 

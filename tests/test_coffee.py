@@ -1070,5 +1070,105 @@ def test_coffee_default_navigate_and_in_game_menu_guard():
     assert src.idx <= 1
 
 
+def test_coffee_tolerates_black_frames_and_slow_transitions():
+    """切图黑屏加载与长达 ~15 秒的过场动画（超过 30 帧）不得过早判超时或中止。"""
+    assert CoffeeConfig().round_timeout_s >= 240.0
+    assert CoffeeConfig().nav_timeout_s >= 30.0
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    ocr = _ScriptedOcr()
+    e_sum = [("营业完成", (840, 120, 1080, 180), 0.99)]
+    e_post = [
+        ("重新挑战", (1120, 910, 1280, 960), 0.99),
+        ("退出", (660, 910, 780, 960), 0.99),
+    ]
+
+    class _SlowLoadingSource:
+        kind = "wgc"
+
+        def __init__(self) -> None:
+            self.n = 0
+
+        def grab(self) -> CapturedFrame:
+            self.n += 1
+            if self.n <= 5:
+                raise BlackFrameError("切图黑屏加载")
+            if self.n <= 45:
+                # 40 帧 unknown（每帧 sleep 0.25s = 10s < 25s），必须耐心等待而不是 30 帧就早退
+                ocr.entries = []
+            elif self.n == 46:
+                ocr.entries = e_sum
+            else:
+                ocr.entries = e_post
+            tf = CanvasTransform(client_origin=(0, 0), client_size=(1920, 1080))
+            return CapturedFrame(image=img, client_image=img, transform=tf, source="wgc")
+
+        def close(self) -> None:
+            pass
+
+    ctx = BotContext(
+        _SlowLoadingSource(),
+        ocr=ocr,
+        input_backend=DryRunInput(),
+        dry_run=False,
+        **_fast_time_kwargs(),
+        stop_check=lambda: False,
+    )
+    summary = run_coffee(ctx, CoffeeConfig(start_mode="in_game", max_rounds=1), max_loops=80)
+    assert "1 轮" in summary
+    assert "未识别到咖啡工坊界面" not in summary
+
+
+def test_coffee_active_round_over_120s_does_not_timeout():
+    """实机营业超过旧 120s 阈值（例如 150s 才进结算）应顺利完成，不误报单轮超时。"""
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    ocr = _ScriptedOcr()
+    now = [0.0]
+
+    def fake_sleep(dt: float) -> None:
+        now[0] += max(0.0, float(dt))
+
+    e_sum = [("营业完成", (840, 120, 1080, 180), 0.99)]
+    e_post = [
+        ("重新挑战", (1120, 910, 1280, 960), 0.99),
+        ("退出", (660, 910, 780, 960), 0.99),
+    ]
+
+    class _LongRoundSource:
+        kind = "wgc"
+
+        def __init__(self) -> None:
+            self.n = 0
+
+        def grab(self) -> CapturedFrame:
+            self.n += 1
+            if self.n == 1:
+                # 模拟一局制作耗到第 150 秒刚进入过场动画
+                now[0] = 150.0
+                ocr.entries = []
+            elif self.n == 2:
+                ocr.entries = e_sum
+            else:
+                ocr.entries = e_post
+            tf = CanvasTransform(client_origin=(0, 0), client_size=(1920, 1080))
+            return CapturedFrame(image=img, client_image=img, transform=tf, source="wgc")
+
+        def close(self) -> None:
+            pass
+
+    ctx = BotContext(
+        _LongRoundSource(),
+        ocr=ocr,
+        input_backend=DryRunInput(),
+        dry_run=False,
+        sleep_fn=fake_sleep,
+        clock_fn=lambda: now[0],
+        stop_check=lambda: False,
+    )
+    summary = run_coffee(ctx, CoffeeConfig(start_mode="in_game", max_rounds=1), max_loops=20)
+    assert "1 轮" in summary
+
+
+
 
 

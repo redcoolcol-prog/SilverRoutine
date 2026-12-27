@@ -26,8 +26,8 @@ class CoffeeConfig:
     max_rounds: int = 1
     min_match_score: float = 0.58
     click_interval_s: float = 0.20
-    round_timeout_s: float = 120.0
-    nav_timeout_s: float = 15.0
+    round_timeout_s: float = 240.0
+    nav_timeout_s: float = 30.0
 
     def __post_init__(self) -> None:
         if self.start_mode not in VALID_START_MODES:
