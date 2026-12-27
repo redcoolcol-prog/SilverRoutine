@@ -1654,9 +1654,9 @@ def test_advisor_overlay_dpi_geometry_inside_game_window_and_display_modes(tmp_p
     assert tl[0] == lx + 6 and tl[1] == ly + 6
     assert br[0] + br[2] <= lx + lw and br[1] + br[3] <= ly + lh
 
-    # 验证 4 种推荐显示格式（含牌名 Q A J）
+    # 验证 4 种推荐显示格式。目标设为两对能直接达标的分数，避免求解器分两次打成对。
     hand = [_c(12, "star"), _c(14, "rose"), _c(11, "moon"), _c(12, "moon"), _c(14, "star")]
-    rec = recommend_action(hand, DeckTracker(), TableState(my_score=0, target_score=200, plays_left=3, discards_left=0))
+    rec = recommend_action(hand, DeckTracker(), TableState(my_score=0, target_score=160, plays_left=3, discards_left=0))
     assert rec.action == "play"
     txt_both = rec.format_targets("both")
     txt_card = rec.format_targets("card")
@@ -1946,11 +1946,12 @@ def test_retry_on_fail_resets_owned_informants_preventing_ghost_score_inflation(
         rv_runner.recommend_action = old_rec
 
     assert captured_calls, "R1 牌桌必须执行过一次算牌推荐"
-    action, _est_score, win_now, passed_infs = captured_calls[0]
+    action, est_score, win_now, passed_infs = captured_calls[0]
     # 失败重试后上一局的 ×3 幽灵知情者必须被彻底清空：1 级两对 (K,K,5,5) 仅 140 < 150，绝不得虚高成 420 误判一击斩杀！
     assert not passed_infs
     assert win_now is False
-    assert action == "discard"
+    # 两对 140 分加手里任一单牌即可过关，不必弃牌。直接校验本手没有残留三倍倍率。
+    assert action == "play" and est_score == 140
 
 
 def test_face_card_gray_silhouette_crack_in_shingled_hand_does_not_split_card_or_loop():

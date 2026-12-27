@@ -25,6 +25,7 @@ from svhp.activities.redvine.rules import (
     deck_for_character,
     informant_order_priority,
     parse_informant_effect,
+    rank_chips,
     rank_label,
     round_profile,
     score_hand,
@@ -248,7 +249,9 @@ def _discard_plans(
     def keep(indices: Sequence[int], label: str) -> None:
         disc = tuple(sorted([i for i in available if i not in indices][:limit]))
         if disc:
-            plans.setdefault(disc, label)
+            previous = plans.setdefault(disc, label)
+            if previous == "冲同花" and label == "冲顺子":
+                plans[disc] = "兼顾顺子与同花"
 
     by_rank: dict[int, list[int]] = {}
     by_suit: dict[str, list[int]] = {}
@@ -600,14 +603,104 @@ def _forecast_action(
             hand_name=chosen.hand_name, estimated_score=now, reason=reason, alternatives=alts,
         )
     label = plans[indices]
-    # 只有同花顺能过线时，不把三张同花顺的留法误报为追普通顺子。
-    if turns == 2 and rate > 0 and st.score_gap > table[:8].max():
-        label = "冲同花顺"
+    # 最后一次补牌要用弃牌后的倍率。保留同花色连张也可能是为了升级过的顺子。
+    if turns == 2 and rate > 0:
+        last = dynamic[1, 0] if len(dynamic) else table
+        if st.score_gap > last[:8].max():
+            label = "冲同花顺"
+        elif label in ("冲同花", "兼顾顺子与同花") and st.score_gap > last[5].max():
+            kept = {c.rank for i, c in enumerate(hand) if i not in indices}
+            unseen = {c.rank for c in remaining}
+            runs = (set(run) for run in windows)
+            can_run = any(
+                len(run - kept) <= len(indices) and run - kept <= unseen
+                and last[4, sum(rank_chips(r) for r in run)] >= st.score_gap for run in runs
+            )
+            label = "冲顺子" if can_run else "换牌追分"
     return ActionRecommendation(
         action="discard", indices=indices, cards=cards, hand_type=bd.hand_type,
         hand_name=label, estimated_score=round(mean), reason=reason, alternatives=alts,
         discard_draw_prob=rate, probability_label="整轮达标率", expected_after_discard=mean,
     )
+
+
+def _known_finish(
+    hand: Sequence[Card], st: TableState, informants: Sequence[InformantEffect] | None,
+    ranked: Sequence[PlayCandidate], last_play: bool,
+) -> tuple[PlayCandidate, int] | None:
+    """按实际出牌次数寻找最短达标路线。只用当前手牌，每个槽位至多用一次。"""
+    n = len(hand)
+    limit = min(st.plays_left, n)
+    boosted = last_play and limit == st.plays_left
+    if limit < 2 or (not boosted and ranked[0].breakdown.total_score * limit < st.score_gap):
+        return None
+
+    def options(plays):
+        return [(sum(1 << i for i in p.indices), p.breakdown.total_score, p) for p in plays]
+
+    normal = options(ranked)
+    final = normal
+    last_state = replace(st, plays_left=1)
+    if boosted:
+        _, last = _best_play_from_hand(hand, last_state, informants, top_k=1 << n)
+        final = options(last)
+    held = sum(1 << i for i, c in enumerate(hand) if c.hold_mult > 1)
+
+    # 先按可用张数算宽松上限。比如手里 8 张牌，不能连打两手各需 5 张的同花。
+    def by_size(plays):
+        high = [0] * 6
+        for mask, score, _ in plays:
+            size = mask.bit_count()
+            high[size] = max(high[size], score)
+        return high
+
+    typical = by_size(normal)
+    ending = by_size(final) if boosted else typical
+
+    @cache
+    def ceiling(cards, count, use_last):
+        if not count:
+            return 0
+        high = ending if use_last and count == 1 else typical
+        return max(high[k] + ceiling(cards - k, count - 1, use_last)
+                   for k in range(1, min(5, cards - count + 1) + 1))
+
+    @cache
+    def tail_score(used, count, use_last):
+        if not count:
+            return 0
+        cards = n - used.bit_count()
+        terminal = use_last and count == 1
+        high = 0
+        future = ceiling(cards - 1, count - 1, use_last)
+        for mask, score, play in (final if terminal else normal):
+            if score + future <= high:
+                break
+            left = cards - mask.bit_count()
+            if used & mask or left < count - 1 or score + ceiling(left, count - 1, use_last) <= high:
+                continue
+            if used & held:
+                # 打掉的留手牌不能再给后续牌提供倍率。
+                mult = math.prod(c.hold_mult for i, c in enumerate(hand)
+                                 if held & (1 << i) and not (used | mask) & (1 << i))
+                score = score_hand(play.cards, last_state if terminal else st, informants=informants,
+                                   held_multiplier=mult).total_score
+            high = max(high, score + tail_score(used | mask, count - 1, use_last))
+        return high
+
+    for count in range(2, limit + 1):
+        # 剩余四次时，三手收尾不能提前享受第四手的加成。
+        use_last = boosted and count == st.plays_left
+        if ceiling(n, count, use_last) < st.score_gap:
+            continue
+        for mask, points, first in normal:
+            left = n - mask.bit_count()
+            need = st.score_gap - points
+            if left < count - 1 or ceiling(left, count - 1, use_last) < need:
+                continue
+            if tail_score(mask, count - 1, use_last) >= need:
+                return first, count
+    return None
 
 
 def recommend_action(
@@ -639,14 +732,14 @@ def recommend_action(
     pref_play_idxs = {i for i, c in enumerate(hand) if c.key in prot_key_set and i not in hold_idxs}
     no_discard_idxs = hold_idxs | pref_play_idxs
 
-    # 两手收尾要检查互不重叠的出法，特别是「最后一战」应把高分成牌留到最后。
+    # 任何角色都可能靠手里的多组牌达标，尤其是阿芙开局仅有的三次出牌。
     flags = _flags(st, informants)
-    check_split = st.plays_left == 2 or (st.plays_left > 2 and ("last_play" in flags or st.character_index == 4))
+    check_split = st.plays_left >= 2 and st.score_gap > 0
     best_play, top_plays = _best_play_from_hand(
         hand,
         st,
         informants,
-        top_k=1024 if check_split else 3,
+        top_k=1 << len(hand) if check_split else 3,
         hold_indices=hold_idxs,
         prefer_play_indices=pref_play_idxs,
     )
@@ -693,39 +786,31 @@ def recommend_action(
             reason=why, alternatives=alts,
         )
 
-    # 现有手牌就足够分两手过关时，避免为更高的单手分数浪费弃牌或拆散下一手。
-    if check_split and gap > 0 and (bd.total_score * 2 >= gap or "last_play" in flags):
-        final_turn = st.plays_left == 2 and "last_play" in flags
-        plans = top_plays
-        if final_turn:
-            _, plans = _best_play_from_hand(hand, replace(st, plays_left=1), informants, top_k=1024)
-        for first in top_plays:
-            need = gap - first.breakdown.total_score
-            if need > plans[0].breakdown.total_score:
-                break
-            used = set(first.indices)
-            for second in plans:
-                if second.breakdown.total_score < need:
-                    break
-                if not used.isdisjoint(second.indices):
-                    continue
-                if any(hand[i].hold_mult != 1 for i in used):
-                    held = held_multiplier(hand, first.indices + second.indices)
-                    if score_hand(second.cards, replace(st, plays_left=st.plays_left - 1),
-                                  informants=informants, held_multiplier=held).total_score < need:
-                        continue
-                return play(first, "现有手牌分两手即可达到目标，保留下手的计分牌")
-        if "last_play" in flags and st.plays_left > 2:
-            saved = set(best_play.indices)
-            if len(hand) - len(saved) >= st.plays_left - 1 and score_hand(
-                best_play.cards, replace(st, plays_left=1), informants=informants,
-            ).total_score >= gap:
-                for first in top_plays:
-                    if saved.isdisjoint(first.indices) and len(hand) - len(first.indices) - len(saved) >= st.plays_left - 2:
-                        return play(first, "保留足够达标的成牌，等待最后一次出牌加成")
+    if check_split:
+        finish = _known_finish(hand, st, informants, top_plays, "last_play" in flags)
+        if finish:
+            first, count = finish
+            steps = {2: "两", 3: "三", 4: "四", 5: "五", 6: "六"}.get(count, str(count))
+            return play(first, f"现有手牌分{steps}手即可达标，无需弃牌")
 
     if st.deck_remaining <= 0 or not rem_deck:
         return play(best_play, "牌库已空，直接打出最高分")
+    # 「背水」等效果在弃牌耗尽时触发。只用确定可弃的杂牌，不能拆掉成牌或预支补牌。
+    if "no_discards" in flags and gap > 0 and 0 < st.discards_left <= min(st.deck_remaining, len(rem_deck)):
+        ready, _ = _best_play_from_hand(hand, replace(st, discards_left=0), informants)
+        if ready and ready.breakdown.total_score >= gap:
+            safe = [i for i, c in enumerate(hand) if i not in ready.indices and i not in no_discard_idxs
+                    and not (c.enhancement or c.seal or c.bonus_chips or c.bonus_mult or c.mult_factor != 1)]
+            if len(safe) >= st.discards_left:
+                i = min(safe, key=lambda j: (hand[j].chip_value, j))
+                score = ready.breakdown.total_score
+                return ActionRecommendation(
+                    action="discard", indices=(i,), cards=(hand[i],), hand_type=ready.breakdown.hand_type,
+                    hand_name=f"保留{ready.breakdown.hand_name}，触发零弃牌加成", estimated_score=score,
+                    reason=f"还可弃牌 {st.discards_left} 次，每次只弃一张杂牌，弃完后原牌可得 {score} 分",
+                    alternatives=alts, discard_draw_prob=1.0, probability_label="整轮达标率",
+                    expected_after_discard=score if st.discards_left == 1 else bd.total_score,
+                )
     projected = _forecast_action(hand, rem_deck, st, informants, best_play, alts, no_discard_idxs)
     if projected is not None:
         return projected

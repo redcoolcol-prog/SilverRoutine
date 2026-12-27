@@ -1100,6 +1100,16 @@ def detect_redvine_page(
     return RedvinePageResult("unknown", "未识别到红藤秘弈相关界面", buttons)
 
 
+def _slot_count(text: str, label: str) -> tuple[int, int] | None:
+    """专用槽位区域有时只识别到数字。无标题时只接受完整的计数，避免误取其他分数。"""
+    pair = r"(\d+)\s*[/／]\s*(\d+)"
+    match = re.search(rf"(?:{label})[^\d]{{0,4}}{pair}", text) or re.fullmatch(pair, text.strip())
+    if match is None:
+        return None
+    used, cap = map(int, match.groups())
+    return (used, cap) if cap > 0 and used <= cap else None
+
+
 def parse_table_hud(
     image: np.ndarray,
     ocr: OcrEngine,
@@ -1154,17 +1164,13 @@ def parse_table_hud(
 
     # 左侧：知情者 x/5 或 x/6（必须关闭缓存！2/6 -> 3/6 仅改变 1 个数字 <0.7% 像素，开缓存会永远锁死在旧数字！）
     inf_text = _join_ocr(ocr.read(image, roi=REDVINE_ROIS["hud_informants"], use_cache=False))
-    m_inf = re.search(r"知情者[^\d]{0,4}(\d+)\s*/\s*(\d+)", inf_text)
-    if m_inf:
-        st.informants_used = int(m_inf.group(1))
-        st.informants_cap = int(m_inf.group(2))
+    if slots := _slot_count(inf_text, "知情者"):
+        st.informants_used, st.informants_cap = slots
 
     # 右侧：火漆印章 x/2（必须关闭缓存，防止 0/2 -> 1/2 命中旧帧导致不点新火漆）
     wax_text = _join_ocr(ocr.read(image, roi=REDVINE_ROIS["hud_wax"], use_cache=False))
-    m_wax = re.search(r"(?:火漆|印章)[^\d]{0,4}(\d+)\s*/\s*(\d+)", wax_text)
-    if m_wax:
-        st.wax_used = int(m_wax.group(1))
-        st.wax_cap = int(m_wax.group(2))
+    if slots := _slot_count(wax_text, "火漆|印章"):
+        st.wax_used, st.wax_cap = slots
 
     return st
 
@@ -1243,19 +1249,17 @@ def parse_shop_offers(image: np.ndarray, ocr: OcrEngine) -> tuple[list[ShopOffer
     return offers, clues
 
 
-def parse_shop_slots(image: np.ndarray, ocr: OcrEngine) -> tuple[int, int, int, int] | None:
+def parse_shop_slots(
+    image: np.ndarray, ocr: OcrEngine, *, fallback: tuple[int, int, int, int] = (0, 5, 0, 2),
+) -> tuple[int, int, int, int] | None:
     """读取商店页左右两侧实时显示的知情者与火漆印章槽位占用 (inf_used, inf_cap, wax_used, wax_cap)。"""
     inf_text = _join_ocr(ocr.read(image, roi=REDVINE_ROIS["shop_informants"], use_cache=False))
     wax_text = _join_ocr(ocr.read(image, roi=REDVINE_ROIS["shop_wax"], use_cache=False))
-    m_inf = re.search(r"知情者[^\d]{0,4}(\d+)\s*/\s*(\d+)", inf_text)
-    m_wax = re.search(r"(?:火漆|印章)[^\d]{0,4}(\d+)\s*/\s*(\d+)", wax_text)
-    if not m_inf and not m_wax:
+    inf = _slot_count(inf_text, "知情者")
+    wax = _slot_count(wax_text, "火漆|印章")
+    if not inf and not wax:
         return None
-    inf_u = int(m_inf.group(1)) if m_inf else 0
-    inf_c = int(m_inf.group(2)) if m_inf else 5
-    wax_u = int(m_wax.group(1)) if m_wax else 0
-    wax_c = int(m_wax.group(2)) if m_wax else 2
-    return inf_u, inf_c, wax_u, wax_c
+    return (inf or fallback[:2]) + (wax or fallback[2:])
 
 
 def parse_stage_tickets(image: np.ndarray, ocr: OcrEngine) -> tuple[int | None, int | None, int | None]:
