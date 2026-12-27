@@ -1298,6 +1298,12 @@ def create_big_map_window(
             self._rebuild_category_tree()
             self._apply_filter()
             self.set_loading(False)
+            if pack is not None and not self._markers:
+                has_data_js = (pack.root_dir / "data.js").is_file() or (pack.root_dir.parent / "data.js").is_file()
+                if has_data_js:
+                    self.lbl_status.setText(
+                        "未能从 data.js 解析出点位（可能是离线地图包格式已更新），请检查软件更新；原有收集进度未丢失"
+                    )
 
         def check_pack_updated(self) -> bool:
             """对比磁盘文件指纹，提示用户新版离线地图包可一键热重载。"""

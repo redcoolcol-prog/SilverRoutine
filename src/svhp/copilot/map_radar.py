@@ -387,17 +387,13 @@ def load_world_map_bgr(map_path: Path) -> np.ndarray:
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
 
-def _extract_js_json_var(txt: str, var_name: str):
-    """用括号平衡从本地 JS 文件中提取 const/let/var 或 window.XXX 声明的 JSON 数组或对象。"""
-    if var_name.startswith("window."):
-        pattern = rf"{re.escape(var_name)}\s*=\s*([\[\{{])"
-    else:
-        pattern = rf"(?:const|let|var)\s+{re.escape(var_name)}\s*=\s*([\[\{{])"
-    m = re.search(pattern, txt)
-    if not m:
+def _extract_balanced_json(txt: str, start: int):
+    """从指定 '[' 或 '{' 起始位置按括号平衡提取并反序列化 JSON 值。"""
+    if start < 0 or start >= len(txt):
         return None
-    start = m.start(1)
-    open_ch = m.group(1)
+    open_ch = txt[start]
+    if open_ch not in ("[", "{"):
+        return None
     close_ch = "]" if open_ch == "[" else "}"
     depth = 0
     in_str = False
@@ -428,6 +424,78 @@ def _extract_js_json_var(txt: str, var_name: str):
         return json.loads(txt[start:end])
     except Exception:
         return None
+
+
+def _extract_js_json_var(txt: str, var_name: str):
+    """用括号平衡从本地 JS 文件中提取 const/let/var 或 window.XXX 声明的 JSON 数组或对象。"""
+    if var_name.startswith("window."):
+        pattern = rf"{re.escape(var_name)}\s*=\s*([\[\{{])"
+    else:
+        pattern = rf"(?:const|let|var)\s+{re.escape(var_name)}\s*=\s*([\[\{{])"
+    m = re.search(pattern, txt)
+    if not m:
+        return None
+    return _extract_balanced_json(txt, m.start(1))
+
+
+def _extract_markers_data(txt: str) -> list[dict] | None:
+    """提取 data.js 中的 markersData，同时兼容：
+    1) v1.0.0~v1.0.2 直接 JSON 数组格式：`const markersData = [{...}, ...];`
+    2) v1.0.3+ 列式压缩表 IIFE 格式：`const markersData = ((tables) => { ... })([[fields, columns, records], ...]);`
+    """
+    direct = _extract_js_json_var(txt, "markersData")
+    if isinstance(direct, list):
+        return direct
+
+    m = re.search(
+        r"(?:const|let|var)\s+markersData\s*=\s*\(\s*(?:\([^)]*\)\s*=>|function\s*\([^)]*\))[\s\S]*?\)\s*\(\s*(\[)",
+        txt,
+    )
+    if not m:
+        return None
+    tables = _extract_balanced_json(txt, m.start(1))
+    if not isinstance(tables, list):
+        return None
+
+    ordered: dict[int, dict] = {}
+    fallback_items: list[dict] = []
+    for table in tables:
+        if not isinstance(table, list) or len(table) < 3:
+            continue
+        fields, columns, records = table[0], table[1], table[2]
+        if not (isinstance(fields, list) and isinstance(columns, list) and isinstance(records, list)):
+            continue
+        if len(fields) != len(columns):
+            continue
+        col_indices: list[int] = []
+        valid_cols = True
+        for c in columns:
+            if not isinstance(c, int) or c < 0:
+                valid_cols = False
+                break
+            col_indices.append(c)
+        if not valid_cols:
+            continue
+        for row in records:
+            if not isinstance(row, list) or not row:
+                continue
+            point: dict = {}
+            for field_name, col_idx in zip(fields, col_indices):
+                if isinstance(field_name, str) and col_idx < len(row):
+                    point[field_name] = row[col_idx]
+            if not point:
+                continue
+            row_idx = row[0]
+            if isinstance(row_idx, int) and row_idx >= 0:
+                ordered[row_idx] = point
+            else:
+                fallback_items.append(point)
+
+    if not ordered and not fallback_items:
+        return None
+    out = [ordered[k] for k in sorted(ordered)]
+    out.extend(fallback_items)
+    return out
 
 
 def _parse_reward_pairs(raw_rewards) -> tuple[tuple[str, int], ...]:
@@ -967,7 +1035,7 @@ def load_external_map_bundle(pack: ExternalMapPack, map_height: int) -> tuple[li
         txt = data_js.read_text(encoding="utf-8", errors="ignore")
     except Exception:
         return [], ExternalMapMeta()
-    raw_list = _extract_js_json_var(txt, "markersData")
+    raw_list = _extract_markers_data(txt)
     if not isinstance(raw_list, list):
         return [], ExternalMapMeta()
 

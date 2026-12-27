@@ -1437,3 +1437,49 @@ def test_lost_package_pickup_toast_auto_collect():
     # 暂跳过保护
     hit2 = pick_lost_package_candidate(RadarPose(100.0, 100.0, 0.0, 0.9, "track"), markers, set(), skipped_ids={"lp_flat"})
     assert hit2 is not None and hit2[0].id == "lp_high"
+
+
+def test_load_external_map_bundle_supports_v103_table_compressed_markers(tmp_path):
+    """兼容 Gucia-Library v1.0.3+ 列式表压缩 IIFE 格式的 markersData。"""
+    from svhp.copilot.map_radar import ExternalMapPack, load_external_map_bundle
+
+    assets = tmp_path / "assets"
+    assets.mkdir(parents=True)
+    map_file = assets / "map.webp"
+    cv2.imwrite(str(map_file), np.zeros((100, 100, 3), dtype=np.uint8))
+
+    data_js = (
+        'const REWARD_TEMPLATES = {"chest_white":[{"name":"盎司","count":1000}]};\n'
+        'const categories = [{"id":"chest","name":"宝箱","icon":"./assets/icons/char_chest.png","items":['
+        '{"id":"chest_white","name":"基础宝箱","icon":"./assets/icons/chest_basic.svg","color":"#FFC107","markerSize":45,"visible":true}'
+        ']},{"id":"collect","name":"收藏品","icon":"./assets/icons/char_collect.png","items":['
+        '{"id":"collect_special","name":"特殊收藏品","icon":"./assets/icons/collect_special.svg","color":"#4CAF50","markerSize":45,"visible":true}'
+        ']}];\n'
+        'const markersData = ((tables) => {\n'
+        '  const points = [];\n'
+        '  for (const [fields, columns, records] of tables) {\n'
+        '    for (const row of records) {\n'
+        '      const point = {};\n'
+        '      for (let i = 0; i < fields.length; i++) point[fields[i]] = row[columns[i]];\n'
+        '      points[row[0]] = point;\n'
+        '    }\n'
+        '  }\n'
+        '  return points;\n'
+        '})([\n'
+        '  [["id","categoryId","itemId","name","pos","collected","image"],[4,6,3,1,2,5,7],[\n'
+        '    [1,"特殊收藏品-首冠区",[1500,2000],"collect_special","SP0901",false,"collect","./assets/screenshots/SP0901.webp"],\n'
+        '    [0,"基础宝箱-临河区",[1000,3000],"chest_white","BC0401",false,"chest","./assets/screenshots/BC0401.webp"]\n'
+        '  ]]\n'
+        ']);\n'
+        'const DEFAULT_REGIONS = [];\n'
+    )
+    (tmp_path / "data.js").write_text(data_js, encoding="utf-8")
+
+    pack = ExternalMapPack(tmp_path, map_file, None, None)
+    markers, meta = load_external_map_bundle(pack, map_height=4096)
+    assert [m.id for m in markers] == ["BC0401", "SP0901"]
+    assert markers[0].category == "chest" and markers[0].item_id == "chest_white"
+    assert markers[0].x == 3000.0 and markers[0].y == 3096.0
+    assert markers[0].rewards == (("盎司", 1000),)
+    assert markers[1].category == "collect" and markers[1].item_id == "collect_special"
+    assert len(meta.categories) == 2
