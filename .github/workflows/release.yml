@@ -61,7 +61,8 @@ jobs:
           $isccDir = "C:\Program Files (x86)\Inno Setup 6"
           if (Test-Path (Join-Path $isccDir "ISCC.exe")) {
             $isccDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-            & (Join-Path $isccDir "ISCC.exe") /? | Select-Object -Last 3
+            $verInfo = (Get-Item (Join-Path $isccDir "ISCC.exe")).VersionInfo.ProductVersion
+            Write-Host "ISCC.exe 就绪（版本：$verInfo）"
           } else {
             throw "未在 $isccDir 找到 ISCC.exe"
           }
