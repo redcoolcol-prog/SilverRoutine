@@ -66,6 +66,18 @@ class LedgerSummary:
 
 
 @dataclass(frozen=True)
+class DailyChartPoint:
+    """行动卷宗近 7 天轻量柱状图的单日数据点。"""
+
+    date: str
+    label: str
+    stamina: int = 0
+    duration_s: float = 0.0
+    runs: int = 0
+    is_today: bool = False
+
+
+@dataclass(frozen=True)
 class StaminaRecoveryStatus:
     """基于最近一次清体力记录推算的当前精力与回满倒计时。"""
 
@@ -303,6 +315,60 @@ def summarize_ledger(entries: Sequence[LedgerEntry], *, today: str | None = None
         week_days_active=len(week_days),
         streak_days=streak,
     )
+
+
+def build_7day_series(
+    entries: Sequence[LedgerEntry],
+    *,
+    today: str | None = None,
+    days: int = 7,
+) -> list[DailyChartPoint]:
+    """构建近 N 天（默认 7 天）按日期升序的每日精力消耗、耗时与运行次数序列，供轻量 QPainter 柱状图直接绘制。"""
+    n_days = max(1, min(30, int(days)))
+    cur_date = date.fromisoformat(today) if today else date.today()
+    cur_str = cur_date.isoformat()
+    day_list = [cur_date - timedelta(days=offset) for offset in range(n_days - 1, -1, -1)]
+    day_keys = {d.isoformat() for d in day_list}
+
+    sub_stamina: dict[str, int] = {}
+    sub_dur: dict[str, float] = {}
+    sub_cnt: dict[str, int] = {}
+    daily_stamina: dict[str, int] = {}
+    daily_dur: dict[str, float] = {}
+    daily_runs: dict[str, int] = {}
+
+    for e in entries:
+        if e.date not in day_keys:
+            continue
+        if e.task_id == "daily":
+            daily_runs[e.date] = daily_runs.get(e.date, 0) + 1
+            daily_stamina[e.date] = daily_stamina.get(e.date, 0) + max(0, int(e.stamina_spent))
+            daily_dur[e.date] = daily_dur.get(e.date, 0.0) + max(0.0, float(e.duration_s))
+        else:
+            sub_cnt[e.date] = sub_cnt.get(e.date, 0) + 1
+            sub_stamina[e.date] = sub_stamina.get(e.date, 0) + max(0, int(e.stamina_spent))
+            sub_dur[e.date] = sub_dur.get(e.date, 0.0) + max(0.0, float(e.duration_s))
+
+    series: list[DailyChartPoint] = []
+    for d in day_list:
+        iso = d.isoformat()
+        st = sub_stamina.get(iso, 0)
+        dur = sub_dur.get(iso, 0.0)
+        if st == 0 and dur == 0.0 and daily_runs.get(iso, 0) > 0:
+            st = daily_stamina.get(iso, 0)
+            dur = daily_dur.get(iso, 0.0)
+        runs = daily_runs.get(iso, 0) or (1 if sub_cnt.get(iso, 0) > 0 else 0)
+        series.append(
+            DailyChartPoint(
+                date=iso,
+                label=f"{d.month}/{d.day}",
+                stamina=st,
+                duration_s=round(dur, 1),
+                runs=runs,
+                is_today=(iso == cur_str),
+            )
+        )
+    return series
 
 
 def format_duration_short(seconds: float) -> str:

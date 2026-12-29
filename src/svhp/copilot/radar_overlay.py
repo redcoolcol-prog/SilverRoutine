@@ -109,8 +109,10 @@ def compute_dock_geometry(
     dpr: float = 1.0,
     screen_rect: tuple[int, int, int, int] | None = None,
     custom_origin_xy: tuple[int, int] | None = None,
+    follow_game_window: bool = False,
+    relative_offset_xy: tuple[int, int] | None = None,
 ) -> tuple[int, int, int, int]:
-    """根据游戏客户区物理坐标计算浮窗 Qt 逻辑屏幕矩形 (x, y, w, h)，自动适配 DPI 并防止越界裁切。"""
+    """根据游戏客户区物理坐标计算浮窗 Qt 逻辑屏幕矩形 (x, y, w, h)，自动适配 DPI、吸附跟随游戏窗口并防止越界裁切。"""
     scale = max(0.5, float(dpr))
     ox, oy = client_origin[0] / scale, client_origin[1] / scale
     cw, ch = client_size[0] / scale, client_size[1] / scale
@@ -119,16 +121,26 @@ def compute_dock_geometry(
     # 紧凑比例停靠游戏客户区右侧黄金低遮挡区（避开右上图标栏与右下键位）
     full_w = int(round(max(240.0, min(300.0, cw * 0.205))))
     full_h = int(round(max(300.0, min(372.0, ch * 0.42))))
-    if custom_origin_xy is not None:
+    use_default_dock = False
+    if follow_game_window:
+        if relative_offset_xy is not None:
+            x0 = int(round(ox + float(relative_offset_xy[0])))
+            y0 = int(round(oy + float(relative_offset_xy[1])))
+        else:
+            x0 = int(round(ox + cw - full_w - margin))
+            y0 = int(round(oy + max(ch * 0.17, 110.0)))
+            use_default_dock = True
+    elif custom_origin_xy is not None:
         x0, y0 = int(custom_origin_xy[0]), int(custom_origin_xy[1])
     else:
         x0 = int(round(ox + cw - full_w - margin))
         y0 = int(round(oy + max(ch * 0.17, 110.0)))
+        use_default_dock = True
 
     if compact:
         cap_w = min(190, full_w)
         cap_h = 36
-        if custom_origin_xy is None:
+        if use_default_dock:
             x0 = int(round(ox + cw - cap_w - margin))
         w, h = cap_w, cap_h
     else:
@@ -232,10 +244,15 @@ def create_radar_overlay(
             self._hotkey_labels: dict[str, str] = {
                 "bigmap": "F9",
                 "mark": "F10",
+                "skip": "Shift+F10",
                 "undo": "Ctrl+F10",
                 "clickthrough": "F11",
                 "overlay_mode": "F12",
+                "floor_up": "Alt+PgUp",
+                "floor_down": "Alt+PgDn",
             }
+            self._continuous_clear: bool = True
+            self._follow_game_window: bool = True
             self._action_rects: list[tuple[str, QRectF]] = []
             self._marker_hits: list[tuple[MapMarker, float, float, float]] = []
             self._row_hits: list[tuple[MapMarker, QRectF]] = []
@@ -303,9 +320,17 @@ def create_radar_overlay(
             self.update()
 
         def set_hotkey_labels(self, labels: dict[str, str]) -> None:
-            for k in ("bigmap", "mark", "skip", "undo", "clickthrough", "overlay_mode"):
+            for k in ("bigmap", "mark", "skip", "undo", "clickthrough", "overlay_mode", "floor_up", "floor_down"):
                 if k in labels and str(labels[k]).strip():
                     self._hotkey_labels[k] = str(labels[k]).strip()
+            self.update()
+
+        def set_continuous_clear(self, enabled: bool) -> None:
+            self._continuous_clear = bool(enabled)
+            self.update()
+
+        def set_follow_game_window(self, enabled: bool) -> None:
+            self._follow_game_window = bool(enabled)
             self.update()
 
         def active_toast_text(self) -> str:
@@ -369,6 +394,10 @@ def create_radar_overlay(
             a_bigmap = menu.addAction(f"打开全城大地图 / 定位目标（{self._hotkey_labels.get('bigmap', 'F9')}）")
             a_offline_web = menu.addAction("↗ 用浏览器打开本地离线地图")
             a_indoor = menu.addAction("切换：隐藏室内/地下" if not self._hide_indoor else "切换：显示室内/地下")
+            a_cont = menu.addAction(f"{'✓ ' if self._continuous_clear else ''}连贯清图模式（勾销自动锁下一站）")
+            a_follow = menu.addAction(f"{'✓ ' if self._follow_game_window else ''}吸附跟随游戏窗口")
+            a_fl_up = menu.addAction(f"↑ 室内上一层 / 返回地表（{self._hotkey_labels.get('floor_up', 'Alt+PgUp')}）")
+            a_fl_dn = menu.addAction(f"↓ 室内下一层 / 进入附近室内（{self._hotkey_labels.get('floor_down', 'Alt+PgDn')}）")
             m_rad = menu.addMenu("视野半径")
             r_acts = {
                 m_rad.addAction("近距 75m (220px)"): 220.0,
@@ -394,6 +423,14 @@ def create_radar_overlay(
                 self._emit_action("open_offline_web")
             elif chosen == a_indoor:
                 self._emit_action("toggle_indoor")
+            elif chosen == a_cont:
+                self._emit_action("toggle_continuous")
+            elif chosen == a_follow:
+                self._emit_action("toggle_follow")
+            elif chosen == a_fl_up:
+                self._emit_action("floor_up")
+            elif chosen == a_fl_dn:
+                self._emit_action("floor_down")
             elif chosen == a_reset:
                 self._emit_action("reset_dock")
             elif chosen == a_lock:

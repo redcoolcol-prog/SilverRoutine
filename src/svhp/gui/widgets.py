@@ -162,7 +162,7 @@ def paint_feature_icon(
     """程序化绘制原创维多利亚侦探风线性矢量图标（零外部图片依赖，高 DPI 锐利）。
 
     支持导航图标：``itinerary`` / ``activities`` / ``dossier`` / ``settings`` / ``codex``；
-    支持玩法图标：``map_radar`` / ``redvine`` / ``coffee`` / ``copilot`` / ``auto`` / ``hybrid``。
+    支持玩法图标：``map_radar`` / ``redvine`` / ``coffee`` / ``hilbert`` / ``copilot`` / ``auto`` / ``hybrid``。
     """
     p.save()
     p.setRenderHint(_AA)
@@ -362,6 +362,115 @@ def paint_feature_icon(
             steam.moveTo(pt(sx, -3.2))
             steam.cubicTo(pt(sx - 1.5, -5.2), pt(sx + 1.5, -6.8), pt(sx, -8.8))
             p.drawPath(steam)
+
+    elif key == "hilbert":
+        # 希尔伯特旅馆：新艺术风旅馆拱门 + 复古黄铜钥匙 + 拱顶四芒微星
+        p.setPen(pen)
+        p.setBrush(fill_soft)
+        arch = QPainterPath()
+        arch.moveTo(pt(-6.6, 8.2))
+        arch.lineTo(pt(-6.6, -1.6))
+        arch.arcTo(QRectF(cx - 6.6 * u, cy - 8.2 * u, 13.2 * u, 13.2 * u), 180, -180)
+        arch.lineTo(pt(6.6, 8.2))
+        arch.closeSubpath()
+        p.drawPath(arch)
+        # 底部华丽门槛横线
+        p.setBrush(_NOBRUSH)
+        p.drawLine(pt(-8.2, 8.2), pt(8.2, 8.2))
+        # 门内居中复古旅馆钥匙（环形钥首 + 竖直钥杆 + 右侧双齿钥牙）
+        p.setPen(pen)
+        p.setBrush(qc(T.INK, 230))
+        p.drawEllipse(pt(0, -2.4), 2.5 * u, 2.5 * u)
+        p.setBrush(_NOBRUSH)
+        p.drawLine(pt(0, 0.2), pt(0, 6.2))
+        p.drawLine(pt(0, 3.6), pt(2.6, 3.6))
+        p.drawLine(pt(0, 5.5), pt(2.0, 5.5))
+        # 拱顶上方精致四芒星徽记
+        p.setPen(_NOPEN)
+        p.setBrush(color)
+        p.drawPath(star_path(cx, cy - 9.4 * u, 2.1 * u, 0.65 * u))
+
+    elif key == "pipeline":
+        # 任务编排：三个串联菱形节点 + 流畅连线（象征自由组合工作流）
+        p.setPen(pen)
+        p.setBrush(_NOBRUSH)
+        p.drawLine(pt(-5.2, -5.2), pt(0.0, 0.0))
+        p.drawLine(pt(0.0, 0.0), pt(5.2, 5.2))
+        p.setPen(thin)
+        p.drawLine(pt(0.0, 0.0), pt(5.6, -5.2))
+        p.setPen(pen)
+        p.setBrush(fill_soft)
+        p.drawPolygon(diamond(cx - 5.6 * u, cy - 5.6 * u, 2.8 * u))
+        p.drawPolygon(diamond(cx, cy, 3.0 * u))
+        p.drawPolygon(diamond(cx + 5.6 * u, cy + 5.6 * u, 2.8 * u))
+        p.setPen(_NOPEN)
+        p.setBrush(color)
+        p.drawPolygon(diamond(cx + 5.8 * u, cy - 5.6 * u, 2.0 * u))
+
+    elif key == "stamina":
+        # 历练清体力：交叉双刃 + 中央菱形星芒
+        p.setPen(pen)
+        p.setBrush(_NOBRUSH)
+        p.drawLine(pt(-6.6, 6.6), pt(6.6, -6.6))
+        p.drawLine(pt(6.6, 6.6), pt(-6.6, -6.6))
+        p.drawLine(pt(-5.6, 2.2), pt(-2.2, 5.6))
+        p.drawLine(pt(5.6, 2.2), pt(2.2, 5.6))
+        p.setPen(_NOPEN)
+        p.setBrush(color)
+        p.drawPath(star_path(cx, cy, 3.0 * u, 1.0 * u))
+
+    elif key == "estate":
+        # 城市地产：维多利亚尖顶塔楼与三扇拱窗
+        p.setPen(pen)
+        p.setBrush(fill_soft)
+        p.drawPolygon(QPolygonF([pt(-7.0, 8.0), pt(-7.0, -1.8), pt(0, -8.4), pt(7.0, -1.8), pt(7.0, 8.0)]))
+        p.setBrush(_NOBRUSH)
+        p.drawLine(pt(-8.4, 8.0), pt(8.4, 8.0))
+        p.drawRect(QRectF(cx - 2.0 * u, cy + 1.8 * u, 4.0 * u, 6.2 * u))
+        p.setPen(_NOPEN)
+        p.setBrush(color)
+        p.drawEllipse(pt(0, -2.5), 1.4 * u, 1.4 * u)
+
+    elif key == "battle_pass":
+        # 侦探行令：盾形勋章 + 内嵌四芒星
+        p.setPen(pen)
+        p.setBrush(fill_soft)
+        shield = QPainterPath()
+        shield.moveTo(pt(0, -8.6))
+        shield.lineTo(pt(7.2, -5.2))
+        shield.lineTo(pt(6.2, 2.6))
+        shield.quadTo(pt(3.4, 6.8), pt(0, 8.8))
+        shield.quadTo(pt(-3.4, 6.8), pt(-6.2, 2.6))
+        shield.lineTo(pt(-7.2, -5.2))
+        shield.closeSubpath()
+        p.drawPath(shield)
+        p.setPen(_NOPEN)
+        p.setBrush(color)
+        p.drawPath(star_path(cx, cy - 0.5 * u, 3.8 * u, 1.3 * u))
+
+    elif key == "todo":
+        # 待办事项：卷纸清单与勾选对勾
+        p.setPen(pen)
+        p.setBrush(fill_soft)
+        p.drawRoundedRect(QRectF(cx - 6.8 * u, cy - 8.2 * u, 13.6 * u, 16.4 * u), 2.2 * u, 2.2 * u)
+        p.setBrush(_NOBRUSH)
+        p.drawPolyline(QPolygonF([pt(-3.6, -1.5), pt(-1.2, 1.0), pt(3.8, -3.6)]))
+        p.setPen(thin)
+        p.drawLine(pt(-3.4, 4.4), pt(3.8, 4.4))
+
+    elif key == "night_time":
+        # 调至深夜：新月弯钩 + 两颗微星
+        p.setPen(pen)
+        p.setBrush(fill_soft)
+        moon = QPainterPath()
+        moon.addEllipse(QRectF(cx - 7.0 * u, cy - 7.0 * u, 14.0 * u, 14.0 * u))
+        cut = QPainterPath()
+        cut.addEllipse(QRectF(cx - 2.6 * u, cy - 8.2 * u, 12.2 * u, 12.2 * u))
+        p.drawPath(moon.subtracted(cut))
+        p.setPen(_NOPEN)
+        p.setBrush(color)
+        p.drawPath(star_path(cx + 4.4 * u, cy - 4.2 * u, 2.6 * u, 0.85 * u))
+        p.drawEllipse(pt(6.2, 1.6), 1.0 * u, 1.0 * u)
 
     else:
         # 通用星棱兜底（hybrid 等扩展玩法）
@@ -772,7 +881,7 @@ class NavButton(_HoverButton):
             p.fillRect(r, qc(T.SILVER, 16))
         icon_rect = QRectF(r.left() + 14, r.center().y() - 11.5, 23, 23)
         icon_col = qc(T.GOLD_HI if on else (T.GOLD if self._hover else T.SILVER))
-        if self.glyph in ("itinerary", "activities", "dossier", "settings", "codex"):
+        if self.glyph in ("itinerary", "pipeline", "activities", "dossier", "settings", "codex"):
             paint_feature_icon(p, icon_rect, self.glyph, icon_col, active=(on or self._hover))
         else:
             p.setPen(icon_col)
@@ -1352,3 +1461,148 @@ class StatusTile(QWidget):
         p.drawPolygon(diamond(cx, cy, 8.5))
         p.setBrush(qc(self.tone))
         p.drawPolygon(diamond(cx, cy, 4.2))
+
+
+class WeeklyBarChart(QWidget):
+    """行动卷宗近 7 天轻量纯 QPainter 柱状图（零第三方图表依赖，契合白银之城液银鎏金主题）。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._points: list = []
+        self._bar_rects: list[QRectF] = []
+        self._hover_idx: int = -1
+        self.setMinimumHeight(134)
+        self.setMaximumHeight(148)
+        self.setMouseTracking(True)
+
+    def set_series(self, points) -> None:
+        self._points = list(points)
+        self._hover_idx = -1
+        self.update()
+
+    @property
+    def points(self) -> list:
+        return list(self._points)
+
+    def _format_point_tip(self, pt) -> str:
+        from svhp.ledger import format_duration_short
+
+        dur_txt = format_duration_short(pt.duration_s) if pt.duration_s > 0 else "0秒"
+        day_tag = "（今日）" if pt.is_today else ""
+        return f"{pt.date}{day_tag}\n消耗精力：{pt.stamina}\n累计耗时：{dur_txt}\n运行次数：{pt.runs} 次"
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        pos = event.position()
+        hit = -1
+        for idx, rect in enumerate(self._bar_rects):
+            if rect.contains(pos):
+                hit = idx
+                break
+        if hit != self._hover_idx:
+            self._hover_idx = hit
+            if 0 <= hit < len(self._points):
+                self.setToolTip(self._format_point_tip(self._points[hit]))
+            else:
+                self.setToolTip("近 7 天每日消耗精力统计（悬停柱子查看当日耗时与运行次数）")
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._hover_idx != -1:
+            self._hover_idx = -1
+            self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(_AA)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        if T.is_liquid_glass():
+            paint_liquid_glass(p, r, radius=11.0, highlight=False, tint_alpha=114)
+        else:
+            p.setPen(_NOPEN)
+            p.setBrush(qc(T.NIGHT, 168))
+            p.drawRoundedRect(r, 6, 6)
+            paint_silver_frame(p, r, radius=6.0)
+
+        # 顶栏标题与近 7 天总计摘要
+        total_st = sum(int(getattr(pt, "stamina", 0)) for pt in self._points)
+        active_days = sum(1 for pt in self._points if getattr(pt, "stamina", 0) > 0 or getattr(pt, "runs", 0) > 0)
+        p.setFont(font("title", 7.4, spacing=1.8))
+        p.setPen(qc(T.SILVER))
+        p.drawText(QRectF(r.left() + 16, r.top() + 8, 130, 16), flags(A.AlignLeft, A.AlignVCenter), "WEEKLY STAMINA")
+        p.setFont(font("sans", 8.6, bold=True))
+        p.setPen(qc(T.GOLD_HI))
+        p.drawText(QRectF(r.left() + 132, r.top() + 8, 120, 16), flags(A.AlignLeft, A.AlignVCenter), "近 7 天精力柱状图")
+        p.setFont(font("mono", 8.4))
+        p.setPen(qc(T.MIST))
+        summary_txt = f"7日累计 {total_st} 精力 · 活跃 {active_days}/7 天"
+        p.drawText(QRectF(r.left() + 240, r.top() + 8, r.width() - 256, 16), flags(A.AlignRight, A.AlignVCenter), summary_txt)
+
+        plot = QRectF(r.left() + 18, r.top() + 34, r.width() - 36, r.height() - 58)
+        self._bar_rects = []
+        if not self._points or plot.width() <= 20 or plot.height() <= 16:
+            return
+
+        max_val = max(240, max(int(getattr(pt, "stamina", 0)) for pt in self._points))
+        # 240 自然精力上限参考虚线
+        ref_y = plot.bottom() - (240.0 / max_val) * (plot.height() - 12.0)
+        pen_dash = QPen(qc(T.GOLD_LO, 110), 1.0, Qt.PenStyle.DashLine)
+        p.setPen(pen_dash)
+        p.drawLine(QPointF(plot.left(), ref_y), QPointF(plot.right(), ref_y))
+        p.setFont(font("mono", 7.4))
+        p.setPen(qc(T.GOLD_LO, 175))
+        p.drawText(QRectF(plot.right() - 48, ref_y - 13, 48, 12), flags(A.AlignRight, A.AlignVCenter), "240上限")
+
+        # 底部基准线
+        p.setPen(QPen(qc(T.SILVER_LO, 80), 1.0))
+        p.drawLine(QPointF(plot.left(), plot.bottom()), QPointF(plot.right(), plot.bottom()))
+
+        n = len(self._points)
+        slot_w = plot.width() / max(1, n)
+        bar_w = max(14.0, min(38.0, slot_w * 0.46))
+        usable_h = max(10.0, plot.height() - 14.0)
+
+        for idx, pt in enumerate(self._points):
+            cx = plot.left() + slot_w * (idx + 0.5)
+            st = max(0, int(getattr(pt, "stamina", 0)))
+            hovered = idx == self._hover_idx
+            hit_rect = QRectF(plot.left() + slot_w * idx, plot.top() - 4, slot_w, plot.height() + 24)
+            self._bar_rects.append(hit_rect)
+
+            if hovered:
+                p.setPen(_NOPEN)
+                p.setBrush(qc(T.SILVER, 18))
+                p.drawRoundedRect(QRectF(cx - slot_w * 0.42, plot.top() - 2, slot_w * 0.84, plot.height() + 2), 5, 5)
+
+            bar_h = (st / max_val) * usable_h if st > 0 else 3.0
+            bar_h = max(3.0, bar_h)
+            bar_rect = QRectF(cx - bar_w / 2.0, plot.bottom() - bar_h, bar_w, bar_h)
+
+            if st > 0:
+                grad = QLinearGradient(bar_rect.topLeft(), bar_rect.bottomLeft())
+                if pt.is_today:
+                    grad.setColorAt(0.0, qc(T.GOLD_HI, 245 if hovered else 225))
+                    grad.setColorAt(1.0, qc(T.GOLD, 185 if hovered else 155))
+                else:
+                    grad.setColorAt(0.0, qc(T.JADE if hovered else T.AZURE, 220))
+                    grad.setColorAt(1.0, qc(T.ROYAL, 175))
+                p.setPen(QPen(qc(T.GOLD_HI if pt.is_today else T.SILVER, 150 if hovered else 80), 1.0))
+                p.setBrush(grad)
+                p.drawRoundedRect(bar_rect, 4.0, 4.0)
+            else:
+                p.setPen(_NOPEN)
+                p.setBrush(qc(T.SILVER_LO, 80 if hovered else 48))
+                p.drawRoundedRect(bar_rect, 1.5, 1.5)
+
+            # 柱顶数值
+            val_txt = str(st) if st > 0 else "·"
+            p.setFont(font("mono", 8.0, bold=(pt.is_today or hovered)))
+            p.setPen(qc(T.GOLD_HI if pt.is_today else (T.IVORY if st > 0 else T.MIST)))
+            p.drawText(QRectF(cx - slot_w * 0.48, bar_rect.top() - 16, slot_w * 0.96, 14), flags(A.AlignCenter), val_txt)
+
+            # 底部日期标签
+            lbl = "今日" if pt.is_today else str(getattr(pt, "label", ""))
+            p.setFont(font("sans", 8.1, bold=pt.is_today))
+            p.setPen(qc(T.GOLD_HI if pt.is_today else (T.IVORY if hovered else T.MIST)))
+            p.drawText(QRectF(cx - slot_w * 0.48, plot.bottom() + 4, slot_w * 0.96, 16), flags(A.AlignCenter), lbl)

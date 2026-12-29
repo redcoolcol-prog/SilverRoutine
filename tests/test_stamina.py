@@ -1112,8 +1112,8 @@ def test_all_stamina_categories_and_specs_metadata():
     assert len(stamina_targets_by_category("行装整顿")) == 8
     assert len(stamina_targets_by_category("手法积累")) == 6
     assert len(stamina_targets_by_category("潜质探索")) == 7
-    assert len(stamina_targets_by_category("重案回顾")) == 1
-    assert len(STAMINA_TARGETS) == 25
+    assert len(stamina_targets_by_category("重案回顾")) == 2
+    assert len(STAMINA_TARGETS) == 26
 
     wolf = resolve_stamina_target("狼王的狩猎")
     assert wolf.category == "行装整顿" and wolf.layout == "tall" and wolf.scroll_axis == "horizontal"
@@ -1127,6 +1127,22 @@ def test_all_stamina_categories_and_specs_metadata():
     assert boss.category == "重案回顾" and boss.single_cost == 60 and boss.allow_double is False
     assert boss.direct_stage_page is True and boss.has_weekly_limit is True
     assert boss.has_team_confirm is True and boss.has_intro_cg is True
+
+    boss2 = resolve_stamina_target("告别与焚毁")
+    assert boss2.category == "重案回顾" and boss2.single_cost == 60 and boss2.allow_double is False
+    assert boss2.direct_stage_page is True and boss2.has_weekly_limit is True
+    assert boss2.has_team_confirm is True and boss2.has_intro_cg is True
+    assert "不灭的淬火链剑" in boss2.desc
+    assert boss2.go_norm == (0.498, 0.776)
+
+    # 暗场蓝紫无限环奖励光团识别（兼容「告别与焚毁」坠入炉心等低亮度熔炉场景）
+    import cv2
+    from svhp.tasks.stamina import find_reward_glow
+    dark_arena = np.full((1080, 1920, 3), (30, 36, 52), dtype=np.uint8)  # 暗红橙炉心背景 V≈52
+    # 蓝紫白无限环光团（HSV H≈126, S≈32, V≈125 -> BGR 约 (125, 108, 114)）
+    cv2.ellipse(dark_arena, (510, 345), (95, 42), 0, 0, 360, (125, 108, 114), -1)
+    glow = find_reward_glow(dark_arena)
+    assert glow is not None and abs(glow[1] - 510) <= 25 and abs(glow[2] - 345) <= 25
 
 
 def test_cross_category_horizontal_drag_and_vertical_scroll():
@@ -1580,3 +1596,51 @@ def test_overworld_quest_mentioning_defeat_does_not_trigger_combat():
 
     assert is_in_combat(img, _RealBossOcr()) is True
     assert _inspect_combat_frame(img, _RealBossOcr()) == (True, None)
+
+
+def test_claim_reward_retries_swallowed_confirm_click_before_result_timeout():
+    """回归：领奖确认点击被吞导致仍停在领奖倍率弹窗时，自动补点右侧「领取奖励」并成功进入结算页。"""
+    from svhp.tasks.stamina import _claim_and_step_next
+
+    class _SwallowConfirmOcr:
+        def __init__(self) -> None:
+            self.stage = "popup"
+
+        def read(self, _img, *, roi=None):
+            if self.stage == "popup":
+                if roi == ROI_POPUP_BODY:
+                    return [_box("消耗精力获取奖励", 960, 480)]
+                if roi == ROI_POPUP_CONFIRM:
+                    return [_box("领取奖励", 1180, 760)]
+                if roi == ROI_POPUP_STAMINA:
+                    return [_box("30/240", 1740, 60)]
+            elif self.stage == "result":
+                if roi == ROI_RESULT_TITLE:
+                    return [_box("历练成功", 960, 240)]
+                if roi == ROI_RESULT_BTNS:
+                    return [_box("退出历练", 706, 988), _box("再来一次", 1210, 988)]
+            return []
+
+    ocr = _SwallowConfirmOcr()
+
+    class _SwallowOnceInput(DryRunInput):
+        def __init__(self) -> None:
+            super().__init__()
+            self.confirm_clicks = 0
+
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if ocr.stage == "popup" and x > 1000 and y > 700:
+                self.confirm_clicks += 1
+                if self.confirm_clicks >= 2:
+                    ocr.stage = "result"
+            elif ocr.stage == "result" and x < 900 and y > 900:
+                ocr.stage = "exited"
+
+    inp = _SwallowOnceInput()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    cont, spent, remain = _claim_and_step_next(ctx, fallback_stamina=30, rounds_done=1)
+    assert cont is False and spent == 30 and remain == 0
+    assert inp.confirm_clicks == 2
+    assert ocr.stage == "exited"

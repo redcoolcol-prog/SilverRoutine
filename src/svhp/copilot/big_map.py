@@ -110,7 +110,6 @@ def create_big_map_window(
         QLineEdit,
         QListWidget,
         QListWidgetItem,
-        QMessageBox,
         QPlainTextEdit,
         QProgressBar,
         QPushButton,
@@ -161,11 +160,16 @@ def create_big_map_window(
         "chest_sky": QColor(182, 234, 255),
     }
 
-    def _load_image_as_qimage(path: Path) -> QImage | None:
+    def _load_image_as_qimage(path: Path, *, keep_alpha: bool = False) -> QImage | None:
         try:
             from PIL import Image
 
             with Image.open(path) as im:
+                if keep_alpha:
+                    rgba = im.convert("RGBA")
+                    arr = np.ascontiguousarray(np.array(rgba))
+                    hh, ww = arr.shape[:2]
+                    return QImage(arr.data, ww, hh, ww * 4, QImage.Format.Format_RGBA8888).copy()
                 rgb = im.convert("RGB")
                 arr = np.ascontiguousarray(np.array(rgb))
             hh, ww = arr.shape[:2]
@@ -224,6 +228,10 @@ def create_big_map_window(
                                 pm = icon_pm
                     else:
                         raw = QPixmap(str(path))
+                        if raw.isNull():
+                            qi = _load_image_as_qimage(path, keep_alpha=True)
+                            if qi is not None and not qi.isNull():
+                                raw = QPixmap.fromImage(qi)
                         if not raw.isNull():
                             pm = raw.scaled(
                                 size,
@@ -1727,7 +1735,14 @@ def create_big_map_window(
             self.btn_floor_return.setVisible(True)
             self._switch_floor(sc, sc.floors[0], 0)
 
-        def _switch_floor(self, scene: IndoorScene, floor: IndoorFloor, btn_idx: int) -> None:
+        def _switch_floor(
+            self,
+            scene: IndoorScene,
+            floor: IndoorFloor,
+            btn_idx: int,
+            *,
+            emit_callback: bool = True,
+        ) -> None:
             self._current_scene = scene
             self._current_floor = floor
             for i, b in enumerate(self._floor_buttons):
@@ -1735,8 +1750,59 @@ def create_big_map_window(
             self.canvas.set_indoor_floor(scene, floor)
             rem = self._floor_remaining_count(scene.id, floor.id)
             self.lbl_status.setText(f"室内 · {scene.name} · {floor.label}（余 {rem} 点 · 底图按需懒加载）")
-            if self._sync_indoor_overlay and on_indoor_view_changed is not None:
+            if emit_callback and self._sync_indoor_overlay and on_indoor_view_changed is not None:
                 on_indoor_view_changed(scene, floor)
+
+        def sync_indoor_view(self, scene: IndoorScene | None, floor: IndoorFloor | None) -> None:
+            """外部单向同步室内场景/楼层（如全局热键切层或连贯清图自动切层），不反向触发回调。"""
+            if scene is None or floor is None:
+                self.combo_scene.blockSignals(True)
+                self.combo_scene.setCurrentIndex(0)
+                self.combo_scene.blockSignals(False)
+                while self.floor_bar_lay.count():
+                    item = self.floor_bar_lay.takeAt(0)
+                    if item.widget() is not None:
+                        item.widget().deleteLater()
+                self._floor_buttons.clear()
+                self._current_scene = None
+                self._current_floor = None
+                self.floor_bar.setVisible(False)
+                self.btn_floor_return.setVisible(False)
+                self.canvas.set_indoor_floor(None, None)
+                self.lbl_status.setText(self._surface_status_text())
+                return
+
+            sc_idx = self.combo_scene.findData(scene.id)
+            if sc_idx < 0:
+                return
+            if self._current_scene is None or self._current_scene.id != scene.id:
+                self.combo_scene.blockSignals(True)
+                self.combo_scene.setCurrentIndex(sc_idx)
+                self.combo_scene.blockSignals(False)
+                while self.floor_bar_lay.count():
+                    item = self.floor_bar_lay.takeAt(0)
+                    if item.widget() is not None:
+                        item.widget().deleteLater()
+                self._floor_buttons.clear()
+                self._current_scene = scene
+                self.floor_bar_lay.addWidget(QLabel(f"当前场景：{scene.name}"))
+                for idx, fl in enumerate(scene.floors):
+                    rem = self._floor_remaining_count(scene.id, fl.id)
+                    btn = QPushButton(f"{fl.label} ({rem})" if rem > 0 else f"{fl.label} ✓")
+                    btn.setCheckable(True)
+                    btn.clicked.connect(lambda _c=False, sc=scene, flr=fl, b_idx=idx: self._switch_floor(sc, flr, b_idx))
+                    self.floor_bar_lay.addWidget(btn)
+                    self._floor_buttons.append(btn)
+                cb_sync_in = QCheckBox("小雷达同步室内")
+                cb_sync_in.setChecked(self._sync_indoor_overlay)
+                cb_sync_in.setToolTip("开启后，穿透小雷达圆盘将同步显示当前室内楼层底图与点位")
+                cb_sync_in.toggled.connect(self._on_sync_indoor_overlay_toggled)
+                self.floor_bar_lay.addStretch(1)
+                self.floor_bar_lay.addWidget(cb_sync_in)
+                self.floor_bar.setVisible(True)
+                self.btn_floor_return.setVisible(True)
+            f_idx = next((i for i, fl in enumerate(scene.floors) if fl.id == floor.id), 0)
+            self._switch_floor(scene, scene.floors[f_idx], f_idx, emit_callback=False)
 
         def _on_hide_indoor_toggled(self, checked: bool) -> None:
             self._apply_filter()
@@ -2508,12 +2574,14 @@ def create_big_map_window(
 
         def batch_collect_filtered(self, *, confirm: bool = True) -> int:
             """将当前筛选下未收集点位批量标为已收集；confirm=True 时弹出二次确认防呆框。"""
+            from svhp.gui.dialogs import show_confirm, show_info
+
             targets = self.get_filtered_uncollected_markers()
             count = len(targets)
             if count == 0:
                 self.lbl_status.setText("当前筛选条件下没有未收集点位，无需批量标记")
                 if confirm:
-                    QMessageBox.information(
+                    show_info(
                         self,
                         "无需操作",
                         "当前筛选条件下没有未收集的点位，无需批量标记。",
@@ -2521,20 +2589,18 @@ def create_big_map_window(
                 return 0
             scope = self.describe_current_filter_scope()
             if confirm:
-                box = QMessageBox(self)
-                box.setIcon(QMessageBox.Icon.Question)
-                box.setWindowTitle("确认批量标为已收集")
-                box.setText(
+                if not show_confirm(
+                    self,
+                    "确认批量标为已收集",
                     f"筛选范围：{scope}\n"
                     f"将被标记为已收集的未收集点位：共 {count} 个\n\n"
                     "此前已收集的点位不受影响，且支持随时点击「撤销上次批量」整批还原。\n"
-                    "确定继续吗？"
-                )
-                btn_ok = box.addButton(f"确认标记 ({count})", QMessageBox.ButtonRole.AcceptRole)
-                btn_cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
-                box.setDefaultButton(btn_cancel)
-                box.exec()
-                if box.clickedButton() != btn_ok:
+                    "确定继续吗？",
+                    ok_text=f"确认标记 ({count})",
+                    cancel_text="取 消",
+                    tone="question",
+                    default_cancel=True,
+                ):
                     return 0
             ids = [m.id for m in targets]
             if on_batch_collect is not None:
@@ -2571,19 +2637,22 @@ def create_big_map_window(
             )
             if not chosen:
                 return
-            box = QMessageBox(self)
-            box.setWindowTitle("选择导入模式")
-            box.setText("请选择导入进度的方式：")
-            btn_merge = box.addButton("合并现有进度（推荐）", QMessageBox.ButtonRole.AcceptRole)
-            btn_replace = box.addButton("覆盖替换", QMessageBox.ButtonRole.DestructiveRole)
-            box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
-            box.exec()
-            clicked = box.clickedButton()
-            if clicked == btn_merge:
-                mode = "merge"
-            elif clicked == btn_replace:
-                mode = "replace"
-            else:
+            from svhp.gui.dialogs import show_choice, show_info, show_warning
+
+            mode = show_choice(
+                self,
+                "选择导入模式",
+                "请选择导入进度的方式：",
+                choices=(
+                    ("cancel", "取 消", False),
+                    ("replace", "覆盖替换", False),
+                    ("merge", "合并现有进度（推荐）", True),
+                ),
+                tone="question",
+                default_key="merge",
+                cancel_key="cancel",
+            )
+            if mode not in ("merge", "replace"):
                 return
             try:
                 res = on_import_progress(Path(chosen), mode)
@@ -2591,30 +2660,35 @@ def create_big_map_window(
                     added, total, notes_cnt = int(res[0]), int(res[1]), int(res[2])
                 else:
                     added, total, notes_cnt = int(res[0]), int(res[1]), 0
-                QMessageBox.information(
+                show_info(
                     self,
                     "导入完成",
                     _format_import_result_message(mode, added, total, notes_cnt),
                 )
             except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, "导入失败", f"读取进度文件失败：{exc}")
+                show_warning(self, "导入失败", f"读取进度文件失败：{exc}")
 
         def _handle_export_progress(self) -> None:
             if on_export_progress is None:
                 return
-            box = QMessageBox(self)
-            box.setWindowTitle("选择导出格式")
-            box.setText("请选择要导出的进度 JSON 格式：")
-            btn_svhp = box.addButton("SVHP 完整备份（含跳过/备注）", QMessageBox.ButtonRole.AcceptRole)
-            btn_flat = box.addButton("网页兼容扁平字典 {id: bool}", QMessageBox.ButtonRole.ActionRole)
-            box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
-            box.exec()
-            clicked = box.clickedButton()
-            if clicked == btn_svhp:
-                fmt = "svhp"
+            from svhp.gui.dialogs import show_choice, show_info, show_warning
+
+            fmt = show_choice(
+                self,
+                "选择导出格式",
+                "请选择要导出的进度 JSON 格式：",
+                choices=(
+                    ("cancel", "取 消", False),
+                    ("flat", "网页兼容扁平字典 {id: bool}", False),
+                    ("svhp", "SVHP 完整备份（含跳过/备注）", True),
+                ),
+                tone="question",
+                default_key="svhp",
+                cancel_key="cancel",
+            )
+            if fmt == "svhp":
                 default_name = "radar_progress_backup.json"
-            elif clicked == btn_flat:
-                fmt = "flat"
+            elif fmt == "flat":
                 default_name = "radar_progress_web_compat.json"
             else:
                 return
@@ -2628,9 +2702,9 @@ def create_big_map_window(
                 return
             try:
                 on_export_progress(Path(chosen), fmt)
-                QMessageBox.information(self, "导出完成", f"已导出至：{chosen}")
+                show_info(self, "导出完成", f"已导出至：{chosen}")
             except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, "导出失败", f"导出进度失败：{exc}")
+                show_warning(self, "导出失败", f"导出进度失败：{exc}")
 
         def keyPressEvent(self, event) -> None:  # noqa: N802
             if event.key() == Qt.Key.Key_Escape:

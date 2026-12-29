@@ -108,11 +108,15 @@ class MapRadarController(QObject):
         prefs = load_map_radar_prefs(self._prefs_path)
         self._external_map_dir: str = prefs.external_map_dir
         self._radar_dock_xy: tuple[int, int] | None = prefs.radar_dock_xy
+        self._radar_dock_offset_xy: tuple[int, int] | None = prefs.radar_dock_offset_xy
         self._radar_force_reposition: bool = True
         self._radar_opacity: float = prefs.radar_opacity
         self._radar_view_radius_px: float = prefs.radar_view_radius_px
         self._radar_fps_tier: str = prefs.radar_fps_tier
         self._radar_hotkeys: HotkeyMap = HotkeyMap.from_dict(prefs.radar_hotkeys)
+        self._continuous_clear: bool = bool(prefs.continuous_clear)
+        self._follow_game_window: bool = bool(prefs.follow_game_window)
+        self._last_game_geom: tuple[tuple[int, int], tuple[int, int], float] | None = None
         self._hotkey_capturing: bool = False
 
         self._bridge = _RadarBridge(self)
@@ -182,6 +186,18 @@ class MapRadarController(QObject):
         return self._radar_hotkeys
 
     @property
+    def continuous_clear(self) -> bool:
+        return self._continuous_clear
+
+    @property
+    def follow_game_window(self) -> bool:
+        return self._follow_game_window
+
+    @property
+    def indoor_view(self):
+        return (self._radar_indoor_scene, self._radar_indoor_floor)
+
+    @property
     def is_hotkey_timer_active(self) -> bool:
         return self._radar_hk_timer.isActive()
 
@@ -189,10 +205,13 @@ class MapRadarController(QObject):
         return MapRadarPrefs(
             external_map_dir=self._external_map_dir,
             radar_dock_xy=self._radar_dock_xy,
+            radar_dock_offset_xy=self._radar_dock_offset_xy,
             radar_opacity=self._radar_opacity,
             radar_view_radius_px=self._radar_view_radius_px,
             radar_fps_tier=self._radar_fps_tier,
             radar_hotkeys=self._radar_hotkeys.to_dict(),
+            continuous_clear=self._continuous_clear,
+            follow_game_window=self._follow_game_window,
         )
 
     def _save_prefs(self) -> None:
@@ -223,6 +242,8 @@ class MapRadarController(QObject):
         view_radius_px: float | None = None,
         fps_tier: str | None = None,
         reset_dock: bool = False,
+        continuous_clear: bool | None = None,
+        follow_game_window: bool | None = None,
     ) -> None:
         if opacity is not None:
             self._radar_opacity = round(max(0.45, min(1.0, float(opacity))), 2)
@@ -230,12 +251,20 @@ class MapRadarController(QObject):
             self._radar_view_radius_px = max(180.0, min(640.0, float(view_radius_px)))
         if fps_tier is not None and str(fps_tier) in RADAR_FPS_TIERS:
             self._radar_fps_tier = str(fps_tier)
+        if continuous_clear is not None:
+            self._continuous_clear = bool(continuous_clear)
+        if follow_game_window is not None:
+            self._follow_game_window = bool(follow_game_window)
+            self._radar_force_reposition = True
         if reset_dock:
             self._radar_dock_xy = None
+            self._radar_dock_offset_xy = None
             self._radar_force_reposition = True
         if self._radar_overlay is not None:
             self._radar_overlay.set_overlay_opacity(self._radar_opacity)
             self._radar_overlay.set_view_radius_px(self._radar_view_radius_px)
+            self._radar_overlay.set_continuous_clear(self._continuous_clear)
+            self._radar_overlay.set_follow_game_window(self._follow_game_window)
         self._radar_last_render_key = None
         self._save_prefs()
         self._notify_ui()
@@ -265,7 +294,7 @@ class MapRadarController(QObject):
         self._sync_hotkey_labels_everywhere()
         self._save_prefs()
         self._notify_ui()
-        self._log("已将雷达快捷键全部恢复默认（F9 / F10 / Ctrl+F10 / F11 / F12）。")
+        self._log("已将雷达快捷键全部恢复默认（F9 / F10 / Shift+F10 / Ctrl+F10 / F11 / F12 / Alt+PgUp / Alt+PgDn）。")
 
     def hotkey_display_dict(self) -> dict[str, str]:
         return {k: self._radar_hotkeys.get(k).display_text() for k, _, _ in HOTKEY_SLOTS}
@@ -427,6 +456,16 @@ class MapRadarController(QObject):
             self.open_offline_map_in_browser()
         elif action == "toggle_indoor":
             self._on_radar_hide_indoor_changed(not self._radar_hide_indoor)
+        elif action == "toggle_continuous":
+            self.update_display_settings(continuous_clear=not self._continuous_clear)
+            self._log(f"连贯清图模式已{'开启' if self._continuous_clear else '关闭'}。")
+        elif action == "toggle_follow":
+            self.update_display_settings(follow_game_window=not self._follow_game_window)
+            self._log(f"小雷达吸附跟随游戏窗口已{'开启' if self._follow_game_window else '关闭'}。")
+        elif action == "floor_up":
+            self.step_indoor_floor(-1)
+        elif action == "floor_down":
+            self.step_indoor_floor(+1)
         elif action == "reset_dock":
             self._on_radar_overlay_settings_changed({"reset_dock": True})
 
@@ -461,17 +500,96 @@ class MapRadarController(QObject):
 
     def _on_radar_dock_moved(self, x: int, y: int) -> None:
         self._radar_dock_xy = (int(x), int(y))
+        if self._last_game_geom is not None:
+            origin, _size, dpr = self._last_game_geom
+            scale = max(0.5, float(dpr))
+            ox = int(round(origin[0] / scale))
+            oy = int(round(origin[1] / scale))
+            self._radar_dock_offset_xy = (int(x) - ox, int(y) - oy)
         self._radar_last_render_key = None
         self._save_prefs()
 
-    def _on_radar_indoor_view_changed(self, scene, floor) -> None:
+    def _apply_indoor_view(self, scene, floor, *, sync_bigmap: bool = True, toast: bool = False) -> None:
         self._radar_indoor_scene = scene
         self._radar_indoor_floor = floor
         self._radar_last_render_key = None
         if self._radar_overlay is not None:
             self._radar_overlay.set_indoor_view(scene, floor)
+            if toast:
+                if scene is not None and floor is not None:
+                    self._radar_overlay.show_collect_toast(f"{scene.name}·{floor.label}", prefix="🏢 切层")
+                else:
+                    self._radar_overlay.show_collect_toast("地表大世界", prefix="🗺 返回")
+        if sync_bigmap and self._radar_bigmap is not None and hasattr(self._radar_bigmap, "sync_indoor_view"):
+            self._radar_bigmap.sync_indoor_view(scene, floor)
+
+    def _on_radar_indoor_view_changed(self, scene, floor) -> None:
+        self._apply_indoor_view(scene, floor, sync_bigmap=False, toast=False)
         if scene is not None and floor is not None:
             self._log(f"小雷达已同步室内视图：{scene.name} · {floor.label}")
+
+    def step_indoor_floor(self, delta: int) -> tuple[bool, str]:
+        """快捷键室内切层：室内模式按 delta 切层（越界返回地表），地表模式自动切入附近或目标所在室内场景。"""
+        scenes = self._radar_meta.indoor_scenes
+        if not scenes:
+            msg = "当前地图包无室内/地下楼层数据。"
+            self._log(msg)
+            return False, msg
+
+        step = -1 if int(delta) < 0 else 1
+        cur_scene = self._radar_indoor_scene
+        cur_floor = self._radar_indoor_floor
+
+        if cur_scene is not None and cur_floor is not None and cur_scene.floors:
+            fl_ids = [fl.id for fl in cur_scene.floors]
+            cur_idx = fl_ids.index(cur_floor.id) if cur_floor.id in fl_ids else 0
+            nxt_idx = cur_idx + step
+            if 0 <= nxt_idx < len(cur_scene.floors):
+                nxt_floor = cur_scene.floors[nxt_idx]
+                self._apply_indoor_view(cur_scene, nxt_floor, sync_bigmap=True, toast=True)
+                msg = f"室内切层：{cur_scene.name} · {nxt_floor.label}"
+                self._log(msg)
+                return True, msg
+            # 切出楼层边界 -> 平滑返回地表大世界
+            self._apply_indoor_view(None, None, sync_bigmap=True, toast=True)
+            msg = f"已从「{cur_scene.name}」返回地表视图"
+            self._log(msg)
+            return True, msg
+
+        # 当前在地表：1) 优先按玩家坐标寻找附近 220px 内有未收集点的室内入口
+        chosen_scene = None
+        chosen_floor = None
+        if self._radar_last_pose is not None:
+            hit = pick_nearby_indoor_entry(
+                self._radar_last_pose,
+                scenes,
+                self._radar_markers,
+                self._radar_progress.collected,
+                skipped_ids=self._radar_progress.skipped,
+                threshold_px=220.0,
+            )
+            if hit is not None and hit[0].floors:
+                chosen_scene = hit[0]
+                chosen_floor = chosen_scene.floors[-1] if step < 0 else chosen_scene.floors[0]
+
+        # 2) 若附近无入口，但当前追踪目标属于某室内场景，则直达该目标所在楼层
+        if chosen_scene is None and self._radar_target_id:
+            tm = next((x for x in self._radar_markers if x.id == self._radar_target_id), None)
+            if tm is not None and tm.indoor_scene_id:
+                sc = next((s for s in scenes if s.id == tm.indoor_scene_id and s.floors), None)
+                if sc is not None:
+                    chosen_scene = sc
+                    chosen_floor = next((f for f in sc.floors if f.id == tm.indoor_floor_id), sc.floors[0])
+
+        if chosen_scene is None or chosen_floor is None:
+            msg = "附近未检测到室内/下水道入口（靠近入口或先在 F9 锁定室内点位后按切层键即可切入）。"
+            self._log(msg)
+            return False, msg
+
+        self._apply_indoor_view(chosen_scene, chosen_floor, sync_bigmap=True, toast=True)
+        msg = f"已切入室内视图：{chosen_scene.name} · {chosen_floor.label}"
+        self._log(msg)
+        return True, msg
 
     def _on_radar_hide_indoor_changed(self, hide: bool) -> None:
         self._radar_hide_indoor = bool(hide)
@@ -548,6 +666,44 @@ class MapRadarController(QObject):
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         self._log(f"已导出进度（{fmt}）：{path}")
 
+    def _pick_next_indoor_target(self, marker_id: str):
+        """室内连贯清图：优先同层最近未收集点，本层清完自动跳同一场景下一未收集楼层。"""
+        scene = self._radar_indoor_scene
+        floor = self._radar_indoor_floor
+        if scene is None or floor is None:
+            return None, None
+        cur_m = next((m for m in self._radar_markers if m.id == marker_id), None)
+        ref_xy = cur_m.indoor_xy if (cur_m is not None and cur_m.indoor_xy is not None) else (0.0, 0.0)
+        same_floor = [
+            m for m in self._radar_markers
+            if m.indoor_scene_id == scene.id
+            and m.indoor_floor_id == floor.id
+            and m.id != marker_id
+            and m.id not in self._radar_progress.collected
+            and m.id not in self._radar_progress.skipped
+        ]
+        if same_floor:
+            same_floor.sort(
+                key=lambda m: math.hypot(
+                    (m.indoor_xy[0] if m.indoor_xy else m.x) - ref_xy[0],
+                    (m.indoor_xy[1] if m.indoor_xy else m.y) - ref_xy[1],
+                )
+            )
+            return same_floor[0], floor
+        for fl in scene.floors:
+            if fl.id == floor.id:
+                continue
+            other = [
+                m for m in self._radar_markers
+                if m.indoor_scene_id == scene.id
+                and m.indoor_floor_id == fl.id
+                and m.id not in self._radar_progress.collected
+                and m.id not in self._radar_progress.skipped
+            ]
+            if other:
+                return other[0], fl
+        return None, None
+
     def _advance_target_after_collect(
         self,
         marker_id: str,
@@ -555,15 +711,43 @@ class MapRadarController(QObject):
         force_advance: bool = False,
         action_label: str = "已完成",
     ) -> None:
+        if not self._continuous_clear and not force_advance:
+            if marker_id and marker_id == self._radar_target_id:
+                self._radar_target_id = None
+            return
         in_active_route = bool(self._radar_active_route is not None and marker_id in self._radar_active_route.stop_ids)
         target_missing_or_done = (
             not self._radar_target_id
             or self._radar_target_id in self._radar_progress.collected
             or self._radar_target_id in self._radar_progress.skipped
         )
-        should_advance = force_advance or (marker_id == self._radar_target_id) or target_missing_or_done or in_active_route
+        should_advance = (
+            force_advance
+            or self._continuous_clear
+            or (marker_id == self._radar_target_id)
+            or target_missing_or_done
+            or in_active_route
+        )
         if not should_advance:
             return
+
+        # 室内视图连贯清图：先扫空同层，本层清完自动切下一未收集楼层
+        if self._radar_indoor_scene is not None and self._radar_indoor_floor is not None:
+            nxt_in, nxt_fl = self._pick_next_indoor_target(marker_id)
+            if nxt_in is not None:
+                self._radar_target_id = nxt_in.id
+                if nxt_fl is not None and nxt_fl.id != self._radar_indoor_floor.id:
+                    self._apply_indoor_view(self._radar_indoor_scene, nxt_fl, sync_bigmap=True, toast=False)
+                    self._log(f"{action_label}，本层已清空，自动切至「{nxt_fl.label}」追踪：{nxt_in.name}")
+                else:
+                    self._log(f"{action_label}，连贯追踪同层下一站：{nxt_in.name}")
+                if self._radar_overlay is not None:
+                    self._radar_overlay.show_collect_toast(f"{nxt_in.name}", prefix="➜ 下一站")
+                return
+            self._radar_target_id = None
+            self._log(f"室内场景「{self._radar_indoor_scene.name}」当前楼层点位已全部清空！")
+            return
+
         sync_cats = self._radar_enabled_cats if self._radar_sync_filter else None
         sync_items = self._radar_enabled_item_ids if self._radar_sync_filter else None
         nxt = pick_next_target_after_collect(
@@ -580,7 +764,9 @@ class MapRadarController(QObject):
         if nxt is not None:
             self._radar_target_id = nxt.id
             src = "路线下一站" if self._radar_active_route is not None else "最近下一站"
-            self._log(f"{action_label}，自动追踪{src}：{nxt.name}")
+            self._log(f"{action_label}，连贯追踪{src}：{nxt.name}")
+            if self._radar_overlay is not None:
+                self._radar_overlay.show_collect_toast(nxt.name, prefix="➜ 下一站")
         elif marker_id == self._radar_target_id:
             self._radar_target_id = None
             if self._radar_active_route is not None:
@@ -1062,6 +1248,8 @@ class MapRadarController(QObject):
             )
         self._radar_overlay.set_overlay_opacity(self._radar_opacity)
         self._radar_overlay.set_view_radius_px(self._radar_view_radius_px)
+        self._radar_overlay.set_continuous_clear(self._continuous_clear)
+        self._radar_overlay.set_follow_game_window(self._follow_game_window)
         self._sync_hotkey_labels_everywhere()
         self._radar_overlay.set_world_map(world_bgr)
         self._radar_overlay.set_markers(self._radar_markers)
@@ -1175,6 +1363,10 @@ class MapRadarController(QObject):
         if not self._radar_overlay.is_dragging:
             screen = self._radar_overlay.screen() or QGuiApplication.primaryScreen()
             dpr = float(screen.devicePixelRatio()) if screen is not None else 1.0
+            prev_game_geom = self._last_game_geom
+            cur_game_geom = (tuple(origin), tuple(size), round(dpr, 3))
+            game_window_changed = prev_game_geom != cur_game_geom
+            self._last_game_geom = cur_game_geom
             srect = None
             if screen is not None:
                 ag = screen.availableGeometry()
@@ -1186,6 +1378,8 @@ class MapRadarController(QObject):
                 dpr=dpr,
                 screen_rect=srect,
                 custom_origin_xy=self._radar_dock_xy,
+                follow_game_window=self._follow_game_window,
+                relative_offset_xy=self._radar_dock_offset_xy,
             )
             if not dec.compact:
                 if not self._radar_overlay.clickthrough:
@@ -1197,7 +1391,12 @@ class MapRadarController(QObject):
                     if y + h > max_h:
                         y = max(srect[1] + 4, max_h - h)
                         h = min(h, max_h - y)
-            if self._radar_force_reposition or not self._radar_overlay.isVisible():
+            should_reposition = (
+                self._radar_force_reposition
+                or not self._radar_overlay.isVisible()
+                or (self._follow_game_window and game_window_changed)
+            )
+            if should_reposition:
                 self._radar_force_reposition = False
                 if (self._radar_overlay.x(), self._radar_overlay.y(), self._radar_overlay.width(), self._radar_overlay.height()) != (x, y, w, h):
                     self._radar_overlay.setGeometry(x, y, w, h)
@@ -1286,7 +1485,7 @@ class MapRadarController(QObject):
 
         if not self.is_radar_running() or self._radar_overlay is None:
             return
-        for slot in ("undo", "skip", "mark", "clickthrough", "overlay_mode"):
+        for slot in ("undo", "skip", "mark", "clickthrough", "overlay_mode", "floor_up", "floor_down"):
             down = hk.get(slot).is_pressed(is_vk_pressed)
             was = self._radar_hk_prev.get(slot, False)
             self._radar_hk_prev[slot] = down
@@ -1320,8 +1519,7 @@ class MapRadarController(QObject):
             elif slot == "clickthrough":
                 nxt = not self._radar_overlay.clickthrough
                 if nxt:
-                    self._radar_dock_xy = (int(self._radar_overlay.x()), int(self._radar_overlay.y()))
-                    self._save_prefs()
+                    self._on_radar_dock_moved(int(self._radar_overlay.x()), int(self._radar_overlay.y()))
                 self._radar_overlay.set_clickthrough(nxt)
                 self._radar_last_render_key = None
                 self._log(f"雷达浮窗已切换为：{'鼠标穿透（位置已锁定）' if nxt else '可交互（点选/滚轮缩放/快捷条/拖动）'}")
@@ -1329,6 +1527,10 @@ class MapRadarController(QObject):
                 mode = self._radar_overlay.cycle_mode()
                 self._radar_last_render_key = None
                 self._log(f"雷达浮窗三态：{mode}")
+            elif slot == "floor_up":
+                self.step_indoor_floor(-1)
+            elif slot == "floor_down":
+                self.step_indoor_floor(+1)
 
     def shutdown(self) -> None:
         """安全停止后台追踪线程、热键定时器并关闭浮窗与大地图窗口。"""

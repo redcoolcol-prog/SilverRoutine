@@ -178,6 +178,12 @@ _SPECS: tuple[ErrorSpec, ...] = (
         "地图进度文件导入或导出失败",
         "请检查 JSON 文件编码（推荐 UTF-8）是否完整，以及目标保存目录是否具有写入权限。",
     ),
+    ErrorSpec(
+        "SR-5005",
+        "城中玩法",
+        "希尔伯特旅馆识别或运行异常",
+        "请确认已进入希尔伯特旅馆或大世界主界面、画面为 16:9 无遮挡，并优先在游戏内开启官方简化模式。",
+    ),
     # SR-9xxx：通用状态与未预期异常
     ErrorSpec(
         "SR-9001",
@@ -296,6 +302,8 @@ def classify_error(
         return ERROR_CATALOG["SR-5003"]
     if any(w in raw_text for w in ("进度文件", "导入进度", "导出进度")):
         return ERROR_CATALOG["SR-5004"]
+    if any(w in raw_text for w in ("希尔伯特", "旅馆", "礼宾卡", "催化剂", "退房离店")):
+        return ERROR_CATALOG["SR-5005"]
 
     # 4. 上下文兜底（step_id / task_id）
     ctx_key = step_low or task_low
@@ -310,6 +318,7 @@ def classify_error(
         "coffee": "SR-5001",
         "redvine": "SR-5002",
         "map_radar": "SR-5003",
+        "hilbert": "SR-5005",
     }
     if ctx_key in ctx_map:
         return ERROR_CATALOG[ctx_map[ctx_key]]

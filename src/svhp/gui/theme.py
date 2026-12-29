@@ -155,6 +155,34 @@ def stylesheet(*, liquid_glass: bool | None = None) -> str:
     return f"""
     QWidget {{ color: {IVORY}; font-family: "{family('sans')}"; font-size: 9.5pt; }}
     QToolTip {{ background: {NIGHT}; color: {GOLD_HI}; border: 1px solid {ctrl_border}; padding: 5px 9px; font-size: 9pt; }}
+    QMenu {{
+        background-color: {NAVY};
+        color: {IVORY};
+        border: 1px solid {GOLD};
+        border-radius: 6px;
+        padding: 6px 4px;
+        font-family: "{family('sans')}";
+        font-size: 9.5pt;
+    }}
+    QMenu::item {{
+        background-color: transparent;
+        color: {IVORY};
+        padding: 7px 24px 7px 14px;
+        margin: 1px 4px;
+        border-radius: 4px;
+    }}
+    QMenu::item:selected {{
+        background-color: {ROYAL};
+        color: {GOLD_HI};
+    }}
+    QMenu::item:disabled {{
+        color: {MIST};
+    }}
+    QMenu::separator {{
+        height: 1px;
+        background: rgba(201, 169, 97, 85);
+        margin: 5px 10px;
+    }}
     QPlainTextEdit {{
         background: {log_bg}; border: none; color: {IVORY};
         font-family: "{family('mono')}"; font-size: 9pt; selection-background-color: {ROYAL};
@@ -167,9 +195,17 @@ def stylesheet(*, liquid_glass: bool | None = None) -> str:
     QLabel#caption {{ color: {MIST}; font-size: 9pt; }}
     QLabel#link {{ color: {GOLD}; font-size: 9pt; }}
     QLabel#link:hover {{ color: {GOLD_HI}; }}
-    QMessageBox {{ background: {NIGHT}; }}
-    QMessageBox QPushButton {{
-        background: {NAVY}; color: {GOLD_HI}; border: 1px solid {GOLD}; border-radius: 4px; padding: 5px 18px; min-width: 68px;
+    QDialog, QInputDialog, QMessageBox {{ background: {NIGHT}; color: {IVORY}; }}
+    QDialog QLabel, QInputDialog QLabel, QMessageBox QLabel {{ color: {IVORY}; background: transparent; }}
+    QDialogButtonBox QPushButton, QMessageBox QPushButton, QInputDialog QPushButton {{
+        background: {NAVY}; color: {GOLD_HI}; border: 1px solid {GOLD}; border-radius: 4px;
+        padding: 5px 18px; min-width: 72px;
+    }}
+    QDialogButtonBox QPushButton:hover, QMessageBox QPushButton:hover, QInputDialog QPushButton:hover {{
+        background: {ROYAL}; color: {IVORY}; border-color: {GOLD_HI};
+    }}
+    QDialogButtonBox QPushButton:pressed, QMessageBox QPushButton:pressed, QInputDialog QPushButton:pressed {{
+        background: {GOLD_LO}; color: {IVORY};
     }}
     QCheckBox {{
         color: {IVORY}; spacing: 8px; background: transparent; font-size: 9.2pt;

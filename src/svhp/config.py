@@ -52,6 +52,16 @@ GITHUB_REPO = "redcoolcol-prog/SilverRoutine"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_URL = f"{GITHUB_REPO_URL}/releases"
 ERROR_CODES_DOC_URL = f"{GITHUB_REPO_URL}/blob/main/docs/ERROR_CODES.md"
+# 国内直连 GitHub 失败时的 0 元只读静态清单兜底源（仅包含版本号、官方 Release 链接与可选镜像模板，不上传任何隐私）
+UPDATE_CHANNEL_BRANCH = "release-channel"
+UPDATE_CHANNEL_CDN_TEMPLATE = f"https://cdn.jsdelivr.net/gh/{GITHUB_REPO}@{UPDATE_CHANNEL_BRANCH}/{{filename}}"
+UPDATE_MIRROR_VERSION_URLS: tuple[str, ...] = (
+    f"https://cdn.jsdelivr.net/gh/{GITHUB_REPO}@{UPDATE_CHANNEL_BRANCH}/version.json",
+    f"https://cdn.jsdelivr.net/gh/{GITHUB_REPO}@main/site/version.json",
+)
+# 更新清单 Ed25519 离线验签公钥（64 位十六进制；对应私钥已安全托管在 GitHub Actions Secrets: SVHP_UPDATE_SIGNING_KEY）。
+# 客户端会强制校验 update-manifest.json.sig，确保任何第三方镜像或 CDN 节点都无法篡改更新包。
+UPDATE_MANIFEST_PUBLIC_KEY_HEX: str = "610f7061ba7d07e4b65c204da1744b5c1b42c495a8404b5d70cf9382c22e2f86"
 
 # 外部离线地图包开源仓库（仅引导用户自行下载，项目本身不内置第三方地图资源）
 OFFLINE_MAP_GITHUB_URL = "https://github.com/Mercynuonuo/gucia-library-map"
@@ -62,9 +72,11 @@ REPO_ROOT = APP_ROOT
 DATA_DIR = APP_ROOT / "data"
 LOGS_DIR = DATA_DIR / "logs"
 LAUNCHER_PREFS_PATH = DATA_DIR / "launcher_prefs.json"
+PIPELINES_PATH = DATA_DIR / "pipelines.json"
 DAILY_PROGRESS_PATH = DATA_DIR / "daily_progress.json"
 DAILY_LEDGER_PATH = DATA_DIR / "daily_ledger.jsonl"
 RADAR_PROGRESS_PATH = DATA_DIR / "radar_progress.json"
+STAMINA_TARGETS_OVERRIDE_PATH = DATA_DIR / "stamina_targets.json"
 RADAR_ORB_CACHE_PATH = APP_ROOT / ".tmp" / "radar_orb_cache.npz"
 DIAGNOSTICS_DIR = APP_ROOT / ".tmp" / "diagnostics"
 SAMPLES_DIR = APP_ROOT / ".tmp" / "samples"

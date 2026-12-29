@@ -1,0 +1,1562 @@
+"""自由组合任务编排器 GUI 组件（多方案切换 · 拖拽排序 · 独立参数折叠 · 分类任务库）。
+
+遵循 SVHP 维多利亚液银古铜 / 液态玻璃美学，并与 ``svhp.pipeline`` 持久化与执行模型直连。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QMimeData, QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QDrag, QMouseEvent, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSizePolicy,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from svhp.config import PIPELINES_PATH
+from svhp.gui import theme as T
+from svhp.gui.dialogs import PromptTextDialog, show_confirm, show_info
+from svhp.gui.theme import font, qc
+from svhp.gui.widgets import (
+    DiamondCheck,
+    GoldButton,
+    OrnateCard,
+    paint_feature_icon,
+    paint_liquid_glass,
+    paint_silver_frame,
+)
+from svhp.pipeline import (
+    MAX_ITEMS_PER_PROFILE,
+    MAX_PROFILES,
+    PIPELINE_CATALOG,
+    PIPELINE_CATEGORIES,
+    PipelineItem,
+    PipelineProfile,
+    PipelineStore,
+    build_default_profiles,
+    format_item_summary,
+    get_pipeline_task,
+    list_pipeline_tasks,
+    load_pipeline_store,
+    new_item_uid,
+    new_profile_id,
+    normalize_item_params,
+    save_pipeline_store,
+)
+from svhp.tasks.stamina_data import (
+    DEFAULT_STAMINA_TARGET,
+    MAX_ROUNDS_SAFE,
+    STAGE_TIERS,
+    StaminaPlanItem,
+    list_stamina_categories,
+    resolve_stamina_target,
+    stamina_targets_by_category,
+)
+
+_MIME_ITEM_UID = "application/x-svhp-pipeline-uid"
+_STATE_META: dict[str, tuple[str, str]] = {
+    "idle": ("待命", T.MIST),
+    "planned": ("待执行", T.SILVER),
+    "running": ("执行中", T.GOLD_HI),
+    "done": ("已完成", T.JADE),
+    "failed": ("受阻", T.CRIMSON),
+}
+
+_HILBERT_TIERS: tuple[str, ...] = ("辉煌岁月层级", "窃语与秘辛层级", "摩登时代层级")
+_HILBERT_DOOR_PRESETS: tuple[tuple[str, str], ...] = (
+    ("combat_steady", "战斗优先·稳健"),
+    ("combat_high", "战斗优先·高收益"),
+    ("supply_fast", "补给与事件优先"),
+)
+
+
+def _lbl(text: str, role: str = "sans", size: float = 9.2, color: str = T.IVORY, *, bold: bool = False) -> QLabel:
+    w = QLabel(text)
+    w.setFont(font(role, size, bold=bold))
+    w.setStyleSheet(f"color:{color}; background: transparent; border: none;")
+    return w
+
+
+def _fit_combo(cb: QComboBox, *, min_chars: int = 8) -> QComboBox:
+    """防止长文案下拉框撑爆横向滚动区宽度。"""
+    cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    cb.setMinimumContentsLength(min_chars)
+    cb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    return cb
+
+
+class _TaskIconBadge(QWidget):
+    """小任务矢量图标徽记（20×20 高 DPI 锐利绘制）。"""
+
+    def __init__(self, icon_id: str, color: str = T.GOLD, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._icon_id = icon_id
+        self._color = color
+        self.setFixedSize(22, 22)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def set_tone(self, color: str) -> None:
+        self._color = color
+        self.update()
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        paint_feature_icon(p, QRectF(1.0, 1.0, 20.0, 20.0), self._icon_id, qc(self._color))
+
+
+class _DragHandle(QLabel):
+    """左侧 ⋮⋮ 拖拽手柄：按住移动超过阈值时发起同列表排序拖拽。"""
+
+    def __init__(self, uid: str, row_widget: QWidget, parent: QWidget | None = None) -> None:
+        super().__init__("⋮⋮", parent)
+        self._uid = uid
+        self._row_widget = row_widget
+        self._press_pos: QPoint | None = None
+        self._drag_enabled = True
+        self.setFixedWidth(18)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setFont(font("mono", 10.5, bold=True))
+        self.setStyleSheet(f"color:{T.MIST}; background: transparent;")
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setToolTip("按住此处上下拖拽，自由调整任务执行顺序")
+
+    def set_drag_enabled(self, enabled: bool) -> None:
+        self._drag_enabled = bool(enabled)
+        self.setCursor(Qt.CursorShape.OpenHandCursor if enabled else Qt.CursorShape.ArrowCursor)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._drag_enabled and event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = event.position().toPoint()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self._press_pos = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor if self._drag_enabled else Qt.CursorShape.ArrowCursor)
+        super().mouseReleaseEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if (
+            not self._drag_enabled
+            or self._press_pos is None
+            or not (event.buttons() & Qt.MouseButton.LeftButton)
+        ):
+            return super().mouseMoveEvent(event)
+        dist = (event.position().toPoint() - self._press_pos).manhattanLength()
+        if dist < max(6, QApplication.startDragDistance()):
+            return super().mouseMoveEvent(event)
+        self._press_pos = None
+        drag = QDrag(self)
+        mime = QMimeData()
+        mime.setData(_MIME_ITEM_UID, self._uid.encode("utf-8"))
+        drag.setMimeData(mime)
+        pix = self._row_widget.grab()
+        if not pix.isNull():
+            scaled = pix.scaledToWidth(min(pix.width(), 420), Qt.TransformationMode.SmoothTransformation)
+            drag.setPixmap(scaled)
+            drag.setHotSpot(QPoint(20, min(18, scaled.height() // 2)))
+        drag.exec(Qt.DropAction.MoveAction)
+        self.setCursor(Qt.CursorShape.OpenHandCursor if self._drag_enabled else Qt.CursorShape.ArrowCursor)
+
+
+class _MiniActionButton(QPushButton):
+    """行内极简工具小按钮（↑ / ↓ / 展开 / 复制 / 删除）。"""
+
+    def __init__(self, text: str, tooltip: str = "", *, danger: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tooltip)
+        self.setFixedHeight(24)
+        self.setMinimumWidth(26)
+        self.setFont(font("sans", 8.4, bold=True))
+        hover_color = "#F06A5A" if danger else T.GOLD_HI
+        hover_border = "#F06A5A" if danger else T.GOLD
+        self.setStyleSheet(
+            f"QPushButton {{ background: rgba(14, 21, 40, 150); color: {T.SILVER};"
+            f" border: 1px solid rgba(154, 169, 194, 72); border-radius: 4px; padding: 0 6px; }}"
+            f"QPushButton:hover {{ background: rgba(34, 52, 92, 195); color: {hover_color}; border-color: {hover_border}; }}"
+            f"QPushButton:disabled {{ color: rgba(138, 148, 174, 100); border-color: rgba(138, 148, 174, 38); }}"
+        )
+
+
+class PipelineItemRow(QFrame):
+    """自由任务队列中的单条任务卡片：支持勾选、拖拽手柄、行内摘要、状态徽标与折叠式独立参数编辑。"""
+
+    toggled = Signal(str, bool)           # uid, enabled
+    params_changed = Signal(str, dict)    # uid, normalized params
+    move_requested = Signal(str, int)     # uid, delta (-1 / +1)
+    duplicate_requested = Signal(str)     # uid
+    delete_requested = Signal(str)        # uid
+
+    def __init__(
+        self,
+        index: int,
+        item: PipelineItem,
+        summary_text: str,
+        *,
+        expanded: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.uid = item.uid
+        self.task_id = item.task_id
+        self._index = index
+        self._item = item
+        self._state = "idle"
+        self._note = ""
+        self._summary_text = summary_text
+        self._expanded = False
+        self._syncing_form = False
+        self._spec = get_pipeline_task(item.task_id)
+
+        self.setStyleSheet("QFrame { background: transparent; border: none; }")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 7, 10, 7)
+        outer.setSpacing(6)
+
+        # ---- 顶行：手柄 + 序号 + 勾选 + 图标 + 名称 + 行内摘要 + 状态 + 操作按钮 ----
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(7)
+
+        self.drag_handle = _DragHandle(item.uid, self)
+        top.addWidget(self.drag_handle)
+
+        self.lbl_index = _lbl(f"{index:02d}", "mono", 8.8, T.GOLD_LO, bold=True)
+        self.lbl_index.setFixedWidth(22)
+        top.addWidget(self.lbl_index)
+
+        self.chk_enabled = DiamondCheck("")
+        self.chk_enabled.setChecked(item.enabled)
+        self.chk_enabled.setFixedWidth(22)
+        self.chk_enabled.setToolTip("勾选启用此任务，取消勾选则本轮跳过")
+        self.chk_enabled.toggled.connect(self._on_check_toggled)
+        top.addWidget(self.chk_enabled)
+
+        self.icon_badge = _TaskIconBadge(self._spec.icon_id, T.GOLD if item.enabled else T.MIST)
+        top.addWidget(self.icon_badge)
+
+        self.lbl_name = _lbl(self._spec.name, "serif", 10.2, T.IVORY if item.enabled else T.MIST, bold=True)
+        top.addWidget(self.lbl_name)
+
+        self.lbl_summary = _lbl(summary_text, "sans", 8.5, T.SILVER if item.enabled else T.MIST)
+        self.lbl_summary.setMinimumWidth(40)
+        self.lbl_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        top.addWidget(self.lbl_summary, 1)
+
+        self.lbl_state = _lbl("待命", "sans", 8.2, T.MIST, bold=True)
+        self.lbl_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_state.setMinimumWidth(48)
+        top.addWidget(self.lbl_state)
+
+        self.btn_up = _MiniActionButton("↑", "上移一位")
+        self.btn_up.clicked.connect(lambda: self.move_requested.emit(self.uid, -1))
+        self.btn_down = _MiniActionButton("↓", "下移一位")
+        self.btn_down.clicked.connect(lambda: self.move_requested.emit(self.uid, +1))
+        top.addWidget(self.btn_up)
+        top.addWidget(self.btn_down)
+
+        self.btn_expand: _MiniActionButton | None = None
+        if self._spec.configurable:
+            self.btn_expand = _MiniActionButton("配置 ›", "展开或收起该条任务的独立参数覆盖")
+            self.btn_expand.setMinimumWidth(56)
+            self.btn_expand.clicked.connect(self.toggle_expanded)
+            top.addWidget(self.btn_expand)
+
+        self.btn_dup = _MiniActionButton("复制", "复制当前条目并插入下方（可改为不同副本或轮数）")
+        self.btn_dup.setMinimumWidth(42)
+        self.btn_dup.clicked.connect(lambda: self.duplicate_requested.emit(self.uid))
+        self.btn_del = _MiniActionButton("×", "从当前方案移除此条目", danger=True)
+        self.btn_del.clicked.connect(lambda: self.delete_requested.emit(self.uid))
+        top.addWidget(self.btn_dup)
+        top.addWidget(self.btn_del)
+        outer.addLayout(top)
+
+        # ---- 内联可折叠参数面板 ----
+        self.param_panel: QWidget | None = None
+        if self._spec.configurable:
+            self.param_panel = self._build_param_panel(item.params)
+            self.param_panel.setVisible(False)
+            outer.addWidget(self.param_panel)
+            if expanded:
+                self.set_expanded(True)
+
+        self._apply_visual_tone()
+
+    @property
+    def index(self) -> int:
+        return self._index
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    @property
+    def desc(self) -> str:
+        return self._summary_text
+
+    def isChecked(self) -> bool:  # noqa: N802
+        return self.chk_enabled.isChecked()
+
+    def setChecked(self, checked: bool) -> None:  # noqa: N802
+        self.chk_enabled.setChecked(bool(checked))
+
+    def set_index(self, index: int, *, can_up: bool, can_down: bool) -> None:
+        self._index = index
+        self.lbl_index.setText(f"{index:02d}")
+        self.btn_up.setEnabled(can_up and self.isEnabled())
+        self.btn_down.setEnabled(can_down and self.isEnabled())
+
+    def set_summary(self, text: str) -> None:
+        self._summary_text = text
+        self.lbl_summary.setText(text)
+        self.lbl_summary.setToolTip(text)
+
+    def set_state(self, state: str, note: str = "") -> None:
+        self._state = state if state in _STATE_META else "idle"
+        self._note = note
+        label, color = _STATE_META[self._state]
+        self.lbl_state.setText(label)
+        self.lbl_state.setStyleSheet(f"color:{color}; background: transparent;")
+        self.lbl_state.setToolTip(note or label)
+        self.update()
+
+    def set_expanded(self, expanded: bool) -> None:
+        if self.param_panel is None or self.btn_expand is None:
+            return
+        self._expanded = bool(expanded)
+        self.param_panel.setVisible(self._expanded)
+        self.btn_expand.setText("收起 ∨" if self._expanded else "配置 ›")
+
+    def toggle_expanded(self) -> None:
+        self.set_expanded(not self._expanded)
+
+    def set_interactive_enabled(self, enabled: bool) -> None:
+        self.chk_enabled.setEnabled(enabled)
+        self.drag_handle.set_drag_enabled(enabled)
+        self.btn_up.setEnabled(enabled)
+        self.btn_down.setEnabled(enabled)
+        self.btn_dup.setEnabled(enabled)
+        self.btn_del.setEnabled(enabled)
+        if self.btn_expand is not None:
+            self.btn_expand.setEnabled(enabled)
+        if self.param_panel is not None:
+            self.param_panel.setEnabled(enabled)
+
+    def _on_check_toggled(self, checked: bool) -> None:
+        self._item = replace(self._item, enabled=bool(checked))
+        self._apply_visual_tone()
+        self.toggled.emit(self.uid, bool(checked))
+
+    def _apply_visual_tone(self) -> None:
+        on = self.chk_enabled.isChecked()
+        self.icon_badge.set_tone(T.GOLD if on else T.MIST)
+        self.lbl_name.setStyleSheet(f"color:{T.IVORY if on else T.MIST}; background: transparent;")
+        self.lbl_summary.setStyleSheet(f"color:{T.SILVER if on else T.MIST}; background: transparent;")
+        self.lbl_index.setStyleSheet(f"color:{T.GOLD if on else T.MIST}; background: transparent;")
+        self.update()
+
+    def _build_param_panel(self, raw_params: dict[str, Any]) -> QWidget:
+        box = QFrame()
+        box.setObjectName("paramBox")
+        box.setStyleSheet(
+            "QFrame#paramBox { background: rgba(8, 13, 28, 145);"
+            " border: 1px solid rgba(154, 169, 194, 58); border-radius: 6px; }"
+        )
+        lay = QGridLayout(box)
+        lay.setContentsMargins(12, 9, 12, 9)
+        lay.setHorizontalSpacing(10)
+        lay.setVerticalSpacing(7)
+        lay.setColumnStretch(1, 1)
+        lay.setColumnStretch(3, 1)
+
+        params = normalize_item_params(self.task_id, raw_params)
+        self._form_widgets: dict[str, QWidget] = {}
+
+        if self.task_id == "stamina":
+            is_custom = params.get("mode") == "custom"
+            combo_mode = _fit_combo(QComboBox())
+            combo_mode.addItem("跟随「今日行程」目标 / 排班配置", "global")
+            combo_mode.addItem("本条独立指定副本与轮数", "custom")
+            combo_mode.setCurrentIndex(1 if is_custom else 0)
+            self._form_widgets["mode"] = combo_mode
+
+            spec = resolve_stamina_target(params.get("target") or DEFAULT_STAMINA_TARGET)
+            combo_cat = _fit_combo(QComboBox(), min_chars=6)
+            for cat in list_stamina_categories():
+                combo_cat.addItem(cat, cat)
+            cidx = combo_cat.findData(spec.category)
+            if cidx >= 0:
+                combo_cat.setCurrentIndex(cidx)
+            self._form_widgets["cat"] = combo_cat
+
+            combo_target = _fit_combo(QComboBox(), min_chars=10)
+            self._fill_stamina_targets(combo_target, spec.category, selected=spec.name)
+            self._form_widgets["target"] = combo_target
+
+            spin_rounds = QSpinBox()
+            spin_rounds.setRange(0, MAX_ROUNDS_SAFE)
+            spin_rounds.setSpecialValueText("刷空精力")
+            spin_rounds.setSuffix(" 轮")
+            spin_rounds.setValue(int(params.get("rounds", 0)) if is_custom else 0)
+            self._form_widgets["rounds"] = spin_rounds
+
+            combo_tier = _fit_combo(QComboBox(), min_chars=6)
+            combo_tier.addItem("跟随全局选阶", -1)
+            for t_val, t_lbl in STAGE_TIERS:
+                combo_tier.addItem(t_lbl, t_val)
+            tidx = combo_tier.findData(int(params.get("stage_tier", -1)) if is_custom else -1)
+            if tidx >= 0:
+                combo_tier.setCurrentIndex(tidx)
+            self._form_widgets["stage_tier"] = combo_tier
+
+            lay.addWidget(_lbl("执行方式", "sans", 8.6, T.MIST), 0, 0)
+            lay.addWidget(combo_mode, 0, 1, 1, 3)
+            lay.addWidget(_lbl("历练分类", "sans", 8.6, T.MIST), 1, 0)
+            lay.addWidget(combo_cat, 1, 1)
+            lay.addWidget(_lbl("目标副本", "sans", 8.6, T.MIST), 1, 2)
+            lay.addWidget(combo_target, 1, 3)
+            lay.addWidget(_lbl("刷取轮数", "sans", 8.6, T.MIST), 2, 0)
+            lay.addWidget(spin_rounds, 2, 1)
+            lay.addWidget(_lbl("选阶策略", "sans", 8.6, T.MIST), 2, 2)
+            lay.addWidget(combo_tier, 2, 3)
+
+            def _sync_cat() -> None:
+                if self._syncing_form:
+                    return
+                cat_val = str(combo_cat.currentData() or list_stamina_categories()[0])
+                self._fill_stamina_targets(combo_target, cat_val)
+                self._emit_form_params()
+
+            combo_cat.currentIndexChanged.connect(_sync_cat)
+            combo_mode.currentIndexChanged.connect(self._emit_form_params)
+            combo_target.currentIndexChanged.connect(self._emit_form_params)
+            spin_rounds.valueChanged.connect(self._emit_form_params)
+            combo_tier.currentIndexChanged.connect(self._emit_form_params)
+            self._sync_custom_enable_state(is_custom)
+
+        elif self.task_id == "coffee":
+            is_custom = params.get("mode") == "custom"
+            combo_mode = _fit_combo(QComboBox())
+            combo_mode.addItem("跟随「城中玩法 → 咖啡工坊」配置", "saved")
+            combo_mode.addItem("本条独立指定参数", "custom")
+            combo_mode.setCurrentIndex(1 if is_custom else 0)
+            self._form_widgets["mode"] = combo_mode
+
+            combo_tab = _fit_combo(QComboBox(), min_chars=6)
+            for tab in ("日常营业", "峰值营业"):
+                combo_tab.addItem(tab, tab)
+            tidx = combo_tab.findData(str(params.get("tab", "日常营业")))
+            if tidx >= 0:
+                combo_tab.setCurrentIndex(tidx)
+            self._form_widgets["tab"] = combo_tab
+
+            spin_rounds = QSpinBox()
+            spin_rounds.setRange(1, 30)
+            spin_rounds.setSuffix(" 轮")
+            spin_rounds.setValue(int(params.get("max_rounds", 1)))
+            self._form_widgets["max_rounds"] = spin_rounds
+
+            cb_adv = QCheckBox("通关后自动冲下一星级")
+            cb_adv.setChecked(bool(params.get("auto_advance_stage", True)))
+            self._form_widgets["auto_advance_stage"] = cb_adv
+
+            lay.addWidget(_lbl("参数来源", "sans", 8.6, T.MIST), 0, 0)
+            lay.addWidget(combo_mode, 0, 1, 1, 3)
+            lay.addWidget(_lbl("营业模式", "sans", 8.6, T.MIST), 1, 0)
+            lay.addWidget(combo_tab, 1, 1)
+            lay.addWidget(_lbl("连刷轮数", "sans", 8.6, T.MIST), 1, 2)
+            lay.addWidget(spin_rounds, 1, 3)
+            lay.addWidget(cb_adv, 2, 1, 1, 3)
+
+            combo_mode.currentIndexChanged.connect(self._emit_form_params)
+            combo_tab.currentIndexChanged.connect(self._emit_form_params)
+            spin_rounds.valueChanged.connect(self._emit_form_params)
+            cb_adv.toggled.connect(self._emit_form_params)
+            self._sync_custom_enable_state(is_custom)
+
+        elif self.task_id == "hilbert":
+            is_custom = params.get("mode") == "custom"
+            combo_mode = _fit_combo(QComboBox())
+            combo_mode.addItem("跟随「城中玩法 → 希尔伯特旅馆」配置", "saved")
+            combo_mode.addItem("本条独立指定参数", "custom")
+            combo_mode.setCurrentIndex(1 if is_custom else 0)
+            self._form_widgets["mode"] = combo_mode
+
+            combo_play = _fit_combo(QComboBox(), min_chars=8)
+            combo_play.addItem("完整爬塔通关（1/12 → 12/12）", "full_run")
+            combo_play.addItem("仅刷第 1 关速刷", "floor1_farm")
+            pidx = combo_play.findData(str(params.get("play_mode", "full_run")))
+            if pidx >= 0:
+                combo_play.setCurrentIndex(pidx)
+            self._form_widgets["play_mode"] = combo_play
+
+            combo_tier = _fit_combo(QComboBox(), min_chars=6)
+            for tier in _HILBERT_TIERS:
+                combo_tier.addItem(tier, tier)
+            tridx = combo_tier.findData(str(params.get("tier_name", _HILBERT_TIERS[0])))
+            if tridx >= 0:
+                combo_tier.setCurrentIndex(tridx)
+            self._form_widgets["tier_name"] = combo_tier
+
+            combo_diff = _fit_combo(QComboBox(), min_chars=6)
+            combo_diff.addItem("自动最高已解锁", 0)
+            for d in range(1, 6):
+                combo_diff.addItem(f"难度 {d}", d)
+            didx = combo_diff.findData(int(params.get("difficulty", 0)))
+            if didx >= 0:
+                combo_diff.setCurrentIndex(didx)
+            self._form_widgets["difficulty"] = combo_diff
+
+            spin_rounds = QSpinBox()
+            spin_rounds.setRange(1, 30)
+            spin_rounds.setSuffix(" 轮")
+            spin_rounds.setValue(int(params.get("max_rounds", 1)))
+            self._form_widgets["max_rounds"] = spin_rounds
+
+            combo_door = _fit_combo(QComboBox(), min_chars=8)
+            for k, lbl in _HILBERT_DOOR_PRESETS:
+                combo_door.addItem(lbl, k)
+            dridx = combo_door.findData(str(params.get("door_preset", "combat_steady")))
+            if dridx >= 0:
+                combo_door.setCurrentIndex(dridx)
+            self._form_widgets["door_preset"] = combo_door
+
+            lay.addWidget(_lbl("参数来源", "sans", 8.6, T.MIST), 0, 0)
+            lay.addWidget(combo_mode, 0, 1, 1, 3)
+            lay.addWidget(_lbl("爬塔模式", "sans", 8.6, T.MIST), 1, 0)
+            lay.addWidget(combo_play, 1, 1)
+            lay.addWidget(_lbl("旅馆层级", "sans", 8.6, T.MIST), 1, 2)
+            lay.addWidget(combo_tier, 1, 3)
+            lay.addWidget(_lbl("挑战难度", "sans", 8.6, T.MIST), 2, 0)
+            lay.addWidget(combo_diff, 2, 1)
+            lay.addWidget(_lbl("连刷轮数", "sans", 8.6, T.MIST), 2, 2)
+            lay.addWidget(spin_rounds, 2, 3)
+            lay.addWidget(_lbl("选门策略", "sans", 8.6, T.MIST), 3, 0)
+            lay.addWidget(combo_door, 3, 1, 1, 3)
+
+            for w in (combo_mode, combo_play, combo_tier, combo_diff, combo_door):
+                w.currentIndexChanged.connect(self._emit_form_params)
+            spin_rounds.valueChanged.connect(self._emit_form_params)
+            self._sync_custom_enable_state(is_custom)
+
+        elif self.task_id == "redvine":
+            is_custom = params.get("mode") == "custom"
+            combo_mode = _fit_combo(QComboBox())
+            combo_mode.addItem("跟随「城中玩法 → 红藤秘弈」配置", "saved")
+            combo_mode.addItem("本条独立指定参数", "custom")
+            combo_mode.setCurrentIndex(1 if is_custom else 0)
+            self._form_widgets["mode"] = combo_mode
+
+            combo_char = _fit_combo(QComboBox(), min_chars=6)
+            combo_char.addItem("当前角色（不切换）", 0)
+            for idx_c in range(1, 7):
+                combo_char.addItem(f"{idx_c:02d} 号角色", idx_c)
+            ch_val = int(params.get("character_index", 0))
+            chidx = combo_char.findData(ch_val)
+            if chidx >= 0:
+                combo_char.setCurrentIndex(chidx)
+            self._form_widgets["character_index"] = combo_char
+
+            combo_diff = _fit_combo(QComboBox(), min_chars=6)
+            self._form_widgets["difficulty"] = combo_diff
+
+            def _refill_redvine_diffs(selected_diff: int | None = None) -> None:
+                c_idx = int(combo_char.currentData() or 0)
+                max_d = 8 if c_idx in (0, 1) else 3
+                cur_d = int(selected_diff if selected_diff is not None else (combo_diff.currentData() or 1))
+                cur_d = max(1, min(max_d, cur_d))
+                combo_diff.blockSignals(True)
+                combo_diff.clear()
+                for d in range(1, max_d + 1):
+                    combo_diff.addItem(f"难度 {d}", d)
+                d_i = combo_diff.findData(cur_d)
+                combo_diff.setCurrentIndex(d_i if d_i >= 0 else 0)
+                combo_diff.blockSignals(False)
+
+            _refill_redvine_diffs(int(params.get("difficulty", 1)))
+
+            spin_loops = QSpinBox()
+            spin_loops.setRange(1, 50)
+            spin_loops.setSuffix(" 轮")
+            spin_loops.setValue(int(params.get("loops", 1)))
+            self._form_widgets["loops"] = spin_loops
+
+            cb_adv = QCheckBox("通关后自动闯下一难度")
+            cb_adv.setChecked(bool(params.get("auto_advance", False)))
+            self._form_widgets["auto_advance"] = cb_adv
+
+            lay.addWidget(_lbl("参数来源", "sans", 8.6, T.MIST), 0, 0)
+            lay.addWidget(combo_mode, 0, 1, 1, 3)
+            lay.addWidget(_lbl("对弈角色", "sans", 8.6, T.MIST), 1, 0)
+            lay.addWidget(combo_char, 1, 1)
+            lay.addWidget(_lbl("起始难度", "sans", 8.6, T.MIST), 1, 2)
+            lay.addWidget(combo_diff, 1, 3)
+            lay.addWidget(_lbl("连刷轮数", "sans", 8.6, T.MIST), 2, 0)
+            lay.addWidget(spin_loops, 2, 1)
+            lay.addWidget(cb_adv, 2, 2, 1, 2)
+
+            def _on_redvine_char_changed() -> None:
+                if self._syncing_form:
+                    return
+                _refill_redvine_diffs()
+                self._emit_form_params()
+
+            combo_char.currentIndexChanged.connect(_on_redvine_char_changed)
+            combo_mode.currentIndexChanged.connect(self._emit_form_params)
+            combo_diff.currentIndexChanged.connect(self._emit_form_params)
+            spin_loops.valueChanged.connect(self._emit_form_params)
+            cb_adv.toggled.connect(self._emit_form_params)
+            self._sync_custom_enable_state(is_custom)
+
+        return box
+
+    def _fill_stamina_targets(self, combo: QComboBox, category: str, *, selected: str | None = None) -> None:
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            for spec in stamina_targets_by_category(category):
+                combo.addItem(f"{spec.name}（{spec.desc}）", spec.name)
+            if selected:
+                idx = combo.findData(selected)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+        finally:
+            combo.blockSignals(False)
+
+    def refresh_stamina_choices(self) -> None:
+        if self.task_id != "stamina" or not hasattr(self, "_form_widgets"):
+            return
+        combo_cat = self._form_widgets.get("cat")
+        combo_target = self._form_widgets.get("target")
+        if not isinstance(combo_cat, QComboBox) or not isinstance(combo_target, QComboBox):
+            return
+        cur_target = str(combo_target.currentData() or DEFAULT_STAMINA_TARGET)
+        spec = resolve_stamina_target(cur_target)
+        self._syncing_form = True
+        try:
+            combo_cat.blockSignals(True)
+            combo_cat.clear()
+            for cat in list_stamina_categories():
+                combo_cat.addItem(cat, cat)
+            cidx = combo_cat.findData(spec.category)
+            if cidx >= 0:
+                combo_cat.setCurrentIndex(cidx)
+            combo_cat.blockSignals(False)
+            self._fill_stamina_targets(combo_target, spec.category, selected=spec.name)
+        finally:
+            self._syncing_form = False
+
+    def _sync_custom_enable_state(self, is_custom: bool) -> None:
+        for key, w in self._form_widgets.items():
+            if key == "mode":
+                continue
+            w.setEnabled(is_custom)
+
+    def _collect_form_params(self) -> dict[str, Any]:
+        if not hasattr(self, "_form_widgets") or "mode" not in self._form_widgets:
+            return {}
+        mode_cb = self._form_widgets["mode"]
+        assert isinstance(mode_cb, QComboBox)
+        mode = str(mode_cb.currentData() or "")
+        is_custom = mode == "custom"
+        self._sync_custom_enable_state(is_custom)
+        if not is_custom:
+            return {}
+
+        if self.task_id == "stamina":
+            combo_target = self._form_widgets["target"]
+            spin_rounds = self._form_widgets["rounds"]
+            combo_tier = self._form_widgets["stage_tier"]
+            assert isinstance(combo_target, QComboBox)
+            assert isinstance(spin_rounds, QSpinBox)
+            assert isinstance(combo_tier, QComboBox)
+            return normalize_item_params(
+                "stamina",
+                {
+                    "mode": "custom",
+                    "target": str(combo_target.currentData() or DEFAULT_STAMINA_TARGET),
+                    "rounds": int(spin_rounds.value()),
+                    "stage_tier": int(combo_tier.currentData()),
+                },
+            )
+        if self.task_id == "coffee":
+            combo_tab = self._form_widgets["tab"]
+            spin_rounds = self._form_widgets["max_rounds"]
+            cb_adv = self._form_widgets["auto_advance_stage"]
+            assert isinstance(combo_tab, QComboBox)
+            assert isinstance(spin_rounds, QSpinBox)
+            assert isinstance(cb_adv, QCheckBox)
+            return normalize_item_params(
+                "coffee",
+                {
+                    "mode": "custom",
+                    "tab": str(combo_tab.currentData() or "日常营业"),
+                    "max_rounds": int(spin_rounds.value()),
+                    "auto_advance_stage": cb_adv.isChecked(),
+                },
+            )
+        if self.task_id == "hilbert":
+            return normalize_item_params(
+                "hilbert",
+                {
+                    "mode": "custom",
+                    "play_mode": str(self._form_widgets["play_mode"].currentData()),  # type: ignore[attr-defined]
+                    "tier_name": str(self._form_widgets["tier_name"].currentData()),  # type: ignore[attr-defined]
+                    "difficulty": int(self._form_widgets["difficulty"].currentData()),  # type: ignore[attr-defined]
+                    "max_rounds": int(self._form_widgets["max_rounds"].value()),  # type: ignore[attr-defined]
+                    "door_preset": str(self._form_widgets["door_preset"].currentData()),  # type: ignore[attr-defined]
+                },
+            )
+        if self.task_id == "redvine":
+            return normalize_item_params(
+                "redvine",
+                {
+                    "mode": "custom",
+                    "character_index": int(self._form_widgets["character_index"].currentData()),  # type: ignore[attr-defined]
+                    "difficulty": int(self._form_widgets["difficulty"].currentData()),  # type: ignore[attr-defined]
+                    "loops": int(self._form_widgets["loops"].value()),  # type: ignore[attr-defined]
+                    "auto_advance": bool(self._form_widgets["auto_advance"].isChecked()),  # type: ignore[attr-defined]
+                },
+            )
+        return {}
+
+    def _emit_form_params(self) -> None:
+        if self._syncing_form:
+            return
+        params = self._collect_form_params()
+        self._item = replace(self._item, params=params)
+        self.params_changed.emit(self.uid, params)
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        on = self.chk_enabled.isChecked()
+        accent = {
+            "running": T.GOLD_HI,
+            "done": T.JADE,
+            "failed": T.CRIMSON,
+        }.get(self._state, T.GOLD if on else T.SILVER_LO)
+
+        if T.is_liquid_glass():
+            paint_liquid_glass(p, r, radius=9.0, highlight=(self._state == "running"), tint_alpha=122 if on else 84)
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(qc(T.NAVY if on else T.NIGHT, 195 if on else 145))
+            p.drawRoundedRect(r, 6.0, 6.0)
+            paint_silver_frame(p, r, highlight=(self._state == "running" or on), radius=6.0)
+
+        # 左侧状态竖条
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(qc(accent, 230 if on else 95))
+        p.drawRoundedRect(QRectF(r.left() + 2.0, r.top() + 6.0, 3.0, max(12.0, r.height() - 12.0)), 1.5, 1.5)
+
+
+class _DropQueueContainer(QWidget):
+    """支持拖拽重排并绘制鎏金插入指示线的队列容器。"""
+
+    item_dropped = Signal(str, int)  # uid, target_index
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self._drop_indicator_y: int | None = None
+        self._rows: list[PipelineItemRow] = []
+        self.vbox = QVBoxLayout(self)
+        self.vbox.setContentsMargins(0, 0, 0, 0)
+        self.vbox.setSpacing(7)
+
+    def set_rows_ref(self, rows: list[PipelineItemRow]) -> None:
+        self._rows = rows
+
+    def _compute_drop_index(self, pos_y: int) -> tuple[int, int]:
+        if not self._rows:
+            return 0, 2
+        for idx, row in enumerate(self._rows):
+            mid = row.y() + row.height() // 2
+            if pos_y < mid:
+                return idx, max(1, row.y() - 3)
+        last = self._rows[-1]
+        return len(self._rows), last.y() + last.height() + 2
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(_MIME_ITEM_UID):
+            event.acceptProposedAction()
+            _, y = self._compute_drop_index(int(event.position().y()))
+            self._drop_indicator_y = y
+            self.update()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(_MIME_ITEM_UID):
+            event.acceptProposedAction()
+            _, y = self._compute_drop_index(int(event.position().y()))
+            if self._drop_indicator_y != y:
+                self._drop_indicator_y = y
+                self.update()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._drop_indicator_y = None
+        self.update()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        self._drop_indicator_y = None
+        self.update()
+        if not event.mimeData().hasFormat(_MIME_ITEM_UID):
+            event.ignore()
+            return
+        uid = bytes(event.mimeData().data(_MIME_ITEM_UID)).decode("utf-8", errors="ignore").strip()
+        target_idx, _ = self._compute_drop_index(int(event.position().y()))
+        event.acceptProposedAction()
+        if uid:
+            self.item_dropped.emit(uid, target_idx)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._drop_indicator_y is not None:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(QPen(qc(T.GOLD_HI, 235), 2.2))
+            p.drawLine(6, self._drop_indicator_y, self.width() - 6, self._drop_indicator_y)
+
+
+class _CatalogChipButton(QPushButton):
+    """任务库快捷添加按钮：`+ 任务名  [已添加数]`。"""
+
+    def __init__(self, task_id: str, name: str, description: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.task_id = task_id
+        self._name = name
+        self._count = 0
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(f"点击添加到当前方案队列\n{description}")
+        self.setFixedHeight(30)
+        self.setMinimumWidth(110)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFont(font("sans", 8.8, bold=False))
+        self.set_count(0)
+
+    def set_count(self, count: int) -> None:
+        self._count = max(0, int(count))
+        badge = f"   [{self._count}]" if self._count > 0 else ""
+        self.setText(f"+ {self._name}{badge}")
+        border = T.GOLD if self._count > 0 else "rgba(154, 169, 194, 82)"
+        fg = T.GOLD_HI if self._count > 0 else T.IVORY
+        bg = "rgba(30, 44, 78, 175)" if self._count > 0 else "rgba(14, 21, 42, 155)"
+        self.setStyleSheet(
+            f"QPushButton {{ background: {bg}; color: {fg};"
+            f" border: 1px solid {border}; border-radius: 5px; padding: 0 11px; text-align: left; }}"
+            f"QPushButton:hover {{ background: rgba(42, 62, 108, 215); color: {T.GOLD_HI}; border-color: {T.GOLD_HI}; }}"
+            f"QPushButton:disabled {{ color: rgba(138, 148, 174, 110); border-color: rgba(138, 148, 174, 42); }}"
+        )
+
+
+class PipelinePanel(QWidget):
+    """自由组合任务编排主面板：多方案标签栏 + 可拖拽任务队列 + 分类任务库。"""
+
+    pipeline_changed = Signal()
+
+    def __init__(
+        self,
+        *,
+        pipelines_path: Path = PIPELINES_PATH,
+        legacy_selected_steps: Sequence[str] | None = None,
+        summary_context_provider: Callable[[], tuple[str, Sequence[StaminaPlanItem], bool]] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._path = Path(pipelines_path)
+        self._summary_provider = summary_context_provider or (lambda: (DEFAULT_STAMINA_TARGET, (), False))
+        self._store: PipelineStore = load_pipeline_store(self._path, legacy_selected_steps=legacy_selected_steps)
+        self._running = False
+        self._expanded_uids: set[str] = set()
+        self._rows: list[PipelineItemRow] = []
+        self._row_by_uid: dict[str, PipelineItemRow] = {}
+        self._profile_btns: dict[str, QPushButton] = {}
+        self._catalog_btns: dict[str, _CatalogChipButton] = {}
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(10)
+
+        # ---- 1. 多方案切换与管理卡片（双行紧凑布局，彻底避免方案增多时横向溢出） ----
+        prof_card = OrnateCard(notch=False, alpha=165, variant="silver")
+        pl_v = QVBoxLayout(prof_card)
+        pl_v.setContentsMargins(14, 9, 14, 9)
+        pl_v.setSpacing(7)
+
+        pl_top = QHBoxLayout()
+        pl_top.setSpacing(8)
+        pl_top.addWidget(_lbl("任务方案", "serif", 10.2, T.GOLD_HI, bold=True))
+        pl_top.addWidget(_lbl("· 所有修改实时自动保存，支持多套方案一键切换", "sans", 8.2, T.MIST))
+        pl_top.addStretch(1)
+
+        self.btn_new_profile = GoldButton("+ 新建方案", compact=True)
+        self.btn_new_profile.setMinimumWidth(84)
+        self.btn_new_profile.setToolTip("新建一套空白方案，从下方任务库自由添加小任务")
+        self.btn_new_profile.clicked.connect(self._prompt_new_profile)
+        self.btn_dup_profile = GoldButton("另存为", compact=True)
+        self.btn_dup_profile.setMinimumWidth(64)
+        self.btn_dup_profile.setToolTip("将当前队列副本另存为一套新方案（当前方案改动已自动保存）")
+        self.btn_dup_profile.clicked.connect(self._prompt_duplicate_profile)
+        self.btn_rename_profile = GoldButton("重命名", compact=True)
+        self.btn_rename_profile.setMinimumWidth(64)
+        self.btn_rename_profile.setToolTip("修改当前方案的显示名称")
+        self.btn_rename_profile.clicked.connect(self._prompt_rename_profile)
+        self.btn_del_profile = GoldButton("删除", compact=True)
+        self.btn_del_profile.setMinimumWidth(52)
+        self.btn_del_profile.setToolTip("删除当前方案（至少保留 1 套方案）")
+        self.btn_del_profile.clicked.connect(self._confirm_delete_profile)
+        for b in (self.btn_new_profile, self.btn_dup_profile, self.btn_rename_profile, self.btn_del_profile):
+            pl_top.addWidget(b)
+        pl_v.addLayout(pl_top)
+
+        self._profile_tabs_host = QWidget()
+        self._profile_tabs_host.setStyleSheet("background: transparent;")
+        self._profile_tabs_lay = QGridLayout(self._profile_tabs_host)
+        self._profile_tabs_lay.setContentsMargins(0, 0, 0, 0)
+        self._profile_tabs_lay.setHorizontalSpacing(6)
+        self._profile_tabs_lay.setVerticalSpacing(6)
+        pl_v.addWidget(self._profile_tabs_host)
+        root.addWidget(prof_card)
+
+        # ---- 2. 队列工具栏 + 拖拽队列列表 ----
+        q_head = QHBoxLayout()
+        q_head.setSpacing(8)
+        self.lbl_queue_title = _lbl("执行队列", "sans", 9.4, T.GOLD_HI, bold=True)
+        self.lbl_queue_count = _lbl("", "mono", 8.6, T.MIST)
+        q_head.addWidget(self.lbl_queue_title)
+        q_head.addWidget(self.lbl_queue_count)
+        lbl_hint = _lbl("· 拖拽 ⋮⋮ 或 ↑↓ 排序，点「配置 ›」单独设参", "sans", 8.2, T.MIST)
+        lbl_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        q_head.addWidget(lbl_hint, 1)
+
+        self.btn_select_all = _MiniActionButton("全选", "勾选当前方案全部小任务")
+        self.btn_select_all.setMinimumWidth(46)
+        self.btn_select_all.clicked.connect(lambda: self.select_all(True))
+        self.btn_select_none = _MiniActionButton("全不选", "取消勾选当前方案全部小任务")
+        self.btn_select_none.setMinimumWidth(54)
+        self.btn_select_none.clicked.connect(lambda: self.select_all(False))
+        self.btn_expand_all = _MiniActionButton("全部展开", "展开或收起所有可配置条目的参数面板")
+        self.btn_expand_all.setMinimumWidth(68)
+        self.btn_expand_all.clicked.connect(self._toggle_expand_all)
+        self.btn_reset_default = _MiniActionButton("恢复默认", "将当前方案恢复为默认任务序列（会先弹窗确认）")
+        self.btn_reset_default.setMinimumWidth(68)
+        self.btn_reset_default.clicked.connect(self._confirm_reset_active_profile)
+        q_head.addWidget(self.btn_select_all)
+        q_head.addWidget(self.btn_select_none)
+        q_head.addWidget(self.btn_expand_all)
+        q_head.addWidget(self.btn_reset_default)
+        root.addLayout(q_head)
+
+        self.queue_container = _DropQueueContainer()
+        self.queue_container.item_dropped.connect(self._on_item_dropped)
+        root.addWidget(self.queue_container)
+
+        self.lbl_empty_queue = _lbl("当前方案暂无小任务，请点击下方「任务库」中的 + 按钮自由添加……", "sans", 9.0, T.MIST)
+        self.lbl_empty_queue.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_empty_queue.setContentsMargins(0, 14, 0, 14)
+        self.lbl_empty_queue.setVisible(False)
+        root.addWidget(self.lbl_empty_queue)
+
+        # ---- 3. 分类任务库（支持搜索 + 点击 + 一键添加） ----
+        self.catalog_card = OrnateCard(notch=False, alpha=158, variant="silver")
+        cl = QVBoxLayout(self.catalog_card)
+        cl.setContentsMargins(14, 10, 14, 10)
+        cl.setSpacing(8)
+
+        c_hdr = QHBoxLayout()
+        c_hdr.setSpacing(8)
+        c_hdr.addWidget(_lbl("任务库 · 点击自由加入队列", "serif", 10.0, T.GOLD_HI, bold=True))
+        self.edit_catalog_search = QLineEdit()
+        self.edit_catalog_search.setPlaceholderText("搜索小任务（体力 / 旅馆 / 咖啡 / 红藤）…")
+        self.edit_catalog_search.setClearButtonEnabled(True)
+        self.edit_catalog_search.setMaximumWidth(220)
+        self.edit_catalog_search.setMinimumWidth(150)
+        self.edit_catalog_search.textChanged.connect(self._filter_catalog)
+        c_hdr.addStretch(1)
+        c_hdr.addWidget(self.edit_catalog_search)
+        self.btn_toggle_catalog = _MiniActionButton("收起 ∨", "折叠或展开任务库")
+        self.btn_toggle_catalog.setMinimumWidth(58)
+        self.btn_toggle_catalog.clicked.connect(self._toggle_catalog_body)
+        c_hdr.addWidget(self.btn_toggle_catalog)
+        cl.addLayout(c_hdr)
+
+        self._catalog_body = QWidget()
+        self._catalog_body.setStyleSheet("background: transparent;")
+        cb_lay = QVBoxLayout(self._catalog_body)
+        cb_lay.setContentsMargins(0, 2, 0, 0)
+        cb_lay.setSpacing(7)
+
+        self._cat_sections: list[tuple[QWidget, list[_CatalogChipButton]]] = []
+        for cat_key, cat_title in PIPELINE_CATEGORIES:
+            specs = list_pipeline_tasks(cat_key)
+            if not specs:
+                continue
+            sec = QWidget()
+            sec.setStyleSheet("background: transparent;")
+            sl = QVBoxLayout(sec)
+            sl.setContentsMargins(0, 0, 0, 0)
+            sl.setSpacing(4)
+            sl.addWidget(_lbl(f"{cat_title} ({len(specs)})", "sans", 8.4, T.MIST, bold=True))
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(8)
+            grid.setVerticalSpacing(6)
+            chips: list[_CatalogChipButton] = []
+            for idx_s, spec in enumerate(specs):
+                btn = _CatalogChipButton(spec.id, spec.name, spec.description)
+                btn.clicked.connect(lambda _c=False, tid=spec.id: self.add_task(tid))
+                self._catalog_btns[spec.id] = btn
+                chips.append(btn)
+                grid.addWidget(btn, idx_s // 4, idx_s % 4)
+            for col in range(4):
+                grid.setColumnStretch(col, 1)
+            sl.addLayout(grid)
+            cb_lay.addWidget(sec)
+            self._cat_sections.append((sec, chips))
+        cl.addWidget(self._catalog_body)
+        root.addWidget(self.catalog_card)
+
+        self._rebuild_profile_tabs()
+        self._rebuild_queue_rows()
+
+    # ---------- 数据访问与外部 API ----------
+    @property
+    def store(self) -> PipelineStore:
+        return self._store
+
+    def active_profile(self) -> PipelineProfile:
+        return self._store.active_profile()
+
+    def current_items(self) -> tuple[PipelineItem, ...]:
+        return self.active_profile().items
+
+    def enabled_items(self) -> list[PipelineItem]:
+        return self.active_profile().enabled_items()
+
+    def row_for_uid(self, uid: str) -> PipelineItemRow | None:
+        return self._row_by_uid.get(uid)
+
+    def first_row_for_task(self, task_id: str) -> PipelineItemRow | None:
+        for row in self._rows:
+            if row.task_id == task_id:
+                return row
+        return None
+
+    def _save_and_notify(self) -> None:
+        save_pipeline_store(self._store, self._path)
+        self._update_counts_and_catalog()
+        self.pipeline_changed.emit()
+
+    def _update_active_profile(self, new_profile: PipelineProfile) -> None:
+        updated = tuple(new_profile if p.id == new_profile.id else p for p in self._store.profiles)
+        self._store = PipelineStore(active_profile_id=new_profile.id, profiles=updated)
+
+    def reload_from_disk(self, *, legacy_selected_steps: Sequence[str] | None = None) -> None:
+        self._store = load_pipeline_store(self._path, legacy_selected_steps=legacy_selected_steps)
+        self._expanded_uids.clear()
+        self._rebuild_profile_tabs()
+        self._rebuild_queue_rows()
+        self.pipeline_changed.emit()
+
+    # ---------- 方案管理 ----------
+    def select_profile(self, profile_id: str) -> bool:
+        if self._running or self._store.get_profile(profile_id) is None:
+            return False
+        if self._store.active_profile_id == profile_id:
+            return True
+        self._store = replace(self._store, active_profile_id=profile_id)
+        self._expanded_uids.clear()
+        self._rebuild_profile_tabs()
+        self._rebuild_queue_rows()
+        self._save_and_notify()
+        return True
+
+    def create_profile(self, name: str, items: Sequence[PipelineItem] | None = None) -> PipelineProfile | None:
+        clean = str(name or "").strip()[:28]
+        if not clean or len(self._store.profiles) >= MAX_PROFILES:
+            return None
+        pid = new_profile_id()
+        init_items = tuple(items) if items is not None else ()
+        prof = PipelineProfile(id=pid, name=clean, items=init_items)
+        self._store = PipelineStore(active_profile_id=pid, profiles=(*self._store.profiles, prof))
+        self._expanded_uids.clear()
+        self._rebuild_profile_tabs()
+        self._rebuild_queue_rows()
+        self._save_and_notify()
+        return prof
+
+    def duplicate_active_profile(self, name: str | None = None) -> PipelineProfile | None:
+        cur = self.active_profile()
+        new_name = str(name or f"{cur.name} 副本").strip()[:28]
+        cloned_items = tuple(
+            PipelineItem(uid=new_item_uid(), task_id=it.task_id, enabled=it.enabled, params=dict(it.params))
+            for it in cur.items
+        )
+        return self.create_profile(new_name, items=cloned_items)
+
+    def rename_active_profile(self, new_name: str) -> bool:
+        clean = str(new_name or "").strip()[:28]
+        if not clean:
+            return False
+        cur = self.active_profile()
+        self._update_active_profile(replace(cur, name=clean))
+        self._rebuild_profile_tabs()
+        self._save_and_notify()
+        return True
+
+    def delete_active_profile(self) -> bool:
+        if len(self._store.profiles) <= 1:
+            return False
+        cur = self.active_profile()
+        rem = tuple(p for p in self._store.profiles if p.id != cur.id)
+        self._store = PipelineStore(active_profile_id=rem[0].id, profiles=rem)
+        self._expanded_uids.clear()
+        self._rebuild_profile_tabs()
+        self._rebuild_queue_rows()
+        self._save_and_notify()
+        return True
+
+    def reset_active_profile_to_default(self) -> None:
+        if self._running:
+            return
+        cur = self.active_profile()
+        defaults = {p.id: p for p in build_default_profiles()}
+        template = defaults.get(cur.id, defaults["default_daily"])
+        self._update_active_profile(replace(cur, items=template.items))
+        self._expanded_uids.clear()
+        self._rebuild_queue_rows()
+        self._save_and_notify()
+
+    # ---------- 队列编辑 ----------
+    def add_task(
+        self,
+        task_id: str,
+        *,
+        enabled: bool = True,
+        params: dict[str, Any] | None = None,
+    ) -> str | None:
+        if self._running:
+            return None
+        get_pipeline_task(task_id)
+        cur = self.active_profile()
+        if len(cur.items) >= MAX_ITEMS_PER_PROFILE:
+            return None
+        uid = new_item_uid()
+        item = PipelineItem(
+            uid=uid,
+            task_id=task_id,
+            enabled=bool(enabled),
+            params=normalize_item_params(task_id, params or {}),
+        )
+        self._update_active_profile(replace(cur, items=(*cur.items, item)))
+        self._rebuild_queue_rows()
+        self._save_and_notify()
+        return uid
+
+    def remove_item(self, uid: str) -> bool:
+        if self._running:
+            return False
+        cur = self.active_profile()
+        new_items = tuple(it for it in cur.items if it.uid != uid)
+        if len(new_items) == len(cur.items):
+            return False
+        self._expanded_uids.discard(uid)
+        self._update_active_profile(replace(cur, items=new_items))
+        self._rebuild_queue_rows()
+        self._save_and_notify()
+        return True
+
+    def duplicate_item(self, uid: str) -> str | None:
+        if self._running:
+            return None
+        cur = self.active_profile()
+        if len(cur.items) >= MAX_ITEMS_PER_PROFILE:
+            return None
+        items = list(cur.items)
+        idx = next((i for i, it in enumerate(items) if it.uid == uid), -1)
+        if idx < 0:
+            return None
+        src = items[idx]
+        new_uid = new_item_uid()
+        clone = PipelineItem(uid=new_uid, task_id=src.task_id, enabled=src.enabled, params=dict(src.params))
+        items.insert(idx + 1, clone)
+        self._update_active_profile(replace(cur, items=tuple(items)))
+        self._rebuild_queue_rows()
+        self._save_and_notify()
+        return new_uid
+
+    def move_item(self, from_idx: int, to_idx: int) -> bool:
+        if self._running:
+            return False
+        cur = self.active_profile()
+        items = list(cur.items)
+        n = len(items)
+        if not (0 <= from_idx < n):
+            return False
+        dest = max(0, min(n - 1, int(to_idx)))
+        if dest == from_idx:
+            return False
+        moved = items.pop(from_idx)
+        items.insert(dest, moved)
+        self._update_active_profile(replace(cur, items=tuple(items)))
+        self._rebuild_queue_rows()
+        self._save_and_notify()
+        return True
+
+    def set_item_enabled(self, uid: str, enabled: bool) -> bool:
+        cur = self.active_profile()
+        changed = False
+        new_items: list[PipelineItem] = []
+        for it in cur.items:
+            if it.uid == uid:
+                if it.enabled != bool(enabled):
+                    changed = True
+                new_items.append(replace(it, enabled=bool(enabled)))
+            else:
+                new_items.append(it)
+        if not changed:
+            return False
+        self._update_active_profile(replace(cur, items=tuple(new_items)))
+        row = self._row_by_uid.get(uid)
+        if row is not None and row.isChecked() != bool(enabled):
+            row.chk_enabled.blockSignals(True)
+            row.chk_enabled.setChecked(bool(enabled))
+            row.chk_enabled.blockSignals(False)
+            row._apply_visual_tone()
+        self._save_and_notify()
+        return True
+
+    def set_item_params(self, uid: str, params: dict[str, Any]) -> bool:
+        cur = self.active_profile()
+        found = False
+        new_items: list[PipelineItem] = []
+        target_item: PipelineItem | None = None
+        for it in cur.items:
+            if it.uid == uid:
+                found = True
+                norm = normalize_item_params(it.task_id, params)
+                target_item = replace(it, params=norm)
+                new_items.append(target_item)
+            else:
+                new_items.append(it)
+        if not found or target_item is None:
+            return False
+        self._update_active_profile(replace(cur, items=tuple(new_items)))
+        row = self._row_by_uid.get(uid)
+        if row is not None:
+            row.set_summary(self._make_summary(target_item))
+        self._save_and_notify()
+        return True
+
+    def select_all(self, checked: bool) -> None:
+        if self._running:
+            return
+        cur = self.active_profile()
+        new_items = tuple(replace(it, enabled=bool(checked)) for it in cur.items)
+        self._update_active_profile(replace(cur, items=new_items))
+        self._rebuild_queue_rows()
+        self._save_and_notify()
+
+    # ---------- 运行态与视觉刷新 ----------
+    def set_running(self, running: bool) -> None:
+        self._running = bool(running)
+        for btn in self._profile_btns.values():
+            btn.setEnabled(not running)
+        for btn in (
+            self.btn_new_profile,
+            self.btn_dup_profile,
+            self.btn_rename_profile,
+            self.btn_select_all,
+            self.btn_select_none,
+            self.btn_reset_default,
+        ):
+            btn.setEnabled(not running)
+        self.btn_del_profile.setEnabled(not running and len(self._store.profiles) > 1)
+        for chip in self._catalog_btns.values():
+            chip.setEnabled(not running)
+        for row in self._rows:
+            row.set_interactive_enabled(not running)
+
+    def reset_all_states(self) -> None:
+        for row in self._rows:
+            row.set_state("idle")
+
+    def set_item_state(self, uid_or_task_id: str, state: str, note: str = "") -> None:
+        row = self._row_by_uid.get(uid_or_task_id)
+        if row is not None:
+            row.set_state(state, note)
+            return
+        for r in self._rows:
+            if r.task_id == uid_or_task_id:
+                r.set_state(state, note)
+
+    def refresh_summaries(self) -> None:
+        for it in self.current_items():
+            row = self._row_by_uid.get(it.uid)
+            if row is not None:
+                row.set_summary(self._make_summary(it))
+
+    def refresh_stamina_targets(self) -> None:
+        for row in self._rows:
+            row.refresh_stamina_choices()
+        self.refresh_summaries()
+
+    # ---------- 内部 UI 构建与事件 ----------
+    def _make_summary(self, item: PipelineItem) -> str:
+        target, queue, sched_on = self._summary_provider()
+        return format_item_summary(
+            item,
+            global_stamina_target=target,
+            global_stamina_queue=queue,
+            global_schedule_enabled=sched_on,
+        )
+
+    def _rebuild_profile_tabs(self) -> None:
+        while self._profile_tabs_lay.count():
+            item = self._profile_tabs_lay.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._profile_btns.clear()
+        active_id = self.active_profile().id
+        cols = 5
+        for idx, prof in enumerate(self._store.profiles):
+            is_active = prof.id == active_id
+            btn = QPushButton(prof.name)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(28)
+            btn.setFont(font("sans", 8.8, bold=is_active))
+            if is_active:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: rgba(201, 169, 97, 52); color: {T.GOLD_HI};"
+                    f" border: 1px solid {T.GOLD}; border-radius: 5px; padding: 0 12px; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: rgba(14, 21, 42, 145); color: {T.SILVER};"
+                    f" border: 1px solid rgba(154, 169, 194, 65); border-radius: 5px; padding: 0 11px; }}"
+                    f"QPushButton:hover {{ color: {T.IVORY}; border-color: {T.GOLD_LO}; background: rgba(28, 42, 74, 185); }}"
+                )
+            btn.clicked.connect(lambda _c=False, pid=prof.id: self.select_profile(pid))
+            self._profile_tabs_lay.addWidget(btn, idx // cols, idx % cols)
+            self._profile_btns[prof.id] = btn
+        self._profile_tabs_lay.setColumnStretch(cols, 1)
+        self.btn_del_profile.setEnabled(not self._running and len(self._store.profiles) > 1)
+
+    def _rebuild_queue_rows(self) -> None:
+        while self.queue_container.vbox.count():
+            item = self.queue_container.vbox.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._rows.clear()
+        self._row_by_uid.clear()
+
+        items = self.current_items()
+        n = len(items)
+        for idx, item in enumerate(items):
+            row = PipelineItemRow(
+                idx + 1,
+                item,
+                self._make_summary(item),
+                expanded=(item.uid in self._expanded_uids),
+            )
+            row.set_index(idx + 1, can_up=(idx > 0), can_down=(idx < n - 1))
+            row.toggled.connect(self.set_item_enabled)
+            row.params_changed.connect(self.set_item_params)
+            row.move_requested.connect(self._on_row_move_requested)
+            row.duplicate_requested.connect(self.duplicate_item)
+            row.delete_requested.connect(self.remove_item)
+            if row.btn_expand is not None:
+                row.btn_expand.clicked.connect(lambda _c=False, r=row: self._sync_expanded_uid(r))
+            if self._running:
+                row.set_interactive_enabled(False)
+            self.queue_container.vbox.addWidget(row)
+            self._rows.append(row)
+            self._row_by_uid[item.uid] = row
+
+        self.queue_container.set_rows_ref(self._rows)
+        self.lbl_empty_queue.setVisible(n == 0)
+        self._update_counts_and_catalog()
+        self._sync_expand_all_button()
+
+    def _sync_expanded_uid(self, row: PipelineItemRow) -> None:
+        if row._expanded:
+            self._expanded_uids.add(row.uid)
+        else:
+            self._expanded_uids.discard(row.uid)
+        self._sync_expand_all_button()
+
+    def _sync_expand_all_button(self) -> None:
+        configurable = [r for r in self._rows if r.param_panel is not None]
+        if not configurable:
+            self.btn_expand_all.setText("全部展开")
+            self.btn_expand_all.setEnabled(False)
+            return
+        self.btn_expand_all.setEnabled(not self._running)
+        all_open = all(r._expanded for r in configurable)
+        self.btn_expand_all.setText("全部收起" if all_open else "全部展开")
+
+    def _on_row_move_requested(self, uid: str, delta: int) -> None:
+        idx = next((i for i, it in enumerate(self.current_items()) if it.uid == uid), -1)
+        if idx >= 0:
+            self.move_item(idx, idx + delta)
+
+    def _on_item_dropped(self, uid: str, drop_idx: int) -> None:
+        items = self.current_items()
+        from_idx = next((i for i, it in enumerate(items) if it.uid == uid), -1)
+        if from_idx < 0:
+            return
+        target = drop_idx - 1 if drop_idx > from_idx else drop_idx
+        self.move_item(from_idx, target)
+
+    def _update_counts_and_catalog(self) -> None:
+        items = self.current_items()
+        enabled_n = sum(1 for it in items if it.enabled)
+        self.lbl_queue_count.setText(f"已选 {enabled_n} / {len(items)} 项")
+
+        counts: dict[str, int] = {}
+        for it in items:
+            counts[it.task_id] = counts.get(it.task_id, 0) + 1
+        for tid, chip in self._catalog_btns.items():
+            chip.set_count(counts.get(tid, 0))
+
+    def _toggle_expand_all(self) -> None:
+        configurable = [r for r in self._rows if r.param_panel is not None]
+        if not configurable:
+            return
+        any_collapsed = any(not r._expanded for r in configurable)
+        for r in configurable:
+            r.set_expanded(any_collapsed)
+            self._sync_expanded_uid(r)
+        self.btn_expand_all.setText("全部收起" if any_collapsed else "全部展开")
+
+    def _toggle_catalog_body(self) -> None:
+        vis = not self._catalog_body.isVisible()
+        self._catalog_body.setVisible(vis)
+        self.btn_toggle_catalog.setText("收起 ∨" if vis else "展开 ›")
+
+    def _filter_catalog(self, text: str) -> None:
+        kw = str(text or "").strip().lower()
+        for sec, chips in self._cat_sections:
+            any_vis = False
+            for chip in chips:
+                spec = get_pipeline_task(chip.task_id)
+                hay = f"{spec.name} {spec.description} {spec.id}".lower()
+                ok = (not kw) or (kw in hay)
+                chip.setVisible(ok)
+                if ok:
+                    any_vis = True
+            sec.setVisible(any_vis)
+
+    # ---------- 弹窗交互 ----------
+    def _prompt_new_profile(self) -> None:
+        if self._running:
+            return
+        if len(self._store.profiles) >= MAX_PROFILES:
+            show_info(self, "方案数量已达上限", f"最多支持保存 {MAX_PROFILES} 套任务方案。")
+            return
+        default_name = f"自定义方案 {len(self._store.profiles) + 1}"
+        name, ok = PromptTextDialog.get_text(
+            self,
+            "新建任务方案",
+            "为新方案命名（创建后可自由增删、排序小任务）",
+            default_text=default_name,
+            ok_text="创建方案",
+            placeholder="例如：周末刷旅馆+周本",
+        )
+        if ok and name:
+            self.create_profile(name, items=())
+
+    def _prompt_duplicate_profile(self) -> None:
+        if self._running:
+            return
+        cur = self.active_profile()
+        name, ok = PromptTextDialog.get_text(
+            self,
+            "另存为新方案",
+            f"将「{cur.name}」的当前任务队列另存为一套新方案：",
+            default_text=f"{cur.name} 副本",
+            ok_text="另存为方案",
+        )
+        if ok and name:
+            self.duplicate_active_profile(name)
+
+    def _confirm_reset_active_profile(self) -> None:
+        if self._running:
+            return
+        cur = self.active_profile()
+        is_builtin = cur.id in {p.id for p in build_default_profiles()}
+        target_desc = f"「{cur.name}」的内置默认队列" if is_builtin else "标准日常默认 4 项队列"
+        if show_confirm(
+            self,
+            "恢复默认任务序列",
+            f"确定将当前方案「{cur.name}」恢复为{target_desc}吗？\n当前对该方案的排序与单条独立参数将被重置。",
+            ok_text="确认恢复",
+            cancel_text="取 消",
+            tone="warning",
+            default_cancel=True,
+        ):
+            self.reset_active_profile_to_default()
+
+    def _prompt_rename_profile(self) -> None:
+        if self._running:
+            return
+        cur = self.active_profile()
+        name, ok = PromptTextDialog.get_text(
+            self,
+            "重命名方案",
+            "输入新的方案名称：",
+            default_text=cur.name,
+            ok_text="保存名称",
+        )
+        if ok and name:
+            self.rename_active_profile(name)
+
+    def _confirm_delete_profile(self) -> None:
+        if self._running or len(self._store.profiles) <= 1:
+            return
+        cur = self.active_profile()
+        if show_confirm(
+            self,
+            "删除任务方案",
+            f"确定删除方案「{cur.name}」吗？（不会影响已保存的玩法设置与历史卷宗）",
+            ok_text="确认删除",
+            cancel_text="取 消",
+            tone="danger",
+            default_cancel=True,
+        ):
+            self.delete_active_profile()
+
+
+__all__ = [
+    "PipelineItemRow",
+    "PipelinePanel",
+]

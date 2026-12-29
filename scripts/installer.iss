@@ -33,7 +33,7 @@ WizardSmallImageFile=..\assets\icon\installer_small.bmp
 WizardImageStretch=yes
 UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppDisplayName} {#AppVersion}
-Compression=lzma2/normal
+Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern dark polar includetitlebar
 ArchitecturesAllowed=x64compatible
@@ -147,6 +147,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "
 [Run]
 ; SilverRoutine.exe 内嵌 UAC requireAdministrator，使用 shellexec 拉起确保兼容
 Filename: "{app}\{#AppExeName}"; Description: "立即启动 {#AppName}"; Flags: nowait postinstall skipifsilent shellexec
+; 软件内静默覆盖更新（携带 /SVHPAUTOUPDATE 参数）完成后自动拉起新版主程序
+Filename: "{app}\{#AppExeName}"; Flags: nowait postinstall shellexec; Check: ShouldAutoRestartAfterSilentUpdate
 Filename: "{#OfflineMapUrl}"; Description: "前往 GitHub 下载离线地图包（如前面尚未下载）"; Flags: nowait postinstall skipifsilent unchecked shellexec
 
 [Code]
@@ -162,6 +164,21 @@ begin
     Result := 'E:\{#AppName}'
   else
     Result := ExpandConstant('{autopf}\{#AppName}');
+end;
+
+function ShouldAutoRestartAfterSilentUpdate(): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/SVHPAUTOUPDATE') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
 end;
 
 procedure OpenOfflineMapGitHub(Sender: TObject);

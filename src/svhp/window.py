@@ -29,9 +29,18 @@ _GA_ROOT = 2
 _SW_MINIMIZE = 6
 _SW_RESTORE = 9
 _WM_CLOSE = 0x0010
+_MONITOR_DEFAULTTONEAREST = 2
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
 
 MIN_RECOMMENDED_WIDTH = 1280
 MIN_RECOMMENDED_HEIGHT = 720
+STANDARD_16_9_SIZES: tuple[tuple[int, int], ...] = (
+    (1920, 1080),
+    (1600, 900),
+    (1366, 768),
+    (1280, 720),
+)
 _KNOWN_ASPECT_RATIOS: tuple[tuple[str, float], ...] = (
     ("16:9", 16 / 9),
     ("16:10", 16 / 10),
@@ -452,6 +461,129 @@ def bring_to_foreground(hwnd: int, *, wait_s: float = 1.5, settle_s: float = 0.2
     if ok and settle_s > 0:
         time.sleep(settle_s)
     return ok
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def get_monitor_work_area(hwnd: int) -> tuple[int, int, int, int] | None:
+    """获取指定窗口所在显示器的工作区矩形 (left, top, right, bottom)（自动扣除任务栏）。"""
+    if not _IS_WINDOWS or not hwnd:
+        return None
+    try:
+        hmon = user32.MonitorFromWindow(wintypes.HWND(hwnd), wintypes.DWORD(_MONITOR_DEFAULTTONEAREST))
+        if not hmon:
+            return None
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return None
+        r = mi.rcWork
+        return int(r.left), int(r.top), int(r.right), int(r.bottom)
+    except Exception:
+        return None
+
+
+def pick_best_16_9_client_size(
+    work_w: int,
+    work_h: int,
+    *,
+    chrome_w: int = 16,
+    chrome_h: int = 40,
+) -> tuple[int, int]:
+    """按当前显示器工作区挑选最合适的标准 16:9 客户区尺寸（优先 1920×1080，放不下自动降档）。"""
+    avail_w = max(640, int(work_w) - max(0, int(chrome_w)))
+    avail_h = max(360, int(work_h) - max(0, int(chrome_h)))
+    for w, h in STANDARD_16_9_SIZES:
+        if w <= avail_w and h <= avail_h:
+            return w, h
+    # 极端小屏兜底：按可用空间计算最大内接 16:9 偶数尺寸
+    if avail_w / avail_h >= 16 / 9:
+        h = max(360, (avail_h // 2) * 2)
+        w = max(640, (int(round(h * 16 / 9)) // 2) * 2)
+    else:
+        w = max(640, (avail_w // 2) * 2)
+        h = max(360, (int(round(w * 9 / 16)) // 2) * 2)
+    return w, h
+
+
+def resize_window_to_16_9(
+    hwnd: int,
+    *,
+    target_size: tuple[int, int] | None = None,
+    settle_s: float = 0.25,
+) -> tuple[bool, str]:
+    """使用标准 Win32 SetWindowPos 将窗口化游戏调整为标准 16:9 客户区并居中，返回 (是否生效, 中文说明)。"""
+    if not _IS_WINDOWS:
+        return False, "当前系统不支持 Windows 窗口调整。"
+    info = window_info(hwnd)
+    if info is None or not info.is_visible:
+        return False, "未检测到可见的游戏窗口。"
+    if info.is_minimized:
+        restore_window(hwnd)
+        time.sleep(0.15)
+        info = window_info(hwnd)
+        if info is None or info.is_minimized:
+            return False, "游戏窗口处于最小化状态，未能恢复。"
+
+    cur_win_w = max(0, info.rect[2] - info.rect[0])
+    cur_win_h = max(0, info.rect[3] - info.rect[1])
+    chrome_w = max(0, cur_win_w - info.client_width)
+    chrome_h = max(0, cur_win_h - info.client_height)
+
+    work = get_monitor_work_area(hwnd)
+    if work is not None:
+        wl, wt, wr, wb = work
+        work_w = max(640, wr - wl)
+        work_h = max(360, wb - wt)
+    else:
+        wl, wt = 0, 0
+        work_w, work_h = 1920, 1080
+
+    if target_size is not None:
+        tw, th = int(target_size[0]), int(target_size[1])
+    else:
+        tw, th = pick_best_16_9_client_size(work_w, work_h, chrome_w=chrome_w, chrome_h=chrome_h)
+
+    win_w = tw + chrome_w
+    win_h = th + chrome_h
+    x = wl + max(0, (work_w - win_w) // 2)
+    y = wt + max(0, (work_h - win_h) // 2)
+
+    ok = bool(
+        user32.SetWindowPos(
+            wintypes.HWND(hwnd),
+            0,
+            int(x),
+            int(y),
+            int(win_w),
+            int(win_h),
+            wintypes.UINT(_SWP_NOZORDER | _SWP_NOACTIVATE),
+        )
+    )
+    if not ok:
+        return False, "系统拒绝调整游戏窗口尺寸（请确认已以管理员身份运行且游戏处于窗口化模式）。"
+
+    if settle_s > 0:
+        time.sleep(float(settle_s))
+
+    after = window_info(hwnd)
+    if after is None:
+        return False, "调整后未能重新读取游戏窗口信息。"
+    geom = diagnose_window_geometry(after.client_width, after.client_height)
+    if geom.ok:
+        return True, f"已将游戏窗口客户区调整为 {after.client_width}×{after.client_height}（{geom.ratio_label}）。"
+    return (
+        False,
+        f"窗口调整未完全生效（当前客户区仍为 {after.client_width}×{after.client_height}，{geom.summary}）。"
+        "若游戏处于全屏/无边框锁定模式，请先在游戏设置中切换为「窗口化」后再试。",
+    )
 
 
 def close_window_gracefully(hwnd: int, *, pid: int = 0, wait_s: float = 5.0) -> bool:

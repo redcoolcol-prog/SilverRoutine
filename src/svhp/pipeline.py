@@ -1,0 +1,887 @@
+"""自由组合任务方案（Pipeline）模型、本地持久化与统一编排执行引擎。
+
+设计原则：
+- 像一条龙工作流一样，允许玩家按方案自由增删、拖拽排序、勾选启停与重复添加小任务；
+- 支持串联「日常事务（历练清体力 / 城市地产 / 侦探行令 / 待办事项）」、
+  「城中玩法（咖啡工坊 / 希尔伯特旅馆 / 红藤秘弈）」与「辅助准备（调至深夜 0:00）」；
+- 每条任务可继承全局/玩法页默认配置，也可独立覆盖关键参数（副本、轮数、难度等）；
+- 跨任务节点统一执行安全回大世界复位（back_to_hud），全程支持 F8 急停与安全红线硬拦截，
+  离线回放与单元测试严禁发送真实键鼠输入（DryRunInput）。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+from svhp.capture import BlackFrameError
+from svhp.config import DATA_DIR, PIPELINES_PATH
+from svhp.diagnostics import save_failure_snapshot
+from svhp.engine import BotContext, StopRequested, TaskTimeoutError
+from svhp.ledger import record_ledger_entry
+from svhp.progress import filter_remaining_steps, load_daily_progress, record_step_progress
+from svhp.tasks.daily import DAILY_STEPS, is_retryable_step_error
+from svhp.tasks.nav import (
+    back_to_hud,
+    click_menu_entry,
+    click_menu_shortcut,
+    detect_page,
+    dismiss_benign_popup,
+    ensure_menu_page1,
+    find_menu_entry,
+    open_menu,
+)
+from svhp.tasks.stamina_data import (
+    DEFAULT_STAMINA_TARGET,
+    MAX_ROUNDS_SAFE,
+    CombatConfig,
+    StaminaPlanItem,
+    format_stamina_queue,
+    normalize_combat_config,
+    normalize_stamina_queue,
+    resolve_stamina_target,
+    stage_tier_label,
+)
+
+log = logging.getLogger("svhp")
+
+PIPELINE_SCHEMA_VERSION = 1
+MAX_PROFILES = 24
+MAX_ITEMS_PER_PROFILE = 40
+
+PIPELINE_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("daily", "日常事务"),
+    ("activity", "城中玩法"),
+)
+
+_DAILY_STEP_MAP = {s.id: s for s in DAILY_STEPS}
+
+
+@dataclass(frozen=True)
+class PipelineTaskSpec:
+    """可自由组合的小任务元信息。"""
+
+    id: str
+    name: str
+    category: str          # "daily" | "activity" | "utility"
+    description: str
+    icon_id: str
+    configurable: bool = False
+
+
+PIPELINE_CATALOG: tuple[PipelineTaskSpec, ...] = (
+    # --- 日常事务 ---
+    PipelineTaskSpec(
+        id="stamina",
+        name="历练清体力",
+        category="daily",
+        description="自动调至深夜 0:00 后前往历练副本、选阶战斗并领奖，支持独立指定副本/轮数或跟随全局排班",
+        icon_id="stamina",
+        configurable=True,
+    ),
+    PipelineTaskSpec(
+        id="estate",
+        name="城市地产收益",
+        category="daily",
+        description="收取城市地产累计收益、一键续派与流动沙龙巡检",
+        icon_id="estate",
+        configurable=False,
+    ),
+    PipelineTaskSpec(
+        id="battle_pass",
+        name="侦探行令检查",
+        category="daily",
+        description="领取纪事周经验与行录免费升级奖励（严禁点击付费升级）",
+        icon_id="battle_pass",
+        configurable=False,
+    ),
+    PipelineTaskSpec(
+        id="todo",
+        name="待办事项",
+        category="daily",
+        description="领取城中漫游活跃度任务与阶段礼盒",
+        icon_id="todo",
+        configurable=False,
+    ),
+    # --- 城中玩法（均支持从大世界自动寻路进入） ---
+    PipelineTaskSpec(
+        id="coffee",
+        name="咖啡工坊",
+        category="activity",
+        description="从大世界自动进入咖啡工坊执行货架识别与冲星连刷",
+        icon_id="coffee",
+        configurable=True,
+    ),
+    PipelineTaskSpec(
+        id="hilbert",
+        name="希尔伯特旅馆",
+        category="activity",
+        description="从大世界自动进入希尔伯特旅馆爬塔通关或第 1 关速刷",
+        icon_id="hilbert",
+        configurable=True,
+    ),
+    PipelineTaskSpec(
+        id="redvine",
+        name="红藤秘弈",
+        category="activity",
+        description="从大世界自动进入红藤秘弈全自动竞秘连刷",
+        icon_id="redvine",
+        configurable=True,
+    ),
+)
+
+_CATALOG_MAP: dict[str, PipelineTaskSpec] = {spec.id: spec for spec in PIPELINE_CATALOG}
+
+
+def list_pipeline_tasks(category: str | None = None) -> list[PipelineTaskSpec]:
+    """返回任务库全部小任务（可按分类过滤）。"""
+    if not category:
+        return list(PIPELINE_CATALOG)
+    return [spec for spec in PIPELINE_CATALOG if spec.category == category]
+
+
+def get_pipeline_task(task_id: str) -> PipelineTaskSpec:
+    """按任务 ID 查找小任务元信息。"""
+    key = str(task_id or "").strip()
+    if key not in _CATALOG_MAP:
+        raise KeyError(f"未知任务类型: {task_id!r}（可选: {', '.join(_CATALOG_MAP)}）")
+    return _CATALOG_MAP[key]
+
+
+def new_item_uid() -> str:
+    """生成短随机条目唯一 ID。"""
+    return f"it_{uuid.uuid4().hex[:8]}"
+
+
+def new_profile_id() -> str:
+    """生成短随机方案唯一 ID。"""
+    return f"pf_{uuid.uuid4().hex[:8]}"
+
+
+def normalize_item_params(task_id: str, raw: object) -> dict[str, Any]:
+    """按任务类型规范化单条任务的独立参数覆盖（空字典表示跟随全局/玩法页配置）。"""
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    tid = str(task_id or "").strip()
+
+    if tid == "stamina":
+        mode = str(raw.get("mode") or "global").strip()
+        if mode != "custom":
+            return {}
+        target = resolve_stamina_target(raw.get("target")).name
+        try:
+            rounds = max(0, min(MAX_ROUNDS_SAFE, int(raw.get("rounds", 0))))
+        except (TypeError, ValueError):
+            rounds = 0
+        try:
+            stage_tier = int(raw.get("stage_tier", -1))
+        except (TypeError, ValueError):
+            stage_tier = -1
+        if stage_tier not in (-1, 0, 1, 2, 3, 4, 5, 6):
+            stage_tier = -1
+        return {
+            "mode": "custom",
+            "target": target,
+            "rounds": rounds,
+            "stage_tier": stage_tier,
+        }
+
+    if tid == "coffee":
+        if str(raw.get("mode") or "saved").strip() != "custom":
+            return {}
+        tab = str(raw.get("tab") or "日常营业").strip()
+        if tab not in ("日常营业", "峰值营业"):
+            tab = "日常营业"
+        try:
+            max_rounds = max(1, min(30, int(raw.get("max_rounds", 1))))
+        except (TypeError, ValueError):
+            max_rounds = 1
+        return {
+            "mode": "custom",
+            "tab": tab,
+            "max_rounds": max_rounds,
+            "auto_advance_stage": bool(raw.get("auto_advance_stage", True)),
+            "claim_reward": bool(raw.get("claim_reward", True)),
+        }
+
+    if tid == "hilbert":
+        if str(raw.get("mode") or "saved").strip() != "custom":
+            return {}
+        play_mode = str(raw.get("play_mode") or "full_run").strip()
+        if play_mode not in ("full_run", "floor1_farm"):
+            play_mode = "full_run"
+        tier_name = str(raw.get("tier_name") or "辉煌岁月层级").strip()
+        if tier_name not in ("辉煌岁月层级", "窃语与秘辛层级", "摩登时代层级"):
+            tier_name = "辉煌岁月层级"
+        try:
+            difficulty = max(0, min(5, int(raw.get("difficulty", 0))))
+        except (TypeError, ValueError):
+            difficulty = 0
+        try:
+            max_rounds = max(1, min(30, int(raw.get("max_rounds", 1))))
+        except (TypeError, ValueError):
+            max_rounds = 1
+        door_preset = str(raw.get("door_preset") or "combat_steady").strip()
+        if door_preset not in ("combat_steady", "combat_high", "supply_fast"):
+            door_preset = "combat_steady"
+        return {
+            "mode": "custom",
+            "play_mode": play_mode,
+            "tier_name": tier_name,
+            "difficulty": difficulty,
+            "max_rounds": max_rounds,
+            "door_preset": door_preset,
+        }
+
+    if tid == "redvine":
+        if str(raw.get("mode") or "saved").strip() != "custom":
+            return {}
+        try:
+            character_index = max(0, min(6, int(raw.get("character_index", 0))))
+        except (TypeError, ValueError):
+            character_index = 0
+        max_diff = 8 if character_index in (0, 1) else 3
+        try:
+            difficulty = max(1, min(max_diff, int(raw.get("difficulty", 1))))
+        except (TypeError, ValueError):
+            difficulty = 1
+        try:
+            loops = max(1, min(50, int(raw.get("loops", 1))))
+        except (TypeError, ValueError):
+            loops = 1
+        return {
+            "mode": "custom",
+            "character_index": character_index,
+            "difficulty": difficulty,
+            "loops": loops,
+            "auto_advance": bool(raw.get("auto_advance", False)),
+            "claim_rewards": bool(raw.get("claim_rewards", True)),
+        }
+
+    return {}
+
+
+@dataclass(frozen=True)
+class PipelineItem:
+    """方案队列中的单条小任务实例（同一任务类型可多次出现，以 uid 区分）。"""
+
+    uid: str
+    task_id: str
+    enabled: bool = True
+    params: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "uid": self.uid,
+            "task_id": self.task_id,
+            "enabled": bool(self.enabled),
+        }
+        norm_p = normalize_item_params(self.task_id, self.params)
+        if norm_p:
+            payload["params"] = norm_p
+        return payload
+
+    @classmethod
+    def from_dict(cls, raw: object, *, used_uids: set[str] | None = None) -> PipelineItem | None:
+        if not isinstance(raw, dict):
+            return None
+        tid = str(raw.get("task_id") or "").strip()
+        if tid not in _CATALOG_MAP:
+            return None
+        uid = str(raw.get("uid") or "").strip()
+        if not uid or (used_uids is not None and uid in used_uids):
+            uid = new_item_uid()
+        if used_uids is not None:
+            used_uids.add(uid)
+        enabled = bool(raw.get("enabled", True))
+        params = normalize_item_params(tid, raw.get("params"))
+        return cls(uid=uid, task_id=tid, enabled=enabled, params=params)
+
+
+@dataclass(frozen=True)
+class PipelineProfile:
+    """一套命名的自由组合任务方案。"""
+
+    id: str
+    name: str
+    items: tuple[PipelineItem, ...] = ()
+
+    def enabled_items(self) -> list[PipelineItem]:
+        return [it for it in self.items if it.enabled]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "items": [it.to_dict() for it in self.items[:MAX_ITEMS_PER_PROFILE]],
+        }
+
+    @classmethod
+    def from_dict(cls, raw: object, *, used_ids: set[str] | None = None) -> PipelineProfile | None:
+        if not isinstance(raw, dict):
+            return None
+        name = str(raw.get("name") or "").strip()[:28]
+        if not name:
+            return None
+        pid = str(raw.get("id") or "").strip()
+        if not pid or (used_ids is not None and pid in used_ids):
+            pid = new_profile_id()
+        if used_ids is not None:
+            used_ids.add(pid)
+        raw_items = raw.get("items")
+        items: list[PipelineItem] = []
+        used_uids: set[str] = set()
+        if isinstance(raw_items, list):
+            for entry in raw_items[:MAX_ITEMS_PER_PROFILE]:
+                parsed = PipelineItem.from_dict(entry, used_uids=used_uids)
+                if parsed is not None:
+                    items.append(parsed)
+        return cls(id=pid, name=name, items=tuple(items))
+
+
+@dataclass(frozen=True)
+class PipelineStore:
+    """全部方案的集合及当前激活方案 ID。"""
+
+    active_profile_id: str
+    profiles: tuple[PipelineProfile, ...]
+
+    def active_profile(self) -> PipelineProfile:
+        for p in self.profiles:
+            if p.id == self.active_profile_id:
+                return p
+        return self.profiles[0]
+
+    def get_profile(self, profile_id: str) -> PipelineProfile | None:
+        for p in self.profiles:
+            if p.id == profile_id:
+                return p
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": PIPELINE_SCHEMA_VERSION,
+            "active_profile_id": self.active_profile().id,
+            "profiles": [p.to_dict() for p in self.profiles[:MAX_PROFILES]],
+        }
+
+
+def build_default_profiles(selected_daily_steps: Sequence[str] | None = None) -> tuple[PipelineProfile, ...]:
+    """构造内置默认方案集（兼容旧版 selected_steps 勾选状态）。"""
+    if selected_daily_steps is None:
+        enabled_set = {s.id for s in DAILY_STEPS}
+    else:
+        enabled_set = {str(x) for x in selected_daily_steps}
+
+    std_items = tuple(
+        PipelineItem(uid=f"std_{s.id}", task_id=s.id, enabled=(s.id in enabled_set))
+        for s in DAILY_STEPS
+    )
+    fast_items = (
+        PipelineItem(uid="fast_stamina", task_id="stamina", enabled=True),
+        PipelineItem(uid="fast_todo", task_id="todo", enabled=True),
+    )
+    combo_items = (
+        PipelineItem(uid="combo_stamina", task_id="stamina", enabled=True),
+        PipelineItem(uid="combo_estate", task_id="estate", enabled=True),
+        PipelineItem(uid="combo_bp", task_id="battle_pass", enabled=True),
+        PipelineItem(uid="combo_todo", task_id="todo", enabled=True),
+        PipelineItem(uid="combo_coffee", task_id="coffee", enabled=True),
+        PipelineItem(uid="combo_hilbert", task_id="hilbert", enabled=False),
+        PipelineItem(uid="combo_redvine", task_id="redvine", enabled=False),
+    )
+    return (
+        PipelineProfile(id="default_daily", name="标准日常", items=std_items),
+        PipelineProfile(id="fast_stamina", name="极速清体力", items=fast_items),
+        PipelineProfile(id="daily_activities", name="日常 + 城中玩法", items=combo_items),
+    )
+
+
+def load_pipeline_store(
+    path: Path = PIPELINES_PATH,
+    *,
+    legacy_selected_steps: Sequence[str] | None = None,
+) -> PipelineStore:
+    """读取本地自由组合方案配置；首次启动或损坏时自动从默认模板平滑初始化。"""
+    p = Path(path)
+    default_profiles = build_default_profiles(legacy_selected_steps)
+    default_store = PipelineStore(active_profile_id=default_profiles[0].id, profiles=default_profiles)
+    if not p.is_file():
+        return default_store
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return default_store
+        raw_profiles = raw.get("profiles")
+        if not isinstance(raw_profiles, list) or not raw_profiles:
+            return default_store
+        used_ids: set[str] = set()
+        profiles: list[PipelineProfile] = []
+        for entry in raw_profiles[:MAX_PROFILES]:
+            parsed = PipelineProfile.from_dict(entry, used_ids=used_ids)
+            if parsed is not None:
+                profiles.append(parsed)
+        if not profiles:
+            return default_store
+        active_id = str(raw.get("active_profile_id") or "").strip()
+        if not any(prof.id == active_id for prof in profiles):
+            active_id = profiles[0].id
+        return PipelineStore(active_profile_id=active_id, profiles=tuple(profiles))
+    except Exception:
+        return default_store
+
+
+def save_pipeline_store(store: PipelineStore, path: Path = PIPELINES_PATH) -> None:
+    """原子持久化方案集至 data/pipelines.json。"""
+    try:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(store.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(p)
+    except Exception as exc:
+        log.warning("保存自由任务方案失败（已忽略）：%s", exc)
+
+
+def format_item_summary(
+    item: PipelineItem,
+    *,
+    global_stamina_target: str = DEFAULT_STAMINA_TARGET,
+    global_stamina_queue: Sequence[StaminaPlanItem] = (),
+    global_schedule_enabled: bool = False,
+) -> str:
+    """生成任务卡片行内紧凑中文摘要（类似 MaaEnd 行内参数提示）。"""
+    tid = item.task_id
+    params = normalize_item_params(tid, item.params)
+
+    if tid == "stamina":
+        if params.get("mode") == "custom":
+            spec = resolve_stamina_target(params.get("target"))
+            rounds = int(params.get("rounds", 0))
+            rounds_txt = f"{rounds} 轮" if rounds > 0 else "刷空精力"
+            tier = int(params.get("stage_tier", -1))
+            tier_txt = f" · {stage_tier_label(tier)}" if tier >= 0 else ""
+            return f"独立指定：{spec.name} · {rounds_txt}{tier_txt}"
+        if global_schedule_enabled and global_stamina_queue:
+            return f"多本排班 · {format_stamina_queue(global_stamina_queue)}"
+        spec = resolve_stamina_target(global_stamina_target)
+        return f"{spec.category} · {spec.name}"
+
+    if tid == "coffee":
+        if params.get("mode") == "custom":
+            tab = str(params.get("tab", "日常营业"))
+            rounds = int(params.get("max_rounds", 1))
+            adv = "自动冲星" if params.get("auto_advance_stage", True) else "固定关卡"
+            return f"独立指定：{tab} · {rounds} 轮 · {adv}"
+        return "跟随「城中玩法 → 咖啡工坊」配置 · 大世界自动寻路"
+
+    if tid == "hilbert":
+        if params.get("mode") == "custom":
+            pm = "第1关速刷" if params.get("play_mode") == "floor1_farm" else "完整爬塔"
+            diff = int(params.get("difficulty", 0))
+            diff_txt = f"难度 {diff}" if diff > 0 else "自动最高难度"
+            rounds = int(params.get("max_rounds", 1))
+            return f"独立指定：{pm} · {diff_txt} · {rounds} 轮"
+        return "跟随「城中玩法 → 希尔伯特旅馆」配置 · 大世界自动寻路"
+
+    if tid == "redvine":
+        if params.get("mode") == "custom":
+            ch = int(params.get("character_index", 0))
+            ch_txt = f"角色 {ch:02d}" if ch > 0 else "当前角色"
+            diff = int(params.get("difficulty", 1))
+            loops = int(params.get("loops", 1))
+            adv = " · 自动闯关" if params.get("auto_advance", False) else ""
+            return f"独立指定：{ch_txt} · 难度 {diff} · {loops} 轮{adv}"
+        return "跟随「城中玩法 → 红藤秘弈」配置 · 大世界自动寻路"
+
+    if tid == "estate":
+        return "收取地产收益 · 自动续派 · 流动沙龙巡检"
+    if tid == "battle_pass":
+        return "纪事收周经验 · 行录领免费奖励"
+    if tid == "todo":
+        return "领取活跃度任务与阶段礼盒"
+    spec = _CATALOG_MAP.get(tid)
+    return spec.description if spec else tid
+
+
+def is_standard_daily_sequence(items: Sequence[PipelineItem]) -> bool:
+    """判断启用条目是否为纯标准日常任务且无重复（可与今日断点进度完美联动）。"""
+    enabled = [it for it in items if it.enabled]
+    if not enabled:
+        return False
+    seen: set[str] = set()
+    for it in enabled:
+        if it.task_id not in _DAILY_STEP_MAP:
+            return False
+        if it.task_id in seen:
+            return False
+        seen.add(it.task_id)
+    return True
+
+
+ItemCallback = Callable[[str, str, str, str], None]  # (uid, task_id, status, message)
+
+
+def _safe_return_to_hud(ctx: BotContext, *, max_esc: int = 8) -> None:
+    """在串联不同任务/玩法之间，稳健退回大世界主界面或 Esc 菜单。"""
+    if ctx.dry_run:
+        return
+    try:
+        st = back_to_hud(ctx, max_esc=max_esc)
+        if st.page in ("hud", "menu"):
+            return
+    except StopRequested:
+        raise
+    except Exception as exc:
+        log.debug("节点间首次返回主界面未直接命中（%s），尝试关闭良性弹窗后再复位", exc)
+
+    # 二次兜底：尝试关闭玩法结算/提示弹窗再按 ESC 退回
+    for _ in range(3):
+        ctx.check_stop()
+        try:
+            frame = ctx.grab()
+            if detect_page(frame.image, ctx.ocr).page in ("hud", "menu"):
+                return
+            if dismiss_benign_popup(ctx, frame=frame):
+                ctx.sleep(0.5)
+                continue
+        except BlackFrameError:
+            ctx.sleep(0.5)
+            continue
+        ctx.press("esc", cooldown_s=0.6)
+    back_to_hud(ctx, max_esc=4)
+
+
+def _run_coffee_node(ctx: BotContext, params: dict[str, Any], *, data_dir: Path) -> str:
+    from svhp.activities.coffee import CoffeeConfig, load_coffee_config, run_coffee
+
+    base_cfg = load_coffee_config(data_dir / "activities" / "coffee.json")
+    if params.get("mode") == "custom":
+        cfg = replace(
+            base_cfg,
+            start_mode="navigate",
+            tab=str(params.get("tab", base_cfg.tab)),
+            max_rounds=int(params.get("max_rounds", base_cfg.max_rounds)),
+            auto_advance_stage=bool(params.get("auto_advance_stage", base_cfg.auto_advance_stage)),
+            claim_reward=bool(params.get("claim_reward", base_cfg.claim_reward)),
+        )
+    else:
+        cfg = replace(base_cfg, start_mode="navigate")
+    if not isinstance(cfg, CoffeeConfig):
+        cfg = CoffeeConfig(start_mode="navigate")
+    return run_coffee(ctx, cfg)
+
+
+def _run_hilbert_node(ctx: BotContext, params: dict[str, Any], *, data_dir: Path) -> str:
+    from svhp.activities.hilbert import HilbertConfig, load_hilbert_config, run_hilbert
+
+    base_cfg = load_hilbert_config(data_dir / "activities" / "hilbert.json")
+    if params.get("mode") == "custom":
+        cfg = replace(
+            base_cfg,
+            start_mode="navigate",
+            play_mode=str(params.get("play_mode", base_cfg.play_mode)),
+            tier_name=str(params.get("tier_name", base_cfg.tier_name)),
+            difficulty=int(params.get("difficulty", base_cfg.difficulty)),
+            max_rounds=int(params.get("max_rounds", base_cfg.max_rounds)),
+            door_preset=str(params.get("door_preset", base_cfg.door_preset)),
+        )
+    else:
+        cfg = replace(base_cfg, start_mode="navigate")
+    if not isinstance(cfg, HilbertConfig):
+        cfg = HilbertConfig(start_mode="navigate")
+    return run_hilbert(ctx, cfg)
+
+
+def _run_redvine_node(ctx: BotContext, params: dict[str, Any], *, data_dir: Path) -> str:
+    from svhp.activities.redvine.runner import load_redvine_config, run_redvine
+
+    base_cfg = load_redvine_config(data_dir / "activities" / "redvine.json")
+    if params.get("mode") == "custom":
+        cfg = replace(
+            base_cfg,
+            entry_mode="world",
+            character_index=int(params.get("character_index", base_cfg.character_index)),
+            difficulty=int(params.get("difficulty", base_cfg.difficulty)),
+            loops=int(params.get("loops", base_cfg.loops)),
+            auto_advance=bool(params.get("auto_advance", base_cfg.auto_advance)),
+            claim_rewards=bool(params.get("claim_rewards", base_cfg.claim_rewards)),
+        ).normalized()
+    else:
+        cfg = replace(base_cfg, entry_mode="world").normalized()
+    return run_redvine(ctx, cfg)
+
+
+def run_pipeline(
+    ctx: BotContext,
+    items: Sequence[PipelineItem],
+    *,
+    profile_name: str = "自定义方案",
+    on_item: ItemCallback | None = None,
+    auto_enter_world: bool = False,
+    stamina_target: str = DEFAULT_STAMINA_TARGET,
+    stamina_queue: Sequence[StaminaPlanItem] | None = None,
+    combat_config: CombatConfig | None = None,
+    progress_path: Path | None = None,
+    ledger_path: Path | None = None,
+    data_dir: Path = DATA_DIR,
+    resume: bool = False,
+    ensure_simplified_setup: bool = False,
+    on_simplified_checked: Callable[[], None] | None = None,
+    retry_failed_step: bool = False,
+) -> str:
+    """按顺序执行自由组合任务队列（支持日常 4 项、三大城中玩法与调深夜串联）。"""
+    active_items = [it for it in items if it.enabled]
+    if not active_items:
+        raise ValueError("当前方案未勾选任何小任务，请至少勾选 1 项后再出发。")
+
+    notify: ItemCallback = on_item or (lambda *_: None)
+    use_daily_progress = is_standard_daily_sequence(active_items)
+
+    if resume and use_daily_progress and progress_path is not None:
+        prog = load_daily_progress(progress_path)
+        for it in active_items:
+            if prog.steps.get(it.task_id) == "done":
+                notify(it.uid, it.task_id, "done", "今日已完成（断点跳过）")
+        remain_ids = set(filter_remaining_steps([it.task_id for it in active_items], prog))
+        if not remain_ids:
+            return "[断点续跑] 所选方案今日已全部完成，无需重复执行"
+        active_items = [it for it in active_items if it.task_id in remain_ids]
+
+    if auto_enter_world and not ctx.dry_run:
+        from svhp.launcher import enter_game_world
+
+        enter_game_world(ctx, timeout_s=120.0)
+        ctx.sleep(1.2)
+
+    frame = ctx.grab()
+    start = detect_page(frame.image, ctx.ocr)
+    if start.page not in ("hud", "menu") and not ctx.dry_run:
+        if dismiss_benign_popup(ctx, frame=frame):
+            ctx.sleep(0.5)
+            frame = ctx.grab()
+            start = detect_page(frame.image, ctx.ocr)
+    if start.page not in ("hud", "menu"):
+        raise RuntimeError(f"请先停在大世界主界面或 Esc 菜单页再启动方案（当前：{start.reason}）")
+
+    # 离线演练模式：严禁发真输入，仅输出完整计划串联与菜单入口校验
+    if ctx.dry_run:
+        labels: list[str] = []
+        for it in active_items:
+            spec = get_pipeline_task(it.task_id)
+            summary = format_item_summary(
+                it,
+                global_stamina_target=stamina_target,
+                global_stamina_queue=stamina_queue or (),
+                global_schedule_enabled=bool(stamina_queue),
+            )
+            labels.append(f"{spec.name}({summary})")
+            notify(it.uid, it.task_id, "planned", summary)
+        if start.page == "hud":
+            open_menu(ctx)
+        elif start.page == "menu" and ensure_menu_page1(ctx):
+            for it in active_items:
+                dstep = _DAILY_STEP_MAP.get(it.task_id)
+                if dstep is not None and dstep.menu_entry:
+                    hit = find_menu_entry(frame.image, ctx.ocr, dstep.menu_entry)
+                    if hit is None:
+                        notify(it.uid, it.task_id, "failed", f"未定位入口「{dstep.menu_entry}」")
+                        raise RuntimeError(f"Esc 菜单页未定位到入口「{dstep.menu_entry}」")
+        return f"[演练] 方案「{profile_name}」计划依次执行 {len(active_items)} 项：{' -> '.join(labels)}"
+
+    # 实机执行：逐条串联并保证节点间回到大世界主界面
+    from svhp.tasks.game_time import ensure_night_time_for_stamina
+    from svhp.tasks.stamina import run_stamina_queue, run_stamina_target
+
+    base_combat = normalize_combat_config(combat_config)
+    global_queue = normalize_stamina_queue(stamina_queue) if stamina_queue else ()
+    simplified_done = not ensure_simplified_setup
+    results: list[str] = []
+    t0_all = ctx._clock()
+
+    for idx, it in enumerate(active_items, 1):
+        ctx.check_stop()
+        spec = get_pipeline_task(it.task_id)
+        params = normalize_item_params(it.task_id, it.params)
+        step_t0 = ctx._clock()
+        log.info("=== [%d/%d] 开始执行：%s (%s) ===", idx, len(active_items), spec.name, it.task_id)
+        notify(it.uid, it.task_id, "running", "进行中")
+
+        def _execute_node_once() -> str:
+            nonlocal simplified_done
+            tid = it.task_id
+
+            if tid in _DAILY_STEP_MAP:
+                dstep = _DAILY_STEP_MAP[tid]
+                if tid == "stamina" and base_combat.auto_night_time:
+                    try:
+                        ensure_night_time_for_stamina(ctx)
+                    except StopRequested:
+                        raise
+                    except Exception as exc:
+                        log.warning("自动调深夜 0:00 跳过（%s），继续清体力", exc)
+                if tid == "stamina" and not simplified_done and base_combat.mode in ("auto", "simplified"):
+                    from svhp.tasks.combat_setup import ensure_simplified_combat_mode
+
+                    try:
+                        ensure_simplified_combat_mode(ctx)
+                        simplified_done = True
+                        if on_simplified_checked is not None:
+                            on_simplified_checked()
+                    except StopRequested:
+                        raise
+                    except Exception as exc:
+                        log.warning("首次检查简化战斗模式跳过（%s），继续清体力", exc)
+
+                cur_f = ctx.grab()
+                if not dstep.ready_check(cur_f.image, ctx.ocr):
+                    open_menu(ctx)
+                    ensure_menu_page1(ctx)
+                    if dstep.menu_shortcut:
+                        click_menu_shortcut(ctx, dstep.menu_shortcut)
+                    elif dstep.menu_entry:
+                        click_menu_entry(ctx, dstep.menu_entry)
+                    ctx.wait_for(
+                        lambda f: True if dstep.ready_check(f.image, ctx.ocr) else None,
+                        timeout_s=10.0,
+                        poll_s=0.4,
+                        desc=f"{dstep.name} 页面",
+                    )
+
+                if tid == "stamina":
+                    if params.get("mode") == "custom":
+                        node_target = resolve_stamina_target(params.get("target")).name
+                        node_rounds = int(params.get("rounds", 0))
+                        node_tier = int(params.get("stage_tier", -1))
+                        eff_combat = (
+                            replace(base_combat, stage_tier=node_tier)
+                            if node_tier >= 0
+                            else base_combat
+                        )
+                        if node_rounds > 0:
+                            step_msg = run_stamina_queue(
+                                ctx,
+                                (StaminaPlanItem(node_target, node_rounds),),
+                                combat_config=eff_combat,
+                                default_target=node_target,
+                            )
+                        else:
+                            step_msg = run_stamina_target(ctx, node_target, combat_config=eff_combat)
+                    else:
+                        step_msg = (
+                            run_stamina_queue(ctx, global_queue, combat_config=base_combat, default_target=stamina_target)
+                            if global_queue
+                            else run_stamina_target(ctx, stamina_target, combat_config=base_combat)
+                        )
+                else:
+                    step_msg = dstep.runner(ctx)
+                _safe_return_to_hud(ctx, max_esc=5)
+                return step_msg
+
+            if tid == "coffee":
+                msg_c = _run_coffee_node(ctx, params, data_dir=data_dir)
+                _safe_return_to_hud(ctx, max_esc=8)
+                return msg_c
+
+            if tid == "hilbert":
+                msg_h = _run_hilbert_node(ctx, params, data_dir=data_dir)
+                _safe_return_to_hud(ctx, max_esc=8)
+                return msg_h
+
+            if tid == "redvine":
+                msg_r = _run_redvine_node(ctx, params, data_dir=data_dir)
+                _safe_return_to_hud(ctx, max_esc=8)
+                return msg_r
+
+            raise RuntimeError(f"暂不支持编排执行任务类型：{tid}")
+
+        try:
+            try:
+                msg = _execute_node_once()
+            except BaseException as first_exc:
+                if not (retry_failed_step and is_retryable_step_error(first_exc)):
+                    raise
+                log.warning(
+                    "方案任务「%s」首次执行异常（%s），正在安全复位至主界面并自动重试 1 次...",
+                    spec.name,
+                    first_exc,
+                )
+                notify(it.uid, it.task_id, "running", "偶发异常，正在安全复位重试...")
+                try:
+                    _safe_return_to_hud(ctx, max_esc=6)
+                    reset_state = detect_page(ctx.grab().image, ctx.ocr)
+                except StopRequested:
+                    raise
+                except Exception as reset_exc:
+                    log.warning("任务「%s」复位失败（%s），放弃自动重试", spec.name, reset_exc)
+                    raise first_exc from None
+                if reset_state.page not in ("hud", "menu"):
+                    log.warning("任务「%s」复位后未回到主界面（%s），放弃自动重试", spec.name, reset_state.reason)
+                    raise first_exc from None
+                ctx.sleep(0.8)
+                msg = _execute_node_once()
+                log.info("方案任务「%s」自动复位重试成功！", spec.name)
+
+            log.info("=== [%d/%d] 完成 %s：%s ===", idx, len(active_items), spec.name, msg)
+            results.append(f"{it.task_id}: {msg}")
+        except BaseException as exc:
+            notify(it.uid, it.task_id, "failed", str(exc))
+            if use_daily_progress and progress_path is not None:
+                record_step_progress(it.task_id, "failed", progress_path)
+            if isinstance(exc, (TaskTimeoutError, RuntimeError)) and not isinstance(exc, StopRequested):
+                stats = ctx.ocr.cache_stats() if hasattr(ctx.ocr, "cache_stats") else None
+                snap = save_failure_snapshot(f"pipeline_{it.task_id}", exc, ctx.last_frame, ocr_stats=stats)
+                if snap is not None:
+                    log.warning("已保存脱敏诊断快照：%s", snap)
+            raise
+
+        notify(it.uid, it.task_id, "done", msg)
+        if use_daily_progress and progress_path is not None:
+            record_step_progress(it.task_id, "done", progress_path)
+        if ledger_path is not None:
+            record_ledger_entry(
+                it.task_id,
+                duration_s=ctx._clock() - step_t0,
+                summary=msg,
+                path=ledger_path,
+            )
+
+    summary_all = f"方案「{profile_name}」完成（共 {len(results)} 项）：" + " | ".join(results)
+    if ledger_path is not None:
+        record_ledger_entry(
+            "daily" if use_daily_progress else "pipeline",
+            duration_s=ctx._clock() - t0_all,
+            summary=summary_all,
+            path=ledger_path,
+        )
+    return summary_all
+
+
+__all__ = [
+    "ItemCallback",
+    "MAX_ITEMS_PER_PROFILE",
+    "MAX_PROFILES",
+    "PIPELINE_CATALOG",
+    "PIPELINE_CATEGORIES",
+    "PIPELINE_SCHEMA_VERSION",
+    "PipelineItem",
+    "PipelineProfile",
+    "PipelineStore",
+    "PipelineTaskSpec",
+    "build_default_profiles",
+    "format_item_summary",
+    "get_pipeline_task",
+    "is_standard_daily_sequence",
+    "list_pipeline_tasks",
+    "load_pipeline_store",
+    "new_item_uid",
+    "new_profile_id",
+    "normalize_item_params",
+    "run_pipeline",
+    "save_pipeline_store",
+]

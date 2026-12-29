@@ -118,6 +118,8 @@ HOTKEY_SLOTS: tuple[tuple[str, str, str], ...] = (
     ("undo", "撤销上一条勾选", "Ctrl+F10"),
     ("clickthrough", "穿透 ↔ 交互模式", "F11"),
     ("overlay_mode", "浮窗三态（展开/胶囊/隐藏）", "F12"),
+    ("floor_up", "室内上一层 / 返回地表", "Alt+PgUp"),
+    ("floor_down", "室内下一层 / 进入附近室内", "Alt+PgDn"),
 )
 HOTKEY_LABELS: dict[str, str] = {k: lbl for k, lbl, _ in HOTKEY_SLOTS}
 HOTKEY_DEFAULTS: dict[str, str] = {k: dft for k, _, dft in HOTKEY_SLOTS}
@@ -224,7 +226,7 @@ def _default_binding(slot: str) -> HotkeyBinding:
 
 @dataclass(frozen=True)
 class HotkeyMap:
-    """雷达 6 大快捷键完整映射（未配置/损坏字段自动回退默认值）。"""
+    """雷达快捷键完整映射（未配置/损坏字段自动回退默认值）。"""
 
     bigmap: HotkeyBinding = field(default_factory=lambda: _default_binding("bigmap"))
     mark: HotkeyBinding = field(default_factory=lambda: _default_binding("mark"))
@@ -232,6 +234,8 @@ class HotkeyMap:
     undo: HotkeyBinding = field(default_factory=lambda: _default_binding("undo"))
     clickthrough: HotkeyBinding = field(default_factory=lambda: _default_binding("clickthrough"))
     overlay_mode: HotkeyBinding = field(default_factory=lambda: _default_binding("overlay_mode"))
+    floor_up: HotkeyBinding = field(default_factory=lambda: _default_binding("floor_up"))
+    floor_down: HotkeyBinding = field(default_factory=lambda: _default_binding("floor_down"))
 
     def get(self, slot: str) -> HotkeyBinding:
         return getattr(self, slot)

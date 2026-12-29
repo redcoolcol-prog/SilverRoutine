@@ -34,6 +34,36 @@ try {
     $SizeMB = [math]::Round(((Get-ChildItem -Recurse -File $OutDir | Measure-Object -Property Length -Sum).Sum / 1MB), 1)
     Write-Host "[SilverRoutine] 构建完成：$ExePath（目录总大小约 ${SizeMB} MB）" -ForegroundColor Green
 
+    # 写入冻结运行时指纹 _internal\runtime_meta.json（供客户端判断是否可走 <1MB 轻量补丁更新）
+    Write-Host "[SilverRoutine] 正在生成运行时指纹 _internal\runtime_meta.json ..." -ForegroundColor Cyan
+    $MetaScript = @'
+import json
+import sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1]).resolve()
+out_meta = Path(sys.argv[2]).resolve()
+sys.path.insert(0, str(repo_root / "src"))
+
+import svhp
+from svhp.updater import compute_runtime_hash
+
+rh = compute_runtime_hash(repo_root / "uv.lock", repo_root / "svhp.spec")
+payload = {
+    "runtime_hash": rh,
+    "base_version": svhp.__version__,
+    "python": f"{sys.version_info.major}.{sys.version_info.minor}",
+}
+out_meta.parent.mkdir(parents=True, exist_ok=True)
+out_meta.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+print(f"runtime_hash={rh}, base_version={svhp.__version__}")
+'@
+    $MetaPath = Join-Path $OutDir "_internal\runtime_meta.json"
+    $MetaScript | & $Py -X utf8 - $RepoRoot $MetaPath
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $MetaPath)) {
+        throw "生成 runtime_meta.json 失败（退出码 $LASTEXITCODE）"
+    }
+
     # 内置合规与隐私净度自检
     Write-Host "[SilverRoutine] 正在执行产物合规与净度自检..." -ForegroundColor Cyan
     $AllItems = Get-ChildItem -Recurse -Force $OutDir

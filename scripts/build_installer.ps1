@@ -144,7 +144,7 @@ for p in sorted(internal_dir.rglob("*")):
         raise RuntimeError(f"便携包净度检查未通过：{rel}")
     files.append((p, f"SilverRoutine/{rel}"))
 
-with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
     for src, arcname in files:
         zf.write(src, arcname)
 
@@ -159,18 +159,129 @@ print(f"便携包已写入 {len(files)} 个文件：{out_zip.name}")
     $ZipHash = (Get-FileHash -Algorithm SHA256 $PortableZip).Hash.ToLowerInvariant()
     Write-Host "[SilverRoutine] 便携包构建完成：$PortableZip（约 ${ZipSizeMB} MB）" -ForegroundColor Green
 
+    # 额外构建 <1MB 纯代码轻量补丁包 dist\SilverRoutine-Patch-<version>.zip（仅含 svhp/**/*.py 与 patch_meta.json）
+    $PatchZip = Join-Path $RepoRoot "dist\SilverRoutine-Patch-$Version.zip"
+    if (Test-Path $PatchZip) {
+        Remove-Item -Force $PatchZip
+    }
+    Write-Host "[SilverRoutine] 正在生成轻量纯代码补丁包：$PatchZip ..." -ForegroundColor Cyan
+    $PatchZipScript = @'
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+repo_root = Path(sys.argv[1]).resolve()
+internal_dir = Path(sys.argv[2]).resolve()
+out_zip = Path(sys.argv[3]).resolve()
+version = sys.argv[4]
+sys.path.insert(0, str(repo_root / "src"))
+
+from svhp.updater import compute_runtime_hash
+
+meta_file = internal_dir / "runtime_meta.json"
+if meta_file.is_file():
+    rh = str(json.loads(meta_file.read_text(encoding="utf-8")).get("runtime_hash") or "").strip().lower()
+else:
+    rh = compute_runtime_hash(repo_root / "uv.lock", repo_root / "svhp.spec")
+    meta_file.write_text(
+        json.dumps({"runtime_hash": rh, "base_version": version}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+src_svhp = repo_root / "src" / "svhp"
+py_files = sorted(p for p in src_svhp.rglob("*.py") if p.is_file() and "__pycache__" not in p.parts)
+if not py_files:
+    raise RuntimeError("未找到可打包的 src/svhp Python 源码")
+
+patch_meta = {
+    "schema_version": 1,
+    "version": version,
+    "runtime_hash": rh,
+}
+
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    zf.writestr("patch_meta.json", json.dumps(patch_meta, ensure_ascii=False, indent=2) + "\n")
+    for p in py_files:
+        arc = f"svhp/{p.relative_to(src_svhp).as_posix()}"
+        zf.write(p, arc)
+
+print(rh)
+'@
+    $RuntimeHash = ($PatchZipScript | & $Py -X utf8 - $RepoRoot $InternalDir $PatchZip $Version | Select-Object -Last 1).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $PatchZip) -or -not $RuntimeHash) {
+        throw "轻量纯代码补丁包生成失败（退出码 $LASTEXITCODE）"
+    }
+    $PatchSizeKB = [math]::Round(((Get-Item $PatchZip).Length / 1KB), 1)
+    $PatchHash = (Get-FileHash -Algorithm SHA256 $PatchZip).Hash.ToLowerInvariant()
+    Write-Host "[SilverRoutine] 轻量补丁包构建完成：$PatchZip（约 ${PatchSizeKB} KB，runtime_hash=$RuntimeHash）" -ForegroundColor Green
+
     # 生成标准 SHA256SUMS.txt（UTF-8 无 BOM，两空格分隔兼容 sha256sum -c）
     $SumsPath = Join-Path $RepoRoot "dist\SHA256SUMS.txt"
+    $SetupLeaf = Split-Path -Leaf $SetupExe
+    $ZipLeaf = Split-Path -Leaf $PortableZip
+    $PatchLeaf = Split-Path -Leaf $PatchZip
     $SumsLines = @(
-        "$SetupHash  $(Split-Path -Leaf $SetupExe)",
-        "$ZipHash  $(Split-Path -Leaf $PortableZip)"
+        "$SetupHash  $SetupLeaf",
+        "$ZipHash  $ZipLeaf",
+        "$PatchHash  $PatchLeaf"
     ) -join "`n"
     [System.IO.File]::WriteAllText($SumsPath, "$SumsLines`n", (New-Object System.Text.UTF8Encoding($false)))
 
-    Write-Host "[SilverRoutine] 发行三件套全部就绪：" -ForegroundColor Green
-    Write-Host "  1. $(Split-Path -Leaf $SetupExe)  (${SetupSizeMB} MB)  SHA256=$SetupHash" -ForegroundColor Gray
-    Write-Host "  2. $(Split-Path -Leaf $PortableZip)  (${ZipSizeMB} MB)  SHA256=$ZipHash" -ForegroundColor Gray
-    Write-Host "  3. $(Split-Path -Leaf $SumsPath)" -ForegroundColor Gray
+    # 同步生成机器可读的 update-manifest.json（含真实文件大小、SHA-256 与 runtime_hash）
+    $ManifestPath = Join-Path $RepoRoot "dist\update-manifest.json"
+    $SetupBytes = (Get-Item $SetupExe).Length
+    $ZipBytes = (Get-Item $PortableZip).Length
+    $PatchBytes = (Get-Item $PatchZip).Length
+    $RepoSlug = "redcoolcol-prog/SilverRoutine"
+    $TagName = "v$Version"
+    $DlBase = "https://github.com/$RepoSlug/releases/download/$TagName"
+    $ManifestObj = [ordered]@{
+        schema_version = 1
+        name           = "SilverRoutine"
+        version        = $Version
+        tag            = $TagName
+        runtime_hash   = $RuntimeHash
+        repository     = "https://github.com/$RepoSlug"
+        release_url    = "https://github.com/$RepoSlug/releases/tag/$TagName"
+        sha256sums_url = "$DlBase/SHA256SUMS.txt"
+        mirrors        = @()
+        assets         = @(
+            [ordered]@{
+                kind        = "setup"
+                name        = $SetupLeaf
+                url         = "$DlBase/$SetupLeaf"
+                size        = $SetupBytes
+                sha256      = $SetupHash
+                recommended = $true
+            },
+            [ordered]@{
+                kind        = "portable"
+                name        = $ZipLeaf
+                url         = "$DlBase/$ZipLeaf"
+                size        = $ZipBytes
+                sha256      = $ZipHash
+                recommended = $false
+            },
+            [ordered]@{
+                kind        = "patch"
+                name        = $PatchLeaf
+                url         = "$DlBase/$PatchLeaf"
+                size        = $PatchBytes
+                sha256      = $PatchHash
+                recommended = $false
+            }
+        )
+    }
+    $ManifestJson = ($ManifestObj | ConvertTo-Json -Depth 6) + "`n"
+    [System.IO.File]::WriteAllText($ManifestPath, $ManifestJson, (New-Object System.Text.UTF8Encoding($false)))
+
+    Write-Host "[SilverRoutine] 发行产物全部就绪：" -ForegroundColor Green
+    Write-Host "  1. $SetupLeaf  (${SetupSizeMB} MB)  SHA256=$SetupHash" -ForegroundColor Gray
+    Write-Host "  2. $ZipLeaf  (${ZipSizeMB} MB)  SHA256=$ZipHash" -ForegroundColor Gray
+    Write-Host "  3. $PatchLeaf  (${PatchSizeKB} KB)  SHA256=$PatchHash" -ForegroundColor Gray
+    Write-Host "  4. $(Split-Path -Leaf $SumsPath)" -ForegroundColor Gray
+    Write-Host "  5. $(Split-Path -Leaf $ManifestPath)  (runtime_hash=$RuntimeHash)" -ForegroundColor Gray
 }
 finally {
     Pop-Location

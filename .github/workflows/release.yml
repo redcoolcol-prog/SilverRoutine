@@ -70,8 +70,21 @@ jobs:
       - name: 构建纯净独立程序（含合规与净度自检）
         run: powershell -ExecutionPolicy Bypass -File scripts\build_exe.ps1 -Clean
 
-      - name: 构建 Windows 发行三件套（Setup / Portable / SHA256SUMS）
+      - name: 构建 Windows 发行套件（Setup / Portable / Patch / SHA256SUMS / Manifest）
         run: powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
+
+      - name: 对 update-manifest.json 生成并校验 Ed25519 离线签名
+        env:
+          SVHP_UPDATE_SIGNING_KEY: ${{ secrets.SVHP_UPDATE_SIGNING_KEY }}
+        run: |
+          $pub = (uv run python -X utf8 -c "from svhp.config import UPDATE_MANIFEST_PUBLIC_KEY_HEX as k; print(k)").Trim()
+          if ($env:SVHP_UPDATE_SIGNING_KEY) {
+            uv run python -X utf8 scripts/sign_manifest.py sign dist/update-manifest.json --check-pubkey $pub
+          } elseif ($env:GITHUB_REF_TYPE -eq "tag" -and $pub) {
+            throw "正式发版缺少 SVHP_UPDATE_SIGNING_KEY，无法生成客户端强制校验所需的 Ed25519 签名！"
+          } else {
+            Write-Host "演练构建未配置 SVHP_UPDATE_SIGNING_KEY，跳过签名步骤。"
+          }
 
       - name: 上传构建产物至 Workflow Artifact
         uses: actions/upload-artifact@v4
@@ -80,8 +93,11 @@ jobs:
           path: |
             dist/SilverRoutine-Setup-${{ steps.ver.outputs.version }}.exe
             dist/SilverRoutine-Portable-${{ steps.ver.outputs.version }}.zip
+            dist/SilverRoutine-Patch-${{ steps.ver.outputs.version }}.zip
             dist/SHA256SUMS.txt
-          if-no-files-found: error
+            dist/update-manifest.json
+            dist/update-manifest.json.sig
+          if-no-files-found: warn
           retention-days: 14
 
       - name: 组装 Release 说明
@@ -130,4 +146,50 @@ jobs:
           files: |
             dist/SilverRoutine-Setup-${{ steps.ver.outputs.version }}.exe
             dist/SilverRoutine-Portable-${{ steps.ver.outputs.version }}.zip
+            dist/SilverRoutine-Patch-${{ steps.ver.outputs.version }}.zip
             dist/SHA256SUMS.txt
+            dist/update-manifest.json
+            dist/update-manifest.json.sig
+
+      - name: 同步 0 元国内秒更通道分支（release-channel，单提交不膨仓）
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $chDir = Join-Path $env:RUNNER_TEMP "svhp_release_channel"
+          if (Test-Path $chDir) { Remove-Item -Recurse -Force $chDir }
+          New-Item -ItemType Directory -Path $chDir | Out-Null
+
+          Copy-Item "dist\SilverRoutine-Patch-$v.zip" (Join-Path $chDir "SilverRoutine-Patch-$v.zip")
+          Copy-Item "dist\update-manifest.json" (Join-Path $chDir "update-manifest.json")
+          Copy-Item "dist\update-manifest.json" (Join-Path $chDir "update-manifest-$v.json")
+          if (Test-Path "dist\update-manifest.json.sig") {
+            Copy-Item "dist\update-manifest.json.sig" (Join-Path $chDir "update-manifest.json.sig")
+            Copy-Item "dist\update-manifest.json.sig" (Join-Path $chDir "update-manifest-$v.json.sig")
+          }
+
+          # 顺手生成最新只读 version.json（继承 site/version.json 中的 mirrors 列表与更新摘要）
+          $verJsonOut = Join-Path $chDir "version.json"
+          uv run python -X utf8 -c "import json, sys; from pathlib import Path; m = json.loads(Path('dist/update-manifest.json').read_text(encoding='utf-8')); sv = json.loads(Path('site/version.json').read_text(encoding='utf-8')) if Path('site/version.json').is_file() else {}; p = {'name': 'SilverRoutine', 'version': m['version'], 'tag': m['tag'], 'channel': 'stable', 'runtime_hash': m.get('runtime_hash', ''), 'repository': m['repository'], 'release_url': m['release_url'], 'sha256sums_url': m['sha256sums_url'], 'manifest_url': f'https://github.com/redcoolcol-prog/SilverRoutine/releases/download/{m[\"tag\"]}/update-manifest.json', 'summary': str(sv.get('summary') or f'SilverRoutine {m[\"tag\"]}'), 'assets': m.get('assets', []), 'mirrors': sv.get('mirrors', [])}; Path(sys.argv[1]).write_text(json.dumps(p, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')" $verJsonOut
+
+          Push-Location $chDir
+          try {
+            git init -q
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -q --orphan release-channel
+            git add .
+            git commit -q -m "chore(release-channel): publish v$v patch & signed manifest"
+            $remoteUrl = "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+            git push --force $remoteUrl HEAD:refs/heads/release-channel
+          } finally {
+            Pop-Location
+          }
+
+          # 静默触发 jsDelivr 缓存刷新（免费接口，失败不影响发版）
+          foreach ($f in @("version.json", "update-manifest.json", "update-manifest.json.sig")) {
+            try {
+              Invoke-WebRequest -Uri "https://purge.jsdelivr.net/gh/${{ github.repository }}@release-channel/$f" -TimeoutSec 5 | Out-Null
+            } catch {
+              Write-Host "jsDelivr 缓存刷新跳过（$f）：$($_.Exception.Message)"
+            }
+          }

@@ -19,6 +19,45 @@ from svhp.capture import BlackFrameError
 from svhp.coords import NormBox
 from svhp.engine import BotContext, TaskTimeoutError, register_task
 from svhp.tasks.nav import ROI_HUD_KEYS, detect_page
+from svhp.tasks.stamina_data import (
+    BUILTIN_STAMINA_CATEGORIES,
+    BUILTIN_STAMINA_TARGETS,
+    CLAIM_MODES,
+    COMBAT_MODES,
+    DEFAULT_STAMINA_QUEUE,
+    DEFAULT_STAMINA_TARGET,
+    DOUBLE_COST,
+    MAX_ROUNDS_SAFE,
+    MAX_STAMINA_PRESETS,
+    SINGLE_COST,
+    STAGE_TIERS,
+    STAMINA_CATEGORIES,
+    STAMINA_TARGETS,
+    WEEKLY_BOSS_COST,
+    CombatConfig,
+    StaminaPlanItem,
+    StaminaPreset,
+    StaminaTargetSpec,
+    _STAGE_TIER_NAMES,
+    _TARGET_MAP,
+    _VALID_CLAIM_MODES,
+    _VALID_COMBAT_MODES,
+    active_stamina_override_counts,
+    apply_stamina_target_overrides,
+    combat_mode_label,
+    format_stamina_queue,
+    get_stamina_targets,
+    list_stamina_categories,
+    load_stamina_target_overrides,
+    normalize_combat_config,
+    normalize_stamina_presets,
+    normalize_stamina_queue,
+    parse_stamina_target_dict,
+    reset_stamina_targets_to_builtin,
+    resolve_stamina_target,
+    stage_tier_label,
+    stamina_targets_by_category,
+)
 from svhp.tasks.todo import ROI_TABS as ROI_TODO_TABS
 from svhp.vision import MatchResult, OcrBox, OcrEngine, find_text
 
@@ -49,10 +88,6 @@ ROI_POPUP_CONFIRM: NormBox = (0.50, 0.65, 0.72, 0.77)    # 仅右侧「领取奖
 ROI_RESULT_TITLE: NormBox = (0.40, 0.18, 0.60, 0.28)     # 结算页顶部「历练成功」
 ROI_RESULT_BTNS: NormBox = (0.25, 0.85, 0.75, 0.96)      # 结算页底部「退出历练 / 再来一次」
 
-SINGLE_COST = 30
-DOUBLE_COST = 60
-WEEKLY_BOSS_COST = 60
-MAX_ROUNDS_SAFE = 10
 POST_COMBAT_SETTLE_S = 2.5  # 战斗结束后静候光团与距离浮标生成稳定的时长（秒）
 
 _STAMINA_RE = re.compile(r"(\d{1,3})\s*/\s*(\d{2,3})")
@@ -60,291 +95,6 @@ _WEEKLY_RE = re.compile(r"(\d{1,2})\s*/\s*(\d{1,2})")
 _OBJ_PROGRESS_RE = re.compile(r"(\d{1,2})\s*/\s*(\d{1,2})")
 _SHORT_DIST_RE = re.compile(r"^(\d{1,2})\s*M$", re.IGNORECASE)
 _REFILL_BLOCK_WORDS = ("补充精力", "精力不足", "购买精力", "使用晶体", "消耗晶体", "稳定剂", "充值", "购买")
-
-STAMINA_CATEGORIES: tuple[str, ...] = (
-    "日常筹备",
-    "行装整顿",
-    "手法积累",
-    "潜质探索",
-    "重案回顾",
-)
-
-STAGE_TIERS: tuple[tuple[int, str], ...] = (
-    (0, "自动最高阶（推荐）"),
-    (1, "一阶"),
-    (2, "二阶"),
-    (3, "三阶"),
-    (4, "四阶"),
-    (5, "五阶"),
-    (6, "六阶"),
-)
-_STAGE_TIER_NAMES: dict[int, str] = {
-    1: "一阶",
-    2: "二阶",
-    3: "三阶",
-    4: "四阶",
-    5: "五阶",
-    6: "六阶",
-}
-
-
-@dataclass(frozen=True)
-class StaminaTargetSpec:
-    name: str
-    desc: str
-    card_roi: NormBox
-    go_norm: tuple[float, float]
-    category: str = "日常筹备"
-    layout: str = "grid"              # "grid"（横版多列卡）| "tall"（竖版长卡）
-    scroll_axis: str = "none"         # "none" | "horizontal" | "vertical"
-    single_cost: int = SINGLE_COST    # 单次消耗精力（30 或 60）
-    allow_double: bool = True         # 是否支持双倍领取（重案回顾为 False）
-    direct_stage_page: bool = False   # 点击「前往」是否直达选阶页（重案回顾为 True）
-    has_weekly_limit: bool = False    # 选阶页是否含「本周可收取奖励次数」（重案回顾为 True）
-    has_team_confirm: bool = False    # 点「进入历练」后是否经过搭档「开始战斗」确认页
-    has_intro_cg: bool = False        # 进本后是否有约 10s 不可操作开场 CG
-
-
-# 5 大分类、25 个副本（前 3 项保持原有日常筹备顺序以严格向后兼容）
-STAMINA_TARGETS: tuple[StaminaTargetSpec, ...] = (
-    # --- 日常筹备（1×3 横卡，30 精力，支持双倍） ---
-    StaminaTargetSpec("实战锻炼", "阅历提升材料（经验书）", (0.28, 0.27, 0.50, 0.50), (0.453, 0.426), category="日常筹备"),
-    StaminaTargetSpec("动机分析", "动机加深材料", (0.48, 0.27, 0.70, 0.50), (0.651, 0.426), category="日常筹备"),
-    StaminaTargetSpec("资金筹集", "盎司（基础货币）", (0.68, 0.27, 0.90, 0.50), (0.849, 0.426), category="日常筹备"),
-    # --- 行装整顿（4 列竖卡横向拖拽翻页，30 精力，支持双倍） ---
-    StaminaTargetSpec("狼王的狩猎", "火与烬 / 城市的螺丝", (0.28, 0.27, 0.43, 0.82), (0.351, 0.775), category="行装整顿", layout="tall", scroll_axis="horizontal"),
-    StaminaTargetSpec("督察的管制", "嗨，方块杰克 / 狩猎与被猎", (0.43, 0.27, 0.58, 0.82), (0.498, 0.774), category="行装整顿", layout="tall", scroll_axis="horizontal"),
-    StaminaTargetSpec("乱党的骚动", "服务与保护 / 精英主义", (0.57, 0.27, 0.73, 0.82), (0.645, 0.774), category="行装整顿", layout="tall", scroll_axis="horizontal"),
-    StaminaTargetSpec("滚石的炮火", "天授君权 / 生命伪像", (0.72, 0.27, 0.88, 0.82), (0.793, 0.774), category="行装整顿", layout="tall", scroll_axis="horizontal"),
-    StaminaTargetSpec("异国的挑战", "街头泥土联盟 / 侍从的准则", (0.28, 0.27, 0.88, 0.82), (0.501, 0.774), category="行装整顿", layout="tall", scroll_axis="horizontal"),
-    StaminaTargetSpec("骑士的决斗", "比银河更早的光 / 医者的宣誓", (0.28, 0.27, 0.88, 0.82), (0.648, 0.774), category="行装整顿", layout="tall", scroll_axis="horizontal"),
-    StaminaTargetSpec("飞驰的灯影", "百年学术积累 / 降灵的私语", (0.28, 0.27, 0.88, 0.82), (0.796, 0.774), category="行装整顿", layout="tall", scroll_axis="horizontal"),
-    StaminaTargetSpec("逃犯的计谋", "群花与命运 / 天生银汤匙", (0.28, 0.27, 0.88, 0.82), (0.794, 0.775), category="行装整顿", layout="tall", scroll_axis="horizontal"),
-    # --- 手法积累（2×3 横卡，30 精力，支持双倍） ---
-    StaminaTargetSpec("英雄的道路", "手法钻研材料-英雄", (0.28, 0.27, 0.50, 0.47), (0.454, 0.425), category="手法积累"),
-    StaminaTargetSpec("护卫的刚韧", "手法钻研材料-护卫", (0.48, 0.27, 0.70, 0.47), (0.651, 0.425), category="手法积累"),
-    StaminaTargetSpec("凶手的执意", "手法钻研材料-凶手", (0.68, 0.27, 0.90, 0.47), (0.849, 0.425), category="手法积累"),
-    StaminaTargetSpec("亡者的谕示", "手法钻研材料-亡者", (0.28, 0.46, 0.50, 0.67), (0.453, 0.617), category="手法积累"),
-    StaminaTargetSpec("救星的援手", "手法钻研材料-救星", (0.48, 0.46, 0.70, 0.67), (0.651, 0.617), category="手法积累"),
-    StaminaTargetSpec("证人的裁决", "手法钻研材料-证人", (0.68, 0.46, 0.90, 0.67), (0.849, 0.617), category="手法积累"),
-    # --- 潜质探索（3 列多行横卡，第 3 行需下滚，30 精力，支持双倍） ---
-    StaminaTargetSpec("燃烧实验", "潜质突破材料-燃烧", (0.28, 0.27, 0.50, 0.47), (0.454, 0.425), category="潜质探索", scroll_axis="vertical"),
-    StaminaTargetSpec("凝结实验", "潜质突破材料-凝结", (0.48, 0.27, 0.70, 0.47), (0.651, 0.425), category="潜质探索", scroll_axis="vertical"),
-    StaminaTargetSpec("电激实验", "潜质突破材料-电激", (0.68, 0.27, 0.90, 0.47), (0.849, 0.425), category="潜质探索", scroll_axis="vertical"),
-    StaminaTargetSpec("重力实验", "潜质突破材料-重力", (0.28, 0.46, 0.50, 0.67), (0.453, 0.617), category="潜质探索", scroll_axis="vertical"),
-    StaminaTargetSpec("辐射实验", "潜质突破材料-辐射", (0.48, 0.46, 0.70, 0.67), (0.651, 0.617), category="潜质探索", scroll_axis="vertical"),
-    StaminaTargetSpec("纯化实验", "潜质突破材料-纯化", (0.68, 0.46, 0.90, 0.67), (0.849, 0.617), category="潜质探索", scroll_axis="vertical"),
-    StaminaTargetSpec("腐化实验", "潜质突破材料-腐化", (0.28, 0.54, 0.50, 0.78), (0.453, 0.713), category="潜质探索", scroll_axis="vertical"),
-    # --- 重案回顾（竖卡，60 精力单倍，点前往直达选阶页，含周次数限制 + 搭档编队页 + 10s 开场 CG） ---
-    StaminaTargetSpec(
-        "永恒与瞬息",
-        "瓶中小人胚胎（60精力/周限3次）",
-        (0.28, 0.27, 0.43, 0.82),
-        (0.350, 0.775),
-        category="重案回顾",
-        layout="tall",
-        scroll_axis="none",
-        single_cost=WEEKLY_BOSS_COST,
-        allow_double=False,
-        direct_stage_page=True,
-        has_weekly_limit=True,
-        has_team_confirm=True,
-        has_intro_cg=True,
-    ),
-)
-DEFAULT_STAMINA_TARGET = STAMINA_TARGETS[0].name
-_TARGET_MAP: dict[str, StaminaTargetSpec] = {t.name: t for t in STAMINA_TARGETS}
-
-
-def list_stamina_categories() -> tuple[str, ...]:
-    """返回全部支持的历练分类（保持展示顺序）。"""
-    return STAMINA_CATEGORIES
-
-
-def stamina_targets_by_category(category: str) -> tuple[StaminaTargetSpec, ...]:
-    """返回指定历练分类下的全部副本配置。"""
-    cat = str(category or "").strip()
-    return tuple(t for t in STAMINA_TARGETS if t.category == cat)
-
-
-def stage_tier_label(tier: int) -> str:
-    """将选阶数值转为中文标签（0 -> '自动最高阶'，1..6 -> '一阶'..'六阶'）。"""
-    return _STAGE_TIER_NAMES.get(int(tier), "自动最高阶")
-
-
-@dataclass(frozen=True)
-class StaminaPlanItem:
-    """体力排班单项：目标副本名称与计划轮数（1..MAX_ROUNDS_SAFE）。"""
-
-    target: str
-    rounds: int = 1
-
-    def to_dict(self) -> dict:
-        return {"target": self.target, "rounds": int(self.rounds)}
-
-
-DEFAULT_STAMINA_QUEUE: tuple[StaminaPlanItem, ...] = (
-    StaminaPlanItem("实战锻炼", 1),
-    StaminaPlanItem("动机分析", 2),
-    StaminaPlanItem("资金筹集", 1),
-)
-
-
-def normalize_stamina_queue(raw) -> tuple[StaminaPlanItem, ...]:
-    """规范化排班队列：仅保留有效日常筹备目标，轮数夹紧在 1..MAX_ROUNDS_SAFE。"""
-    if not isinstance(raw, (list, tuple)):
-        return ()
-    items: list[StaminaPlanItem] = []
-    for elem in raw:
-        if isinstance(elem, StaminaPlanItem):
-            tname, rraw = elem.target, elem.rounds
-        elif isinstance(elem, dict):
-            tname, rraw = elem.get("target"), elem.get("rounds", 1)
-        else:
-            continue
-        key = str(tname or "").strip()
-        if key not in _TARGET_MAP:
-            continue
-        try:
-            rounds = int(rraw)
-        except (TypeError, ValueError):
-            continue
-        if rounds <= 0:
-            continue
-        rounds = min(MAX_ROUNDS_SAFE, rounds)
-        items.append(StaminaPlanItem(key, rounds))
-    return tuple(items)
-
-
-def format_stamina_queue(queue: list[StaminaPlanItem] | tuple[StaminaPlanItem, ...]) -> str:
-    """生成紧凑排班文案（如「实战锻炼×1 → 动机分析×2 → 资金筹集×1」）。"""
-    if not queue:
-        return "未配置"
-    return " → ".join(f"{item.target}×{item.rounds}" for item in queue)
-
-COMBAT_MODES: tuple[tuple[str, str], ...] = (
-    ("auto", "自动识别（推荐：简化优先，否则主C）"),
-    ("simplified", "官方简化模式（左键连击 + 子弹时间应对）"),
-    ("main_carry", "主C站场 + 队友放Q（以主C位为主）"),
-    ("rotation", "4人平均轮切（1→2→3→4 依次输出）"),
-)
-_VALID_COMBAT_MODES = {m[0] for m in COMBAT_MODES}
-
-CLAIM_MODES: tuple[tuple[str, str], ...] = (
-    ("double", "优先双倍 · 满60耗60"),
-    ("single", "单倍领取 · 每轮耗30"),
-)
-_VALID_CLAIM_MODES = {m[0] for m in CLAIM_MODES}
-
-
-@dataclass(frozen=True)
-class CombatConfig:
-    """战斗、选阶、领奖倍率与战后寻光团策略配置（供 GUI「设置」页与脚本复用）。"""
-
-    mode: str = "auto"
-    main_slot: int = 1
-    sub_q_slots: tuple[int, ...] = (2, 3, 4)
-    sub_q_interval_s: float = 16.0
-    auto_defend: bool = True
-    reward_timeout_s: float = 65.0
-    claim_mode: str = "double"
-    stage_tier: int = 0  # 0=自动最高阶，1..6=一阶..六阶
-    auto_night_time: bool = True  # 清体力前自动将白天/黄昏调至深夜 0:00（提升室外光团识别率）
-
-    def to_dict(self) -> dict:
-        return {
-            "mode": self.mode,
-            "main_slot": int(self.main_slot),
-            "sub_q_slots": list(self.sub_q_slots),
-            "sub_q_interval_s": float(self.sub_q_interval_s),
-            "auto_defend": bool(self.auto_defend),
-            "reward_timeout_s": float(self.reward_timeout_s),
-            "claim_mode": self.claim_mode,
-            "stage_tier": int(self.stage_tier),
-            "auto_night_time": bool(self.auto_night_time),
-        }
-
-
-def normalize_combat_config(raw: CombatConfig | dict | None = None) -> CombatConfig:
-    """校验并规范化战斗策略配置，确保越界或旧配置安全回退。"""
-    if isinstance(raw, CombatConfig):
-        data = raw.to_dict()
-    elif isinstance(raw, dict):
-        data = raw
-    else:
-        return CombatConfig()
-
-    mode = str(data.get("mode") or "auto").strip()
-    if mode not in _VALID_COMBAT_MODES:
-        mode = "auto"
-
-    try:
-        main_slot = int(data.get("main_slot", 1))
-    except (TypeError, ValueError):
-        main_slot = 1
-    main_slot = max(1, min(4, main_slot))
-
-    raw_subs = data.get("sub_q_slots", (2, 3, 4))
-    subs: list[int] = []
-    if isinstance(raw_subs, (list, tuple, set)):
-        for item in raw_subs:
-            try:
-                slot = int(item)
-            except (TypeError, ValueError):
-                continue
-            if 1 <= slot <= 4 and slot != main_slot and slot not in subs:
-                subs.append(slot)
-    subs.sort()
-
-    try:
-        sub_interval = float(data.get("sub_q_interval_s", 16.0))
-    except (TypeError, ValueError):
-        sub_interval = 16.0
-    sub_interval = max(0.0, min(120.0, sub_interval))
-
-    auto_defend = bool(data.get("auto_defend", True))
-
-    try:
-        reward_timeout_s = float(data.get("reward_timeout_s", 65.0))
-    except (TypeError, ValueError):
-        reward_timeout_s = 65.0
-    reward_timeout_s = max(20.0, min(180.0, reward_timeout_s))
-
-    claim_mode = str(data.get("claim_mode") or "double").strip()
-    if claim_mode not in _VALID_CLAIM_MODES:
-        claim_mode = "double"
-
-    try:
-        stage_tier = int(data.get("stage_tier", 0))
-    except (TypeError, ValueError):
-        stage_tier = 0
-    stage_tier = max(0, min(6, stage_tier))
-
-    auto_night_time = bool(data.get("auto_night_time", True))
-
-    return CombatConfig(
-        mode=mode,
-        main_slot=main_slot,
-        sub_q_slots=tuple(subs),
-        sub_q_interval_s=sub_interval,
-        auto_defend=auto_defend,
-        reward_timeout_s=reward_timeout_s,
-        claim_mode=claim_mode,
-        stage_tier=stage_tier,
-        auto_night_time=auto_night_time,
-    )
-
-
-def combat_mode_label(mode: str) -> str:
-    for key, label in COMBAT_MODES:
-        if key == mode:
-            return label.split("（")[0]
-    return "自动识别"
-
-
-def resolve_stamina_target(name: str | None) -> StaminaTargetSpec:
-    key = str(name or "").strip()
-    return _TARGET_MAP.get(key, STAMINA_TARGETS[0])
 
 
 def parse_stamina(lines: list[OcrBox]) -> tuple[int, int] | None:
@@ -565,10 +315,52 @@ def find_reward_glow(image: np.ndarray) -> tuple[int, int, int, int] | None:
         if best is None or score > best[0]:
             best = (score, est_dist, cx, cy, ref_area)
 
-    if best is None:
-        return None
-    _, est_dist, cx, cy, ref_area = best
-    return est_dist, cx, cy, ref_area
+    if best is not None:
+        _, est_dist, cx, cy, ref_area = best
+        return est_dist, cx, cy, ref_area
+
+    # 暗场景自适应分支（如重案回顾「告别与焚毁」坠入炉心等昏暗熔炉场景）：
+    # 整帧偏暗（背景中位亮度<=75）时，奖励无限环在暗背景中呈显著蓝紫/靛紫辉光（H in [112,152], V>=bg+48）
+    bg_v = float(np.median(val))
+    if bg_v <= 75.0:
+        v_thr = max(98.0, bg_v + 48.0)
+        dark_ring = (
+            (hue >= 112)
+            & (hue <= 152)
+            & (sat >= 14)
+            & (sat <= 95)
+            & (val >= v_thr)
+        ).astype(np.uint8)
+        dark_ring = cv2.morphologyEx(dark_ring, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        n2, _, st2, cen2 = cv2.connectedComponentsWithStats(dark_ring, connectivity=8)
+        best_dark: tuple[float, int, int, int, int] | None = None
+        scale = (1920.0 * 1080.0) / max(1.0, float(w * h))
+        for i in range(1, n2):
+            area = int(st2[i, cv2.CC_STAT_AREA])
+            ref_area = int(round(area * scale))
+            if ref_area < 1200 or ref_area > 45000:
+                continue
+            bx, by = int(st2[i, cv2.CC_STAT_LEFT]), int(st2[i, cv2.CC_STAT_TOP])
+            bw, bh = int(st2[i, cv2.CC_STAT_WIDTH]), int(st2[i, cv2.CC_STAT_HEIGHT])
+            ratio = bw / max(1, bh)
+            if not (1.05 <= ratio <= 3.8):
+                continue
+            ya2, yb2 = max(0, by - 50), min(rh, by + bh + 50)
+            xa2, xb2 = max(0, bx - 60), min(rw, bx + bw + 60)
+            outer_bright = float((val[ya2:yb2, xa2:xb2] >= 150).mean())
+            if outer_bright >= 0.25:
+                continue
+            cx = x0 + int(round(float(cen2[i][0])))
+            cy = y0 + int(round(float(cen2[i][1])))
+            est_dist = 4 if ref_area >= 10000 else (8 if ref_area >= 3500 else 14)
+            score = float(ref_area)
+            if best_dark is None or score > best_dark[0]:
+                best_dark = (score, est_dist, cx, cy, ref_area)
+        if best_dark is not None:
+            _, est_dist, cx, cy, ref_area = best_dark
+            return est_dist, cx, cy, ref_area
+
+    return None
 
 
 def inspect_multiplier_popup(image: np.ndarray, ocr: OcrEngine) -> tuple[str, int | None, MatchResult | None]:
@@ -621,6 +413,7 @@ def _walk_to_hourglass_and_open(
         ),
         timeout_s=land_timeout_s,
         poll_s=0.5,
+        max_poll_s=0.9,
         desc="传送落地或「开启历练」提示",
     )
 
@@ -958,12 +751,47 @@ def _enter_lilian_session(
 
     if not spec.direct_stage_page:
         # 常规副本：地图定位页点击「快速移动」-> 落地接近沙漏/钟楼/表盘 -> 按 F
-        tp_frame, tp_btn = ctx.wait_for(
-            lambda f: find_text(ctx.read_ocr(f, roi=ROI_MAP_TP), ["快速移动"], min_confidence=0.75),
-            timeout_s=10.0,
-            poll_s=0.4,
-            desc="地图快速移动按钮",
-        )
+        tp_pred = lambda f: find_text(ctx.read_ocr(f, roi=ROI_MAP_TP), ["快速移动"], min_confidence=0.75)
+        try:
+            tp_frame, tp_btn = ctx.wait_for(
+                tp_pred,
+                timeout_s=6.0,
+                poll_s=0.4,
+                max_poll_s=0.8,
+                desc="地图快速移动按钮",
+            )
+        except TaskTimeoutError:
+            # 区分「前往首击被吞仍停在历练页」与「地图切图加载偏慢」
+            still_lilian = False
+            retry_frame = None
+            try:
+                retry_frame = ctx.grab()
+                still_lilian = is_lilian_page(retry_frame.image, ctx.ocr)
+            except BlackFrameError:
+                still_lilian = False
+            if still_lilian and retry_frame is not None:
+                log.info("点击「前往」后仍停在历练页，补点一次前往目标「%s」...", spec.name)
+                retry_frame, retry_go = _ensure_category_and_find_go(ctx, retry_frame, spec)
+                if retry_go is not None:
+                    ctx.click_match(retry_go, retry_frame, cooldown_s=0.8)
+                else:
+                    ctx.click_norm(*spec.go_norm, cooldown_s=0.8)
+                tp_frame, tp_btn = ctx.wait_for(
+                    tp_pred,
+                    timeout_s=10.0,
+                    poll_s=0.4,
+                    max_poll_s=0.9,
+                    desc="地图快速移动按钮",
+                )
+            else:
+                log.info("已离开历练页（地图加载中），继续等待「快速移动」按钮...")
+                tp_frame, tp_btn = ctx.wait_for(
+                    tp_pred,
+                    timeout_s=8.0,
+                    poll_s=0.4,
+                    max_poll_s=0.9,
+                    desc="地图快速移动按钮",
+                )
         ctx.click_match(tp_btn, tp_frame, cooldown_s=0.8)
         _walk_to_hourglass_and_open(ctx, spec)
     else:
@@ -1066,6 +894,7 @@ def _run_combat_loop(
                 _entry_probe,
                 timeout_s=max(5.0, float(entry_timeout_s)),
                 poll_s=0.5,
+                max_poll_s=0.9,
                 desc="进入历练战斗（含开场过场/CG）",
             )
         except TaskTimeoutError:
@@ -1652,14 +1481,27 @@ def _claim_and_step_next(
             _result_ready,
             timeout_s=10.0,
             poll_s=0.35,
+            max_poll_s=0.65,
             confirm=2,
             desc="历练成功结算页及操作按钮落稳",
         )
     except TaskTimeoutError:
+        # 若仍停留在领奖倍率弹窗说明「领取奖励」首击被吞，安全补点右侧「领取奖励」（仍严守买体力硬拦截）
+        try:
+            chk_popup_frame = ctx.grab()
+            p_st, _, p_btn = inspect_multiplier_popup(chk_popup_frame.image, ctx.ocr)
+            if p_st == "refill_blocked":
+                raise RuntimeError("检测到补充精力/购买提示，已硬拦截并安全停止")
+            if p_st == "ready" and p_btn is not None:
+                log.info("点击「领取奖励」后仍停在领奖弹窗，安全补点一次右侧「领取奖励」...")
+                ctx.click_match(p_btn, chk_popup_frame, cooldown_s=0.8)
+        except BlackFrameError:
+            pass
         res_frame, res_info = ctx.wait_for(
             lambda f: r if ((r := inspect_result_page(f.image, ctx.ocr))[0] and (r[1] is not None or r[2] is not None)) else None,
-            timeout_s=5.0,
+            timeout_s=10.0,
             poll_s=0.35,
+            max_poll_s=0.70,
             desc="历练成功结算页及操作按钮",
         )
 
@@ -1837,6 +1679,13 @@ def _reopen_todo_or_lilian(ctx: BotContext) -> None:
     frame = ctx.grab()
     if is_lilian_page(frame.image, ctx.ocr) or inspect_todo_page(frame.image, ctx.ocr).status != "unknown":
         return
+    # 重案回顾结算确认回城后可能短暂停留在选阶页（右下可见「进入历练」），先按 ESC 退回大世界或历练页
+    if find_text(ctx.read_ocr(frame, roi=ROI_STAGE_ENTER), ["进入历练"], min_confidence=0.75) is not None:
+        log.info("当前停留在选阶页，按 ESC 返回大世界/历练页...")
+        ctx.press("esc", cooldown_s=0.8 if not ctx.dry_run else 0.0)
+        frame = ctx.grab()
+        if is_lilian_page(frame.image, ctx.ocr) or inspect_todo_page(frame.image, ctx.ocr).status != "unknown":
+            return
     open_menu(ctx)
     ensure_menu_page1(ctx)
     click_menu_entry(ctx, "待办事项")

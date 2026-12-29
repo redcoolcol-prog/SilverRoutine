@@ -317,12 +317,13 @@ def test_activities_page_empty_and_custom_and_generic_panels():
 
 def test_launcher_window_auto_activity_mutex_and_shutdown(monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtWidgets import QApplication, QMessageBox
+    from PySide6.QtWidgets import QApplication
 
+    import svhp.gui.window as win_mod
     from svhp.gui import LauncherWindow
 
     infos: list[str] = []
-    monkeypatch.setattr(QMessageBox, "information", lambda _p, title, text: infos.append(f"{title}:{text}"))
+    monkeypatch.setattr(win_mod, "show_info", lambda _p, title, text, **_kw: infos.append(f"{title}:{text}"))
 
     with tempfile.TemporaryDirectory() as td:
         app = QApplication.instance() or QApplication([])

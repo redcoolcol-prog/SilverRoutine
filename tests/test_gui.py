@@ -118,7 +118,7 @@ def test_gui_window_constructs_offscreen():
             win._on_step_state("todo", "failed", "err")
             assert win.step_cards["todo"].state == "failed"
 
-            assert win.pages.count() == 5
+            assert win.pages.count() == 6
             # 本体不再持有雷达旧内部属性或设置中心雷达分类
             assert not hasattr(win, "settings_stack")
             assert not hasattr(win, "_radar_thread")
@@ -131,7 +131,7 @@ def test_gui_window_constructs_offscreen():
             assert radar_panel is not None
             assert radar_panel.controller.is_hotkey_timer_active
             # 设置页直接展示战斗策略配置切换与持久化
-            win.pages.setCurrentIndex(3)
+            win.pages.setCurrentIndex(4)
             idx_main_carry = win.combo_combat_mode.findData("main_carry")
             win.combo_combat_mode.setCurrentIndex(idx_main_carry)
             win.combo_main_slot.setCurrentIndex(win.combo_main_slot.findData(3))
@@ -456,6 +456,127 @@ def test_gui_update_banner_ignore_and_manual_check_offline(monkeypatch):
             app.processEvents()
 
 
+def test_gui_in_app_update_dialog_offline(tmp_path):
+    """离线验证软件内更新弹窗：源码模式提示、安装版校验下载交付与失败重试兜底。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    import svhp
+    from svhp.gui.dialogs import UpdateDownloadDialog
+    from svhp.updater import (
+        DownloadedUpdate,
+        ReleaseAsset,
+        UpdateCheckResult,
+        UpdateError,
+        UpdateLaunchResult,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    cur_ver = svhp.__version__
+    setup_url = "https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v9.9.9/SilverRoutine-Setup-9.9.9.exe"
+    res = UpdateCheckResult(
+        ok=True,
+        current_version=cur_ver,
+        latest_version="v9.9.9",
+        has_update=True,
+        summary="新增软件内一键更新",
+        body="## 更新内容\n- 支持软件内校验下载并覆盖安装",
+        assets=(ReleaseAsset("SilverRoutine-Setup-9.9.9.exe", setup_url, "setup", size=1024),),
+    )
+
+    # 1) 源码模式：隐藏一键更新按钮并提示 git pull / Release
+    dlg_src = UpdateDownloadDialog(res, install_mode="source", app_root=tmp_path)
+    try:
+        assert dlg_src.btn_action.isHidden()
+        assert "源码运行模式" in dlg_src.lbl_status.text()
+    finally:
+        dlg_src.close()
+        app.processEvents()
+
+    # 2) 安装版成功链路（全 mock，零网络零子进程）
+    quit_called: list[bool] = []
+    fake_exe = tmp_path / "SilverRoutine-Setup-9.9.9.exe"
+    fake_exe.write_bytes(b"ok")
+
+    def fake_download(asset, dest_dir, *, expected_sha256, on_progress=None, **kw):
+        if on_progress:
+            on_progress(512, 1024, 1024.0)
+            on_progress(1024, 1024, 1024.0)
+        return DownloadedUpdate(asset=asset, file_path=fake_exe, sha256=expected_sha256, total_bytes=1024)
+
+    def fake_launch(downloaded, *, mode, **kw):
+        return UpdateLaunchResult(mode=mode, command=(str(downloaded.file_path), "/SILENT"))
+
+    dlg_ok = UpdateDownloadDialog(
+        res,
+        install_mode="installer",
+        app_root=tmp_path,
+        data_dir=tmp_path / "data",
+        on_ready_to_quit=lambda: quit_called.append(True),
+        fetch_manifest_fn=lambda *_a, **_k: None,
+        fetch_mirrors_fn=lambda *_a, **_k: (),
+        fetch_sha256_fn=lambda _r, _a, **_k: "a" * 64,
+        download_fn=fake_download,
+        launch_fn=fake_launch,
+    )
+    try:
+        assert not dlg_ok.btn_action.isHidden()
+        assert dlg_ok.start_update() is True
+        import time
+
+        for _ in range(80):
+            app.processEvents()
+            if quit_called:
+                break
+            time.sleep(0.015)
+        assert dlg_ok._handover_done is True
+        assert dlg_ok.progress_bar.value() == 100
+        assert quit_called == [True]
+    finally:
+        dlg_ok.close()
+        app.processEvents()
+
+    # 3) 校验失败时展示明确中文报错并切换为「重试更新」
+    dlg_err = UpdateDownloadDialog(
+        res,
+        install_mode="installer",
+        app_root=tmp_path,
+        fetch_manifest_fn=lambda *_a, **_k: None,
+        fetch_mirrors_fn=lambda *_a, **_k: (),
+        fetch_sha256_fn=lambda _r, _a, **_k: (_ for _ in ()).throw(UpdateError("官方校验值获取失败")),
+    )
+    try:
+        assert dlg_err.start_update() is True
+        import time
+
+        for _ in range(60):
+            app.processEvents()
+            if not dlg_err._running:
+                break
+            time.sleep(0.01)
+        assert "官方校验值获取失败" in dlg_err.lbl_status.text()
+        assert dlg_err.btn_action.text() == "重试更新"
+        assert dlg_err.btn_action.isEnabled()
+    finally:
+        dlg_err.close()
+        app.processEvents()
+
+    # 4) 验证自定义加速镜像偏好持久化与 HTTPS 白名单过滤
+    from svhp.gui.prefs import LauncherPrefs, load_launcher_prefs, save_launcher_prefs
+
+    prefs_file = tmp_path / "mirror_prefs.json"
+    save_launcher_prefs(
+        LauncherPrefs(selected_steps=["stamina"], update_mirror_url="https://my-mirror.example.com/"),
+        prefs_file,
+    )
+    assert load_launcher_prefs(["stamina"], prefs_file).update_mirror_url == "https://my-mirror.example.com/"
+    save_launcher_prefs(
+        LauncherPrefs(selected_steps=["stamina"], update_mirror_url="http://insecure.example.com/"),
+        prefs_file,
+    )
+    assert load_launcher_prefs(["stamina"], prefs_file).update_mirror_url == ""
+
+
 def test_format_elapsed_duration_and_notify_pref_roundtrip(tmp_path):
     from svhp.gui.window import LauncherPrefs, format_elapsed_duration, load_launcher_prefs, save_launcher_prefs
 
@@ -513,15 +634,29 @@ def test_gui_copy_diagnostics_and_geometry_warning_offline(monkeypatch):
             assert "非 16:9" in win.tile_window.value
             assert "超宽屏" in win.tile_window.toolTip()
 
-            # 启动前几何体检：用户选 No 时温和阻断启动
-            warn_calls: list[str] = []
+            # 启动前几何体检：用户取消 -> 阻断；一键调整成功 -> 放行；一键调整失败 -> 告警阻断
+            prompt_calls: list[str] = []
             monkeypatch.setattr(
-                QMessageBox,
-                "warning",
-                lambda _parent, title, text, *_a, **_kw: (warn_calls.append(f"{title}:{text}"), QMessageBox.StandardButton.No)[1],
+                win,
+                "_prompt_window_geometry_choice",
+                lambda _w, g: (prompt_calls.append(g.summary), "cancel")[1],
             )
             assert win._confirm_window_geometry_before_run() is False
-            assert len(warn_calls) == 1 and "21:9" in warn_calls[0]
+            assert len(prompt_calls) == 1 and "21:9" in prompt_calls[0]
+
+            monkeypatch.setattr(win, "_prompt_window_geometry_choice", lambda _w, _g: "resize")
+            monkeypatch.setattr(win_mod, "resize_window_to_16_9", lambda hwnd: (True, f"已调整 hwnd={hwnd} 为 1920×1080"))
+            assert win._confirm_window_geometry_before_run() is True
+
+            warn_msgs: list[str] = []
+            monkeypatch.setattr(win_mod, "resize_window_to_16_9", lambda _hwnd: (False, "无边框锁定模式"))
+            monkeypatch.setattr(
+                win_mod,
+                "show_warning",
+                lambda _p, title, text, *_a, **_kw: warn_msgs.append(f"{title}:{text}"),
+            )
+            assert win._confirm_window_geometry_before_run() is False
+            assert len(warn_msgs) == 1 and "无边框锁定" in warn_msgs[0]
 
             # 一键复制脱敏诊断摘要（自动剔除 UID 与用户名路径）
             win._append_log(r"测试异常 UID:12345678 路径 C:\Users\Tester\secret.txt")
@@ -650,7 +785,7 @@ def test_gui_session_log_env_check_dialog_and_error_codes_offscreen(tmp_path):
         assert "55667788" not in logged
         assert "SecretBob" not in logged
 
-        # 打开一键环境体检弹窗（传入合成体检项，避免依赖真实游戏窗口）
+        # 打开一键环境体检弹窗（传入含 SR-1003 的合成体检项，验证提供「一键调整为 16:9」按钮）
         dlg = win.open_environment_check_dialog(
             items=[
                 EnvCheckItem("运行权限", "ok", "已以管理员身份运行"),
@@ -658,7 +793,185 @@ def test_gui_session_log_env_check_dialog_and_error_codes_offscreen(tmp_path):
             ]
         )
         assert dlg is not None and dlg.isVisible()
+        from svhp.gui.widgets import GoldButton
+
+        btn_texts = [b.text() for b in dlg.findChildren(GoldButton)]
+        assert "一键调整为 16:9" in btn_texts
         dlg.close()
+
+        # 验证单步自动重试开关默认开启且可关闭持久化
+        assert win.cb_retry_failed_step.isChecked() is True
+        win.cb_retry_failed_step.setChecked(False)
+        reloaded = load_launcher_prefs([s.id for s in DAILY_STEPS], tmp_path / "launcher_prefs.json")
+        assert reloaded.retry_failed_step is False
     finally:
         win.close()
+        app.processEvents()
+
+
+def test_pick_best_16_9_client_size_across_monitors():
+    """验证 16:10 笔记本、21:9 带鱼屏、常见 1080p 与极小屏下的标准 16:9 客户区选档。"""
+    from svhp.window import pick_best_16_9_client_size
+
+    assert pick_best_16_9_client_size(2560, 1552) == (1920, 1080)  # 2560×1600 16:10 扣任务栏
+    assert pick_best_16_9_client_size(3440, 1392) == (1920, 1080)  # 3440×1440 21:9 扣任务栏
+    assert pick_best_16_9_client_size(1920, 1152) == (1600, 900)   # 1920×1200 16:10 扣任务栏和边框后选 1600×900
+    assert pick_best_16_9_client_size(1920, 1032) == (1600, 900)   # 1080p 屏幕窗口化选 1600×900 防裁底
+    assert pick_best_16_9_client_size(1366, 728) == (1280, 720) or pick_best_16_9_client_size(1366, 728)[0] <= 1350
+    w, h = pick_best_16_9_client_size(1024, 600)
+    assert abs((w / h) - (16 / 9)) <= 0.03 and w % 2 == 0 and h % 2 == 0
+
+
+def test_post_run_action_tray_and_stamina_warn_prefs_and_flow(tmp_path, monkeypatch):
+    """离屏验证省心收尾配置兼容、双向联动、倒计时弹窗防误触、精力溢出一次性预警与托盘常驻退出。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from datetime import datetime, timedelta
+
+    from PySide6.QtWidgets import QApplication
+
+    import svhp.gui.window as win_mod
+    from svhp.gui.power import PostActionCountdownDialog
+    from svhp.gui.prefs import (
+        LauncherPrefs,
+        load_launcher_prefs,
+        normalize_stamina_warn_threshold,
+        save_launcher_prefs,
+    )
+    from svhp.gui.window import LauncherWindow
+    from svhp.ledger import StaminaRecoveryStatus
+
+    assert normalize_stamina_warn_threshold(0) == 0
+    assert normalize_stamina_warn_threshold(-10) == 0
+    assert normalize_stamina_warn_threshold(50) == 120
+    assert normalize_stamina_warn_threshold(300) == 240
+    assert normalize_stamina_warn_threshold(210) == 210
+
+    # 1) 旧版配置无损迁移：仅 close_game_after=True -> 自动识别为 post_run_action='close_game'
+    prefs_path = tmp_path / "launcher_prefs.json"
+    prefs_path.write_text('{"selected_steps":["stamina"],"close_game_after":true}', encoding="utf-8")
+    valid = [s.id for s in DAILY_STEPS]
+    migrated = load_launcher_prefs(valid, prefs_path)
+    assert migrated.post_run_action == "close_game"
+    assert migrated.close_game_after is True
+    assert migrated.minimize_to_tray is False
+    assert migrated.stamina_warn_threshold == 210
+
+    # 保存新字段并完整还原
+    save_launcher_prefs(
+        LauncherPrefs(
+            selected_steps=valid,
+            post_run_action="sleep_pc",
+            minimize_to_tray=True,
+            stamina_warn_threshold=220,
+        ),
+        prefs_path,
+    )
+    loaded = load_launcher_prefs(valid, prefs_path)
+    assert loaded.post_run_action == "sleep_pc"
+    assert loaded.close_game_after is True
+    assert loaded.minimize_to_tray is True
+    assert loaded.stamina_warn_threshold == 220
+
+    app = QApplication.instance() or QApplication([])
+
+    # 2) 防误触倒计时弹窗：默认突出取消按钮，倒计时归零自动 Accepted
+    cd_dlg = PostActionCountdownDialog("sleep_pc", countdown_s=2)
+    try:
+        assert "2 秒" in cd_dlg.lbl_countdown.text()
+        assert "休眠电脑" in cd_dlg.lbl_countdown.text()
+        assert cd_dlg.btn_cancel.primary is True
+        cd_dlg._on_tick()
+        assert cd_dlg.remaining_seconds == 1
+        cd_dlg._on_tick()
+        assert cd_dlg.result() == cd_dlg.DialogCode.Accepted
+    finally:
+        cd_dlg.close()
+
+    # 3) 主窗口联动、精力溢出一次性提醒、省心收尾防误触与托盘最小化/彻底退出
+    win = LauncherWindow(
+        prefs_path=prefs_path,
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    try:
+        assert win.selected_post_run_action() == "sleep_pc"
+        assert win.cb_close_after.isChecked() is True
+        assert win.cb_minimize_to_tray.isChecked() is True
+        assert win.selected_stamina_warn_threshold() == 220
+
+        # 双向联动：取消 cb_close_after -> 下拉归 none；下拉选熄屏 -> cb_close_after 自动勾选
+        win.cb_close_after.setChecked(False)
+        assert win.selected_post_run_action() == "none"
+        win.combo_post_action.setCurrentIndex(win.combo_post_action.findData("turn_off_display"))
+        assert win.cb_close_after.isChecked() is True
+        assert win.selected_post_run_action() == "turn_off_display"
+
+        # 精力溢出前提醒：首次达阈值提醒一次，重复调用同条记录自动去重不骚扰
+        notified: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            win,
+            "notify_desktop",
+            lambda title, body, **_kw: (notified.append((title, body)), True)[1],
+        )
+        now = datetime(2026, 12, 27, 20, 0, 0)
+        rec_near = StaminaRecoveryStatus(
+            has_record=True,
+            recorded_at=now - timedelta(hours=22),
+            recorded_remaining=5,
+            cap=240,
+            estimated_now=225,
+            seconds_to_full=5400,
+            full_at=now + timedelta(seconds=5400),
+            is_full=False,
+        )
+        assert win._check_stamina_overflow_warning(rec_near, now=now) is True
+        assert win._check_stamina_overflow_warning(rec_near, now=now) is False
+        assert len(notified) == 1 and "225/240" in notified[0][1]
+
+        # 省心收尾：任务失败绝不触发；用户取消倒计时绝不执行；确认后仅调对应电源钩子
+        power_calls: list[str] = []
+        monkeypatch.setattr(win_mod, "turn_off_display", lambda: (power_calls.append("display"), True)[1])
+        monkeypatch.setattr(win_mod, "suspend_computer", lambda: (power_calls.append("sleep"), True)[1])
+
+        win._active_post_action = "turn_off_display"
+        win._on_finished(False, "[SR-4002] 测试失败")
+        assert power_calls == []
+
+        monkeypatch.setattr(win, "_confirm_post_run_action", lambda _act, _sec: False)
+        assert win._execute_post_run_action("turn_off_display") is False
+        assert power_calls == []
+
+        monkeypatch.setattr(win, "_confirm_post_run_action", lambda _act, _sec: True)
+        assert win._execute_post_run_action("turn_off_display") is True
+        assert win._execute_post_run_action("sleep_pc") is True
+        assert power_calls == ["display", "sleep"]
+
+        # 托盘最小化拦截与彻底退出
+        class _FakeTray:
+            def __init__(self) -> None:
+                self.visible = True
+                self.messages: list[tuple[str, str]] = []
+
+            def isVisible(self) -> bool:
+                return self.visible
+
+            def showMessage(self, title: str, msg: str, *_a) -> None:
+                self.messages.append((title, msg))
+
+            def hide(self) -> None:
+                self.visible = False
+
+            def setToolTip(self, _txt: str) -> None:
+                pass
+
+        fake_tray = _FakeTray()
+        win._tray = fake_tray  # type: ignore[assignment]
+        win.show()
+        win.close()  # 开启 minimize_to_tray 时仅隐藏到托盘，不销毁
+        assert not win.isVisible()
+        assert fake_tray.visible is True
+        win.quit_application()  # 彻底退出必须放行并隐藏托盘
+        assert fake_tray.visible is False
+    finally:
+        win.quit_application()
         app.processEvents()

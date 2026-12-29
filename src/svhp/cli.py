@@ -160,6 +160,9 @@ def _cmd_check_samples(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    from svhp.tasks.stamina_data import apply_stamina_target_overrides
+
+    apply_stamina_target_overrides()
     spec = get_task(args.task)
     dry_run = bool(args.image)
     if not dry_run and not is_admin():
@@ -194,6 +197,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 progress_path=DAILY_PROGRESS_PATH if not dry_run else None,
                 ledger_path=DAILY_LEDGER_PATH if not dry_run else None,
                 resume=bool(getattr(args, "resume", False)),
+                retry_failed_step=not dry_run,
             )
         else:
             summary = spec.fn(ctx)

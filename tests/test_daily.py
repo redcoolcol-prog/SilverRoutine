@@ -339,3 +339,45 @@ def test_dismiss_benign_popup_clears_safe_and_blocks_payment_risk(caplog):
     assert any("硬拦截" in rec.message for rec in caplog.records)
     with pytest.raises(RuntimeError):
         run_daily_steps(ctx3, step_ids=("estate",))
+
+
+def test_daily_retry_failed_step_recovers_transient_error_and_respects_safety_guards():
+    from svhp.tasks.daily import is_retryable_step_error
+
+    # 急停与安全红线拦截绝不重试
+    assert is_retryable_step_error(StopRequested("F8")) is False
+    assert is_retryable_step_error(RuntimeError("检测到登录或验证码界面")) is False
+    assert is_retryable_step_error(RuntimeError("检测到补充精力/购买提示，已硬拦截")) is False
+    assert is_retryable_step_error(TaskTimeoutError("等待「地图快速移动按钮」超时")) is True
+
+    # 模拟第 1 次进地产页时卡在未知界面触发超时，开启 retry_failed_step=True 后自动 ESC 复位并重试成功
+    ocr = FakeDailyOcr("hud")
+
+    class _FlakyOnceInput(ReactiveInput):
+        def __init__(self, target_ocr: FakeDailyOcr) -> None:
+            super().__init__(target_ocr)
+            self.estate_attempts = 0
+
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            if self.ocr.page == "menu" and 1300 <= x <= 1400:
+                self.estate_attempts += 1
+                DryRunInput.click(self, x, y, button=button, hold_s=hold_s)
+                if self.estate_attempts == 1:
+                    self.ocr.page = "stuck_unknown"
+                else:
+                    self.ocr.page = "estate"
+                return
+            super().click(x, y, button=button, hold_s=hold_s)
+
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            DryRunInput.press(self, key, hold_s=hold_s)
+            if key.upper() == "ESC":
+                self.ocr.page = "menu" if self.ocr.page == "hud" else "hud"
+
+    backend = _FlakyOnceInput(ocr)
+    s_fn, c_fn = _make_fast_time()
+    ctx = BotContext(LiveDummySource(), ocr=ocr, input_backend=backend, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    summary = run_daily_steps(ctx, step_ids=("estate",), retry_failed_step=True)
+    assert "[实机] 日常一条龙完成" in summary
+    assert backend.estate_attempts == 2
+    assert ocr.page == "hud"

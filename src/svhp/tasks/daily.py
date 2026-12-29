@@ -17,7 +17,7 @@ import numpy as np
 
 from svhp.capture import BlackFrameError
 from svhp.diagnostics import save_failure_snapshot
-from svhp.engine import BotContext, TaskTimeoutError, register_task
+from svhp.engine import BotContext, StopRequested, TaskTimeoutError, register_task
 from svhp.ledger import record_ledger_entry
 from svhp.progress import filter_remaining_steps, load_daily_progress, record_step_progress
 from svhp.vision import OcrEngine
@@ -89,6 +89,31 @@ def _resolve_steps(step_ids: Sequence[str] | None) -> list[DailyStep]:
 
 StepCallback = Callable[[str, str, str], None]  # (step_id, 状态 running/done/planned/failed, 说明)
 
+_NON_RETRYABLE_KEYWORDS: tuple[str, ...] = (
+    "验证码",
+    "登录",
+    "密码",
+    "购买",
+    "充值",
+    "晶体",
+    "稳定剂",
+    "补充精力",
+    "硬拦截",
+    "敏感确认",
+    "放弃奖励",
+    "退出游戏",
+)
+
+
+def is_retryable_step_error(exc: BaseException) -> bool:
+    """判断日常子步骤失败是否允许安全复位后自动重试一次（急停与安全红线拦截绝不重试）。"""
+    if isinstance(exc, StopRequested):
+        return False
+    if not isinstance(exc, (TaskTimeoutError, RuntimeError)):
+        return False
+    text = str(exc or "")
+    return not any(w in text for w in _NON_RETRYABLE_KEYWORDS)
+
 
 def run_daily_steps(
     ctx: BotContext,
@@ -104,6 +129,7 @@ def run_daily_steps(
     resume: bool = False,
     ensure_simplified_setup: bool = False,
     on_simplified_checked: Callable[[], None] | None = None,
+    retry_failed_step: bool = False,
 ) -> str:
     """执行选定的日常步骤列表（同时供 CLI 与 GUI 复用；on_step 用于界面进度联动）。"""
     steps = _resolve_steps(step_ids)
@@ -178,7 +204,8 @@ def run_daily_steps(
         step_t0 = ctx._clock()
         log.info("=== 开始日常子任务：%s (%s) ===", s.name, s.id)
         notify(s.id, "running", "进行中")
-        try:
+
+        def _execute_step_once() -> str:
             if s.id == "stamina" and normalize_combat_config(combat_config).auto_night_time:
                 from svhp.tasks.game_time import ensure_night_time_for_stamina
 
@@ -227,16 +254,48 @@ def run_daily_steps(
                     desc=f"{s.name} 页面",
                 )
             if s.id == "stamina":
-                msg = (
+                step_msg = (
                     run_stamina_queue(ctx, plan_queue, combat_config=combat_config, default_target=stamina_target)
                     if plan_queue
                     else run_stamina_target(ctx, stamina_target, combat_config=combat_config)
                 )
             else:
-                msg = s.runner(ctx)
+                step_msg = s.runner(ctx)
+            back_to_hud(ctx, max_esc=5)
+            return step_msg
+
+        try:
+            try:
+                msg = _execute_step_once()
+            except BaseException as first_exc:
+                if not (retry_failed_step and is_retryable_step_error(first_exc)):
+                    raise
+                log.warning(
+                    "日常子任务「%s」首次执行异常（%s），正在安全复位至主界面并自动重试 1 次...",
+                    s.name,
+                    first_exc,
+                )
+                notify(s.id, "running", "偶发异常，正在安全复位重试...")
+                try:
+                    reset_state = back_to_hud(ctx, max_esc=5)
+                except StopRequested:
+                    raise
+                except Exception as reset_exc:
+                    log.warning("步骤「%s」复位回主界面失败（%s），放弃自动重试", s.name, reset_exc)
+                    raise first_exc from None
+                if reset_state.page not in ("hud", "menu"):
+                    log.warning(
+                        "步骤「%s」复位后未能回到主界面（当前：%s），放弃自动重试",
+                        s.name,
+                        reset_state.reason,
+                    )
+                    raise first_exc from None
+                ctx.sleep(0.8)
+                msg = _execute_step_once()
+                log.info("日常子任务「%s」自动复位重试成功！", s.name)
+
             log.info("=== 完成 %s：%s ===", s.name, msg)
             results.append(f"{s.id}: {msg}")
-            back_to_hud(ctx, max_esc=5)
         except BaseException as exc:
             notify(s.id, "failed", str(exc))
             if progress_path is not None and not ctx.dry_run:
@@ -281,4 +340,5 @@ def run_daily(ctx: BotContext) -> str:
         auto_enter_world=not ctx.dry_run,
         progress_path=DAILY_PROGRESS_PATH if not ctx.dry_run else None,
         ledger_path=DAILY_LEDGER_PATH if not ctx.dry_run else None,
+        retry_failed_step=not ctx.dry_run,
     )

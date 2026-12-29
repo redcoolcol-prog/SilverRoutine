@@ -32,7 +32,7 @@ from svhp.copilot.hotkeys import (
 from svhp.copilot.map_radar import inspect_external_map_pack
 from svhp.gui import theme as T
 from svhp.gui.theme import font
-from svhp.gui.widgets import GoldButton, OrnateCard
+from svhp.gui.widgets import DiamondCheck, GoldButton, OrnateCard
 
 
 def _label(text: str, kind: str, size: float, color: str, *, bold: bool = False) -> QLabel:
@@ -331,6 +331,20 @@ class MapRadarPanel(QWidget):
         row_perf.addStretch(1)
         dl.addLayout(row_perf)
 
+        self.cb_continuous_clear = DiamondCheck(
+            "连贯清图模式（推荐：F10 勾销或跳过后自动锁定路线 / 最近下一站，室内本层清完自动切下一层）"
+        )
+        self.cb_continuous_clear.setChecked(self.controller.continuous_clear)
+        self.cb_continuous_clear.toggled.connect(self._on_display_controls_changed)
+        dl.addWidget(self.cb_continuous_clear)
+
+        self.cb_follow_game_window = DiamondCheck(
+            "小雷达自动吸附跟随游戏窗口（拖动或缩放游戏窗口时实时贴合，仍可 F11 微调相对停靠位置）"
+        )
+        self.cb_follow_game_window.setChecked(self.controller.follow_game_window)
+        self.cb_follow_game_window.toggled.connect(self._on_display_controls_changed)
+        dl.addWidget(self.cb_follow_game_window)
+
         tip_mode = _label(
             "交互态说明：切换为「交互」后，除拖动停靠外，还可直接点击雷达圆盘点位/列表行锁定目标、滚轮无级缩放视野，"
             "使用圆盘下方快捷条一键收集/撤销/跳过/下一站/开大图，或右键呼出菜单；点右上「🔒 锁定」即切回穿透。",
@@ -362,6 +376,8 @@ class MapRadarPanel(QWidget):
             "undo": "撤销上一条勾选",
             "clickthrough": "穿透 ↔ 交互模式",
             "overlay_mode": "浮窗三态切换",
+            "floor_up": "室内上一层 / 返回地表",
+            "floor_down": "室内下一层 / 进入附近室内",
         }
         grid_hk = QGridLayout()
         grid_hk.setHorizontalSpacing(10)
@@ -425,8 +441,16 @@ class MapRadarPanel(QWidget):
         op = round(self.sl_radar_opacity.value() / 100.0, 2)
         rad = float(self.combo_radar_radius.currentData() or 340.0)
         fps = str(self.combo_radar_fps.currentData() or DEFAULT_RADAR_FPS_TIER)
+        cont = self.cb_continuous_clear.isChecked() if hasattr(self, "cb_continuous_clear") else None
+        follow = self.cb_follow_game_window.isChecked() if hasattr(self, "cb_follow_game_window") else None
         self.lbl_radar_opacity.setText(f"{self.sl_radar_opacity.value()}%")
-        self.controller.update_display_settings(opacity=op, view_radius_px=rad, fps_tier=fps)
+        self.controller.update_display_settings(
+            opacity=op,
+            view_radius_px=rad,
+            fps_tier=fps,
+            continuous_clear=cont,
+            follow_game_window=follow,
+        )
 
     def _on_hotkey_preset_picked(self, slot: str, combo: QComboBox, idx: int) -> None:
         raw = str(combo.itemData(idx) or "")
@@ -496,6 +520,15 @@ class MapRadarPanel(QWidget):
             if fi >= 0:
                 self.combo_radar_fps.setCurrentIndex(fi)
             self.combo_radar_fps.blockSignals(False)
+
+            if hasattr(self, "cb_continuous_clear"):
+                self.cb_continuous_clear.blockSignals(True)
+                self.cb_continuous_clear.setChecked(self.controller.continuous_clear)
+                self.cb_continuous_clear.blockSignals(False)
+            if hasattr(self, "cb_follow_game_window"):
+                self.cb_follow_game_window.blockSignals(True)
+                self.cb_follow_game_window.setChecked(self.controller.follow_game_window)
+                self.cb_follow_game_window.blockSignals(False)
 
             # 热键同步
             self._sync_hotkey_controls()

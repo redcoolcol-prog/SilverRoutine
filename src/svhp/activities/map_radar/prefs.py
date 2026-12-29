@@ -29,21 +29,28 @@ class MapRadarPrefs:
 
     external_map_dir: str = ""
     radar_dock_xy: tuple[int, int] | None = None
+    radar_dock_offset_xy: tuple[int, int] | None = None
     radar_opacity: float = 0.88
     radar_view_radius_px: float = 340.0
     radar_fps_tier: str = DEFAULT_RADAR_FPS_TIER
     radar_hotkeys: dict[str, str] = field(default_factory=lambda: dict(HOTKEY_DEFAULTS))
+    continuous_clear: bool = True
+    follow_game_window: bool = True
+
+
+def _parse_int_pair(raw: object) -> tuple[int, int] | None:
+    if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+        try:
+            return (int(raw[0]), int(raw[1]))
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 def _parse_prefs_dict(raw: dict[str, Any]) -> MapRadarPrefs:
     external_map_dir = str(raw.get("external_map_dir") or "").strip()
-    raw_dock = raw.get("radar_dock_xy")
-    radar_dock_xy: tuple[int, int] | None = None
-    if isinstance(raw_dock, (list, tuple)) and len(raw_dock) >= 2:
-        try:
-            radar_dock_xy = (int(raw_dock[0]), int(raw_dock[1]))
-        except (TypeError, ValueError):
-            radar_dock_xy = None
+    radar_dock_xy = _parse_int_pair(raw.get("radar_dock_xy"))
+    radar_dock_offset_xy = _parse_int_pair(raw.get("radar_dock_offset_xy"))
     try:
         radar_opacity = max(0.45, min(1.0, float(raw.get("radar_opacity", 0.88))))
     except (TypeError, ValueError):
@@ -55,13 +62,18 @@ def _parse_prefs_dict(raw: dict[str, Any]) -> MapRadarPrefs:
     fps_raw = str(raw.get("radar_fps_tier") or DEFAULT_RADAR_FPS_TIER).strip()
     radar_fps_tier = fps_raw if fps_raw in RADAR_FPS_TIERS else DEFAULT_RADAR_FPS_TIER
     radar_hotkeys = HotkeyMap.from_dict(raw.get("radar_hotkeys")).to_dict()
+    continuous_clear = bool(raw.get("continuous_clear", True))
+    follow_game_window = bool(raw.get("follow_game_window", True))
     return MapRadarPrefs(
         external_map_dir=external_map_dir,
         radar_dock_xy=radar_dock_xy,
+        radar_dock_offset_xy=radar_dock_offset_xy,
         radar_opacity=radar_opacity,
         radar_view_radius_px=radar_view_radius_px,
         radar_fps_tier=radar_fps_tier,
         radar_hotkeys=radar_hotkeys,
+        continuous_clear=continuous_clear,
+        follow_game_window=follow_game_window,
     )
 
 
@@ -82,10 +94,13 @@ def save_map_radar_prefs(prefs: MapRadarPrefs, path: Path) -> None:
         payload = {
             "external_map_dir": str(prefs.external_map_dir or "").strip(),
             "radar_dock_xy": (list(prefs.radar_dock_xy) if prefs.radar_dock_xy is not None else None),
+            "radar_dock_offset_xy": (list(prefs.radar_dock_offset_xy) if prefs.radar_dock_offset_xy is not None else None),
             "radar_opacity": round(max(0.45, min(1.0, float(prefs.radar_opacity))), 2),
             "radar_view_radius_px": round(max(180.0, min(640.0, float(prefs.radar_view_radius_px))), 1),
             "radar_fps_tier": (prefs.radar_fps_tier if prefs.radar_fps_tier in RADAR_FPS_TIERS else DEFAULT_RADAR_FPS_TIER),
             "radar_hotkeys": HotkeyMap.from_dict(prefs.radar_hotkeys).to_dict(),
+            "continuous_clear": bool(prefs.continuous_clear),
+            "follow_game_window": bool(prefs.follow_game_window),
         }
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception as exc:  # noqa: BLE001

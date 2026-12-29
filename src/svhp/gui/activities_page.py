@@ -86,7 +86,7 @@ class _ActivityCard(_HoverButton):
         p.setPen(QPen(qc(tone, 70), 0.8))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(QPointF(cx, cy), 17.5, 17.5)
-        icon_id = self.spec.id if self.spec.id in ("map_radar", "redvine", "coffee") else self.spec.mode
+        icon_id = self.spec.id if self.spec.id in ("map_radar", "redvine", "coffee", "hilbert") else self.spec.mode
         paint_feature_icon(
             p,
             QRectF(cx - 12.5, cy - 12.5, 25.0, 25.0),
