@@ -19,7 +19,13 @@ from svhp.capture import BlackFrameError, CaptureError, open_window_source
 from svhp.config import LAUNCHER_DISPLAY_KEYWORDS, LAUNCHER_EXE_CANDIDATES, LAUNCHER_PROCESS_NAMES
 from svhp.engine import BotContext, StopRequested, TaskTimeoutError
 from svhp.input import Win32Input, get_cursor_pos, is_stop_hotkey_pressed, set_cursor_pos
-from svhp.tasks.nav import detect_page
+from svhp.tasks.nav import (
+    POPUP_RISK_WORDS,
+    POPUP_TAP_CONTINUE_WORDS,
+    SAFE_POPUP_BLANK_NORM,
+    detect_page,
+    inspect_monthly_card_popup,
+)
 from svhp.vision import OcrEngine, find_text
 from svhp.window import (
     WindowInfo,
@@ -401,7 +407,10 @@ def enter_game_world(
     last_click_at = -1e9
     last_diag_at = -1e9
     last_esc_at = -1e9
+    last_popup_click_at = -1e9
     esc_attempts = 0
+    monthly_claim_attempts = 0
+    popup_close_attempts = 0
     unknown_streak = 0
     unknown_esc_attempts = 0
     black_logged = False
@@ -463,6 +472,52 @@ def enter_game_world(
         hit_danger = find_text(center_lines, DANGEROUS_PROMPT_WORDS, min_confidence=0.75)
         if hit_danger is not None:
             raise RuntimeError(f"检测到敏感确认弹窗（{hit_danger.label}），已安全停下，请手动处理后再启动")
+
+        # 每日首次上线必经月卡领取流程（第 1 屏「剩余天数 + 点击领取」-> 第 2 屏「点击空白区域关闭」-> 大世界）
+        all_center_lines = (*bottom_lines, *center_lines)
+        monthly_stage, monthly_hit = inspect_monthly_card_popup(all_center_lines)
+        if monthly_stage == "claim" and monthly_hit is not None and (now - last_popup_click_at) >= 1.2:
+            if monthly_claim_attempts < 4:
+                unknown_streak = 0
+                monthly_claim_attempts += 1
+                log.info(
+                    "识别到每日月卡待领取界面（命中「%s」），自动点击领取 (%d/4)...",
+                    monthly_hit.label,
+                    monthly_claim_attempts,
+                )
+                ctx.click_match(monthly_hit, frame, cooldown_s=0.6)
+                last_popup_click_at = ctx._clock()
+                ctx.sleep(0.8)
+                continue
+        elif monthly_stage == "close" and monthly_hit is not None and (now - last_popup_click_at) >= 1.0:
+            if popup_close_attempts < 4:
+                unknown_streak = 0
+                popup_close_attempts += 1
+                log.info(
+                    "识别到每日月卡奖励展示界面（命中「%s」），点击安全空白区关闭 (%d/4)...",
+                    monthly_hit.label,
+                    popup_close_attempts,
+                )
+                ctx.click_norm(*SAFE_POPUP_BLANK_NORM, cooldown_s=0.5)
+                last_popup_click_at = ctx._clock()
+                ctx.sleep(0.8)
+                continue
+        elif monthly_stage == "none":
+            # 兜底处理非付费「点击空白区域关闭 / 点击空白处继续」安全过场弹层（严禁命中付费风险词）
+            has_risk = find_text(all_center_lines, POPUP_RISK_WORDS, min_confidence=0.65) is not None
+            tap_close = None if has_risk else find_text(all_center_lines, POPUP_TAP_CONTINUE_WORDS, min_confidence=0.70)
+            if tap_close is not None and (now - last_popup_click_at) >= 1.2 and popup_close_attempts < 4:
+                unknown_streak = 0
+                popup_close_attempts += 1
+                log.info(
+                    "识别到非付费关闭提示（命中「%s」），点击安全空白区继续 (%d/4)...",
+                    tap_close.label,
+                    popup_close_attempts,
+                )
+                ctx.click_norm(*SAFE_POPUP_BLANK_NORM, cooldown_s=0.5)
+                last_popup_click_at = ctx._clock()
+                ctx.sleep(0.8)
+                continue
 
         # 防呆回退：用户启动脚本时已处于游戏内某子界面（读取左上页头 + 安全中屏），自动按 ESC 返回主界面
         title_lines = ctx.read_ocr(frame, roi=ROI_SUBPAGE_TITLE)

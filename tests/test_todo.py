@@ -136,3 +136,117 @@ def test_todo_live_dismisses_reward_popup_and_claims_all_gifts():
     msg = get_task("todo").fn(ctx)
     assert state["tasks"] == 0 and state["gifts"] == set()
     assert "任务 1 项" in msg and "100/80" in msg
+
+
+def test_todo_live_waits_for_delayed_activity_gift_red_dots_after_task_claim():
+    """实机回归：领完右侧任务后左侧活跃度红点动画滞后 2 帧才亮起，不得提前退出，必须领完全部礼盒。"""
+    from svhp.capture import CapturedFrame
+    from svhp.coords import CanvasTransform
+    from svhp.tasks.todo import ROI_ACTIVE_SCORE
+
+    state = {"tasks": 2, "delay_frames": 0, "gifts": set(), "score": 0}
+
+    class _DelayedSrc:
+        def grab(self) -> CapturedFrame:
+            if state["tasks"] == 0 and state["delay_frames"] > 0:
+                state["delay_frames"] -= 1
+                if state["delay_frames"] == 0:
+                    state["gifts"] = {100, 80, 60, 40, 20}
+            img = _make_todo_canvas(ready_scores=tuple(sorted(state["gifts"], reverse=True)))
+            return CapturedFrame(img, img, CanvasTransform((0, 0), (1920, 1080)), "fake")
+
+    class _DelayedOcr:
+        def read(self, image: np.ndarray, *, roi=None) -> list[OcrBox]:
+            if roi == ROI_TABS:
+                return [
+                    OcrBox("城中漫游", 1.0, ((350, 224), (446, 224), (446, 252), (350, 252))),
+                    OcrBox("历练", 1.0, ((650, 224), (708, 224), (708, 252), (650, 252))),
+                ]
+            if roi == ROI_BUTTONS and state["tasks"] > 0:
+                return [OcrBox("领取", 1.0, ((1510, 352), (1576, 352), (1576, 380), (1510, 380)))]
+            if roi == ROI_ACTIVE_SCORE and state["score"] > 0:
+                return [OcrBox(str(state["score"]), 1.0, ((340, 800), (410, 800), (410, 840), (340, 840)))]
+            return []
+
+    class _DelayedInp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if x >= 1400 and state["tasks"] > 0:
+                state["tasks"] -= 1
+                state["score"] += 65
+                if state["tasks"] == 0:
+                    # 模拟领完最后一个任务后，左侧活跃度红点延迟 2 帧才亮起
+                    state["delay_frames"] = 2
+            elif x <= 400 and state["gifts"]:
+                state["gifts"].remove(max(state["gifts"]))
+
+    now = [0.0]
+    ctx = BotContext(
+        _DelayedSrc(),
+        ocr=_DelayedOcr(),
+        input_backend=_DelayedInp(),
+        dry_run=False,
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+        clock_fn=lambda: now[0],
+    )
+    msg = get_task("todo").fn(ctx)
+    assert state["tasks"] == 0 and state["gifts"] == set()
+    assert "任务 2 项" in msg and "100/80/60/40/20" in msg
+
+
+def test_todo_live_handles_translucent_reward_overlay_with_tabs_still_visible():
+    """实机回归：半透明领奖弹窗覆盖时页签仍隐约可见但礼盒变暗，必须识别弹窗并点击空白区关闭后继续领礼盒。"""
+    from svhp.capture import CapturedFrame
+    from svhp.coords import CanvasTransform
+    from svhp.tasks.todo import ROI_REWARD_POPUP
+
+    state = {"tasks": 1, "gifts": {100, 80}, "overlay": False}
+
+    class _OverlaySrc:
+        def grab(self) -> CapturedFrame:
+            # 半透明弹窗盖住时，画面变暗导致红点检测不到
+            scores = () if state["overlay"] else tuple(sorted(state["gifts"], reverse=True))
+            img = _make_todo_canvas(ready_scores=scores)
+            return CapturedFrame(img, img, CanvasTransform((0, 0), (1920, 1080)), "fake")
+
+    class _OverlayOcr:
+        def read(self, image: np.ndarray, *, roi=None) -> list[OcrBox]:
+            if state["overlay"] and roi == ROI_REWARD_POPUP:
+                return [OcrBox("点击空白区域关闭", 0.99, ((860, 834), (1060, 834), (1060, 864), (860, 864)))]
+            if roi == ROI_TABS:
+                return [
+                    OcrBox("城中漫游", 1.0, ((350, 224), (446, 224), (446, 252), (350, 252))),
+                    OcrBox("历练", 1.0, ((650, 224), (708, 224), (708, 252), (650, 252))),
+                ]
+            if not state["overlay"] and roi == ROI_BUTTONS and state["tasks"] > 0:
+                return [OcrBox("领取", 1.0, ((1510, 352), (1576, 352), (1576, 380), (1510, 380)))]
+            return []
+
+    class _OverlayInp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if state["overlay"]:
+                if y >= 900:
+                    state["overlay"] = False
+                return
+            if x >= 1400 and state["tasks"] > 0:
+                state["tasks"] -= 1
+                state["overlay"] = True
+            elif x <= 400 and state["gifts"]:
+                state["gifts"].remove(max(state["gifts"]))
+                state["overlay"] = True
+
+    inp = _OverlayInp()
+    now = [0.0]
+    ctx = BotContext(
+        _OverlaySrc(),
+        ocr=_OverlayOcr(),
+        input_backend=inp,
+        dry_run=False,
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+        clock_fn=lambda: now[0],
+    )
+    msg = get_task("todo").fn(ctx)
+    assert state["tasks"] == 0 and state["gifts"] == set() and state["overlay"] is False
+    assert all(a["kind"] != "press" for a in inp.actions)
+    assert "任务 1 项" in msg and "100/80" in msg

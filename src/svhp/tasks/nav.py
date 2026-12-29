@@ -47,9 +47,30 @@ HUD_MIN_HITS = 2
 
 # 偶发非付费弹层检测 ROI（避开左上 OSD 与左下 UID）与风险硬拦截词
 ROI_POPUP_SCAN: NormBox = (0.12, 0.12, 0.88, 0.90)
-POPUP_RISK_WORDS: tuple[str, ...] = ("购买", "充值", "商城", "解锁", "晶体", "稳定剂", "确认消费")
-POPUP_TAP_CONTINUE_WORDS: tuple[str, ...] = ("点击空白处继续", "点击任意位置继续")
+POPUP_RISK_WORDS: tuple[str, ...] = (
+    "购买",
+    "充值",
+    "商城",
+    "解锁",
+    "晶体",
+    "稳定剂",
+    "确认消费",
+    "续费",
+    "立即购买",
+    "立即充值",
+    "直充",
+)
+POPUP_TAP_CONTINUE_WORDS: tuple[str, ...] = (
+    "点击空白处继续",
+    "点击任意位置继续",
+    "点击空白区域关闭",
+    "点击空白处关闭",
+    "点击任意区域关闭",
+)
 POPUP_BENIGN_WORDS: tuple[str, ...] = (*POPUP_TAP_CONTINUE_WORDS, "公告", "每日签到", "关闭")
+MONTHLY_CARD_ANCHOR_WORDS: tuple[str, ...] = ("剩余天数",)
+MONTHLY_CARD_CLAIM_WORDS: tuple[str, ...] = ("点击领取",)
+MONTHLY_CARD_CLAIM_NORM: tuple[float, float] = (0.50, 0.786)
 SAFE_POPUP_BLANK_NORM: tuple[float, float] = (0.50, 0.92)
 
 
@@ -78,12 +99,43 @@ def detect_page(image: np.ndarray, ocr: OcrEngine) -> PageResult:
     return PageResult("unknown", "未确认主界面或 Esc 菜单页")
 
 
+def inspect_monthly_card_popup(lines) -> tuple[str, MatchResult | None]:
+    """只读识别每日首次上线必领的月卡界面（复用已有 OCR 行，硬拦截所有付费/续费风险词）。
+
+    返回 ``(stage, match)``：
+    - ``("risk", hit)``：命中购买/充值/续费等风险词，严禁点击；
+    - ``("claim", hit)``：同时命中「剩余天数」与「点击领取」（第 1 屏：待领取月卡）；
+    - ``("close", hit)``：同时命中「剩余天数」与「点击空白区域关闭」等关闭提示（第 2 屏：已领取奖励展示）；
+    - ``("none", None)``：非月卡领取界面。
+    """
+    risk = find_text(lines, POPUP_RISK_WORDS, min_confidence=0.65)
+    if risk is not None:
+        return "risk", risk
+    anchor = find_text(lines, MONTHLY_CARD_ANCHOR_WORDS, min_confidence=0.65)
+    if anchor is None:
+        return "none", None
+    claim_hit = find_text(lines, MONTHLY_CARD_CLAIM_WORDS, min_confidence=0.65)
+    if claim_hit is not None:
+        return "claim", claim_hit
+    close_hit = find_text(lines, POPUP_TAP_CONTINUE_WORDS, min_confidence=0.65)
+    if close_hit is not None:
+        return "close", close_hit
+    return "none", None
+
+
+def detect_monthly_card_popup(image: np.ndarray, ocr: OcrEngine) -> tuple[str, MatchResult | None]:
+    """基于 ROI_POPUP_SCAN 只读检测每日月卡领取/关闭弹层。"""
+    lines = ocr.read(image, roi=ROI_POPUP_SCAN)
+    return inspect_monthly_card_popup(lines)
+
+
 def inspect_benign_popup(image: np.ndarray, ocr: OcrEngine) -> tuple[str, str | None]:
-    """只读检测偶发干扰弹层：硬拦截付费风险词，仅识别常见非付费安全弹层。
+    """只读检测偶发干扰弹层：硬拦截付费风险词，识别每日月卡领取及常见非付费安全弹层。
 
     返回 ``(kind, matched_word)``，kind 取值：
     - ``"risk"``：命中付费风险词，严禁点击；
-    - ``"tap_blank"``：命中「点击空白处继续 / 点击任意位置继续」安全弹层；
+    - ``"monthly_claim"``：命中每日月卡待领取界面（剩余天数 + 点击领取）；
+    - ``"tap_blank"``：命中「点击空白区域关闭 / 点击空白处继续 / 点击任意位置继续」安全弹层；
     - ``"esc"``：命中「公告 / 每日签到 / 关闭」等安全弹层；
     - ``"none"``：未检测到目标弹层文案。
     """
@@ -91,6 +143,9 @@ def inspect_benign_popup(image: np.ndarray, ocr: OcrEngine) -> tuple[str, str | 
     risk = find_text(lines, POPUP_RISK_WORDS, min_confidence=0.65)
     if risk is not None:
         return "risk", risk.label
+    monthly_stage, monthly_hit = inspect_monthly_card_popup(lines)
+    if monthly_stage == "claim" and monthly_hit is not None:
+        return "monthly_claim", monthly_hit.label
     tap_hit = find_text(lines, POPUP_TAP_CONTINUE_WORDS, min_confidence=0.70)
     if tap_hit is not None:
         return "tap_blank", tap_hit.label
@@ -100,29 +155,48 @@ def inspect_benign_popup(image: np.ndarray, ocr: OcrEngine) -> tuple[str, str | 
     return "none", None
 
 
-def dismiss_benign_popup(ctx: BotContext, *, frame=None) -> bool:
-    """偶发非付费弹层安全清障：仅当画面既非 hud 也非 menu 时检查并安全清理。
+def dismiss_benign_popup(ctx: BotContext, *, frame=None, max_steps: int = 3) -> bool:
+    """偶发非付费弹层与每日月卡安全清障：仅当画面既非 hud 也非 menu 时检查并安全清理。
 
-    付费风险词优先硬拦截（绝不点击并记录告警）；安全弹层返回 True，其余返回 False。
+    支持两段式月卡连续清障（点击领取 -> 点击空白区域关闭）；付费风险词优先硬拦截（绝不点击并记录告警）。
+    只要成功处理过至少一层安全弹层即返回 True，其余返回 False。
     """
-    cur_frame = frame if frame is not None else ctx.grab()
-    state = detect_page(cur_frame.image, ctx.ocr)
-    if state.page in ("hud", "menu"):
-        return False
+    handled = False
+    cur_frame = frame
+    steps = max(1, int(max_steps))
+    for step_idx in range(steps):
+        if cur_frame is None:
+            cur_frame = ctx.grab()
+        state = detect_page(cur_frame.image, ctx.ocr)
+        if state.page in ("hud", "menu"):
+            return handled
 
-    kind, matched = inspect_benign_popup(cur_frame.image, ctx.ocr)
-    if kind == "risk":
-        log.warning("检测到疑似付费/消费风险弹窗（命中「%s」），已硬拦截绝不点击", matched)
-        return False
-    if kind == "tap_blank":
-        log.info("检测到非付费提示弹层（命中「%s」），点击安全空白区清障...", matched)
-        ctx.click_norm(*SAFE_POPUP_BLANK_NORM, cooldown_s=0.4)
-        return True
-    if kind == "esc":
-        log.info("检测到非付费干扰弹窗（命中「%s」），按 ESC 关闭...", matched)
-        ctx.press("esc", cooldown_s=0.4)
-        return True
-    return False
+        kind, matched = inspect_benign_popup(cur_frame.image, ctx.ocr)
+        if kind == "risk":
+            log.warning("检测到疑似付费/消费风险弹窗（命中「%s」），已硬拦截绝不点击", matched)
+            return False
+        if kind == "monthly_claim":
+            log.info("检测到每日月卡待领取界面（命中「%s」），点击领取...", matched)
+            ctx.click_norm(*MONTHLY_CARD_CLAIM_NORM, cooldown_s=0.9)
+            handled = True
+        elif kind == "tap_blank":
+            log.info("检测到非付费提示弹层（命中「%s」），点击安全空白区清障...", matched)
+            ctx.click_norm(*SAFE_POPUP_BLANK_NORM, cooldown_s=0.45)
+            handled = True
+        elif kind == "esc":
+            log.info("检测到非付费干扰弹窗（命中「%s」），按 ESC 关闭...", matched)
+            ctx.press("esc", cooldown_s=0.45)
+            handled = True
+        else:
+            return handled
+
+        if ctx.dry_run or step_idx + 1 >= steps:
+            return handled
+        # 若刚点过月卡领取或点击空白区，复检下一帧是否还有后续领奖关闭层（如月卡第 2 屏）
+        cur_frame = None
+        if kind == "monthly_claim":
+            ctx.sleep(0.5)
+    return handled
 
 
 def find_menu_entry(image: np.ndarray, ocr: OcrEngine, label: str, *, roi: NormBox | None = None) -> MatchResult | None:

@@ -293,3 +293,65 @@ def test_enter_game_world_waits_through_integrity_check_and_tip_loading():
     assert enter_game_world(ctx, timeout_s=60.0) == "hud"
     # 整个资源校验 + 点击 + 风物贴士加载过程，只点击了 1 次进入，绝不能误按任何 ESC
     assert len(inp.actions) == 1 and inp.actions[0]["kind"] == "click"
+
+
+def test_enter_game_world_claims_daily_monthly_card_two_step():
+    """实机回归：每日首次上线必经月卡界面（点击领取 -> 点击空白区域关闭）必须两步自动通过进入大世界。"""
+
+    class _MonthlyCardOcr:
+        def __init__(self) -> None:
+            self.stage = "title"
+
+        def read(self, image: np.ndarray, *, roi=None) -> list[OcrBox]:
+            if self.stage == "hud" and roi == ROI_HUD_KEYS:
+                return [
+                    OcrBox("跳跃", 1.0, ((1770, 898), (1822, 898), (1822, 922), (1770, 922))),
+                    OcrBox("功能轮盘", 1.0, ((1740, 1024), (1816, 1024), (1816, 1048), (1740, 1048))),
+                ]
+            if self.stage == "title" and roi == ROI_TITLE_BOTTOM:
+                return [OcrBox("CLICKTOSTART", 1.0, ((860, 740), (1060, 740), (1060, 780), (860, 780)))]
+            if self.stage == "monthly_claim" and roi == ROI_SAFE_CENTER:
+                return [
+                    OcrBox("剩余天数:134", 0.999, ((900, 290), (1070, 290), (1070, 322), (900, 322))),
+                    OcrBox("点击领取", 1.0, ((910, 834), (1010, 834), (1010, 864), (910, 864))),
+                ]
+            if self.stage == "monthly_close" and roi == ROI_SAFE_CENTER:
+                return [
+                    OcrBox("剩余天数:134", 0.998, ((900, 290), (1070, 290), (1070, 322), (900, 322))),
+                    OcrBox("90", 1.0, ((945, 570), (980, 570), (980, 600), (945, 600))),
+                    OcrBox("点击空白区域关闭", 0.999, ((860, 834), (1060, 834), (1060, 864), (860, 864))),
+                ]
+            return []
+
+    ocr = _MonthlyCardOcr()
+
+    class _MonthlyInput(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if ocr.stage == "title":
+                ocr.stage = "monthly_claim"
+            elif ocr.stage == "monthly_claim":
+                ocr.stage = "monthly_close"
+            elif ocr.stage == "monthly_close":
+                ocr.stage = "hud"
+
+    inp = _MonthlyInput()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_FakeSource(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    assert enter_game_world(ctx, timeout_s=40.0) == "hud"
+    # 依次点击：标题进入 -> 月卡点击领取 -> 点击空白区域关闭，全程零 ESC
+    assert [a["kind"] for a in inp.actions] == ["click", "click", "click"]
+    assert (inp.actions[1]["x"], inp.actions[1]["y"]) == (960, 849)
+
+
+def test_enter_game_world_never_clicks_monthly_card_with_payment_risk():
+    """含续费/购买风险词的月卡页面绝不得触发点击领取。"""
+    from svhp.tasks.nav import inspect_monthly_card_popup
+
+    risk_lines = [
+        OcrBox("剩余天数:3", 0.99, ((900, 290), (1070, 290), (1070, 322), (900, 322))),
+        OcrBox("点击领取", 0.99, ((910, 834), (1010, 834), (1010, 864), (910, 864))),
+        OcrBox("立即续费", 0.98, ((1200, 834), (1320, 834), (1320, 864), (1200, 864))),
+    ]
+    stage, hit = inspect_monthly_card_popup(risk_lines)
+    assert stage == "risk" and hit is not None

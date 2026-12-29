@@ -381,3 +381,44 @@ def test_daily_retry_failed_step_recovers_transient_error_and_respects_safety_gu
     assert "[实机] 日常一条龙完成" in summary
     assert backend.estate_attempts == 2
     assert ocr.page == "hud"
+
+
+def test_dismiss_benign_popup_claims_monthly_card_two_step_before_daily():
+    """日常启动前若画面停在每日月卡界面，dismiss_benign_popup 应两步自动领完并继续执行日常。"""
+    from svhp.tasks.nav import ROI_POPUP_SCAN
+
+    class _MonthlyDailyOcr(FakeDailyOcr):
+        def read(self, image: np.ndarray, *, roi=None) -> list[OcrBox]:
+            if self.page == "monthly_claim" and roi == ROI_POPUP_SCAN:
+                return [
+                    OcrBox("剩余天数:134", 0.99, ((900, 290), (1070, 290), (1070, 322), (900, 322))),
+                    OcrBox("点击领取", 1.0, ((910, 834), (1010, 834), (1010, 864), (910, 864))),
+                ]
+            if self.page == "monthly_close" and roi == ROI_POPUP_SCAN:
+                return [
+                    OcrBox("剩余天数:134", 0.99, ((900, 290), (1070, 290), (1070, 322), (900, 322))),
+                    OcrBox("点击空白区域关闭", 0.99, ((860, 834), (1060, 834), (1060, 864), (860, 864))),
+                ]
+            return super().read(image, roi=roi)
+
+    ocr = _MonthlyDailyOcr("monthly_claim")
+
+    class _MonthlyDailyInput(ReactiveInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            if self.ocr.page == "monthly_claim":
+                DryRunInput.click(self, x, y, button=button, hold_s=hold_s)
+                self.ocr.page = "monthly_close"
+                return
+            if self.ocr.page == "monthly_close":
+                DryRunInput.click(self, x, y, button=button, hold_s=hold_s)
+                self.ocr.page = "hud"
+                return
+            super().click(x, y, button=button, hold_s=hold_s)
+
+    inp = _MonthlyDailyInput(ocr)
+    s_fn, c_fn = _make_fast_time()
+    ctx = BotContext(LiveDummySource(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    summary = run_daily_steps(ctx, step_ids=("estate",))
+    assert "[实机] 日常一条龙完成" in summary
+    assert inp.actions[0]["kind"] == "click" and inp.actions[1]["kind"] == "click"
+    assert ocr.page == "hud"
