@@ -67,8 +67,8 @@ REDVINE_ROIS: dict[str, NormBox] = {
     "wax_select_footer": (0.26, 0.87, 0.74, 0.96),
     # 牌桌点击左侧知情者后弹出的说明与「出售」区域（下界 0.70 完整覆盖 02 阿芙第 6 槽弹窗）
     "informant_popup": (0.20, 0.14, 0.42, 0.70),
-    # 商店内点击左侧知情者弹出的浮层（精准贴合黑框，严防混入背景「桌边服务」与下方商品卡文字）
-    "shop_informant_popup": (0.212, 0.240, 0.358, 0.465),
+    # 商店内点击左侧知情者弹出的浮层（下界扩展至 0.72 完整覆盖第 4~6 槽弹窗与「出售」按钮）
+    "shop_informant_popup": (0.212, 0.240, 0.352, 0.720),
     # 商店「桌边服务」标题、底部按钮、线索余额与左右槽位（已按实机商店截图精确校准）
     "shop_title": (0.20, 0.18, 0.36, 0.265),
     "shop_footer": (0.24, 0.85, 0.76, 0.95),
@@ -658,7 +658,11 @@ def _segment_white_cards(
         for nxt_s, nxt_e in raw_spans[1:]:
             prev_s, prev_e = merged_spans[-1]
             gap_w = nxt_s - prev_e
-            if 1 <= gap_w <= int(nominal_w * 2.40):
+            # 1~6px 的超细断层绝不可能是两张独立散牌的桌面间隙，100% 是牌面彩色图标/剪影暗纹切出的伪缝，直接弥合
+            if 1 <= gap_w <= 6:
+                merged_spans[-1] = (prev_s, nxt_e)
+                continue
+            if 7 <= gap_w <= int(nominal_w * 2.40):
                 # 用相邻白牌纵轴范围采样缝隙（取左右两段各自垂直范围交/并，避开上方暗背景）
                 ref_ys = np.where(np.mean(closed[:, prev_s:prev_e] > 0, axis=1) >= 0.30)[0]
                 if ref_ys.size < 50:
@@ -672,7 +676,10 @@ def _segment_white_cards(
                             g_mean_v = float(np.mean(gap_hsv[:, :, 2]))
                             g_mean_s = float(np.mean(gap_hsv[:, :, 1]))
                             g_bright = float(np.mean(gap_hsv[:, :, 2] >= 110))
-                            if g_mean_v >= 110.0 and g_mean_s <= 75.0 and g_bright >= 0.55:
+                            # <=14px 牌内细缝兼容暗红玫瑰/深蓝花瓣等高饱和图案竖条；较宽缝仍要求高亮低饱和
+                            if (gap_w <= 14 and g_mean_v >= 75.0) or (
+                                g_mean_v >= 110.0 and g_mean_s <= 75.0 and g_bright >= 0.55
+                            ):
                                 merged_spans[-1] = (prev_s, nxt_e)
                                 continue
                         if int(nominal_w * 0.35) <= gap_w <= int(nominal_w * 2.40):
@@ -681,6 +688,14 @@ def _segment_white_cards(
                                 continue
             merged_spans.append((nxt_s, nxt_e))
         raw_spans = merged_spans
+
+    # 叠瓦总跨度兜底：若 expected_count >= 9 且整排手牌已铺满托盘（>=7.2 卡宽）、内部空白总宽很小（<0.45 卡宽），
+    # 说明整排必为连续叠瓦手牌只是被特殊牌面暗纹撕成多段，强制合并为单段走精准叠瓦切分，杜绝下标错位！
+    if len(raw_spans) >= 2 and expected_count is not None and 9 <= expected_count <= 24:
+        total_span_w = raw_spans[-1][1] - raw_spans[0][0]
+        sum_gap_w = sum(raw_spans[i + 1][0] - raw_spans[i][1] for i in range(len(raw_spans) - 1))
+        if total_span_w >= nominal_w * 7.2 and sum_gap_w <= nominal_w * 0.45:
+            raw_spans = [(raw_spans[0][0], raw_spans[-1][1])]
 
     # 若已知 expected_count 且银灰混沌牌位于最左或最右端，导致总宽少 1 张，向左右外沿各探查 1 卡宽补全
     if len(raw_spans) == 1 and expected_count is not None and 2 <= expected_count <= 24:
@@ -1169,13 +1184,49 @@ def parse_table_hud(
     return st
 
 
+def _parse_shop_clues_from_boxes(boxes: Sequence[OcrBox], img_w: int) -> int | None:
+    """从商店左上角 ROI 精准解析秘密线索余额，剔除倍速按钮（如 '2.0x' / '1.0×'）防止把 2.0x 误读为 2 线索。"""
+    if not boxes:
+        return None
+    speed_re = re.compile(r"\d+(?:\.\d+)?\s*[xX×]")
+    explicit_candidates: list[int] = []
+    right_candidates: list[int] = []
+    fallback_candidates: list[int] = []
+    x_thresh = img_w * 0.145
+    for b in boxes:
+        raw = str(b.text or "").strip()
+        if not raw:
+            continue
+        cleaned = speed_re.sub(" ", raw).strip()
+        if not cleaned:
+            continue
+        m_exp = re.search(r"(?:秘密线索|线索)[:：\s]*(\d+)", cleaned)
+        if m_exp:
+            explicit_candidates.append(int(m_exp.group(1)))
+            continue
+        val = parse_first_int(cleaned)
+        if val is None:
+            continue
+        if b.center[0] >= x_thresh:
+            right_candidates.append(val)
+        else:
+            fallback_candidates.append(val)
+    if explicit_candidates:
+        return explicit_candidates[0]
+    if right_candidates:
+        return right_candidates[0]
+    if fallback_candidates:
+        return fallback_candidates[0]
+    return None
+
+
 def parse_shop_offers(image: np.ndarray, ocr: OcrEngine) -> tuple[list[ShopOffer], int | None]:
     """解析商店「桌边服务」2×2 四张商品卡名称、完整描述、价格与当前线索余额。"""
-    # 商店内刷新/买卡后余额与卡面即时变化，一律关闭帧差缓存防止读到旧价格/旧余额
-    clue_text = _join_ocr(ocr.read(image, roi=REDVINE_ROIS["shop_clues"], use_cache=False))
-    clues = parse_first_int(clue_text)
-
     h, w = image.shape[:2]
+    # 商店内刷新/买卡后余额与卡面即时变化，一律关闭帧差缓存防止读到旧价格/旧余额；同时过滤左上角 '2.0x' 倍速误读
+    clue_boxes = ocr.read(image, roi=REDVINE_ROIS["shop_clues"], use_cache=False)
+    clues = _parse_shop_clues_from_boxes(clue_boxes, w)
+
     offers: list[ShopOffer] = []
     for idx, roi in enumerate(SHOP_CARD_ROIS):
         lines = ocr.read(image, roi=roi, use_cache=False)
@@ -1196,14 +1247,20 @@ def parse_shop_offers(image: np.ndarray, ocr: OcrEngine) -> tuple[list[ShopOffer
             continue
 
         joined = " ".join(texts)
-        sold_out = any(tok in joined for tok in ("已售罄", "已购买", "售罄"))
+        sold_out = any(tok in joined for tok in ("已售罄", "已购买", "售罄", "暂无道具", "暂无商品", "暂无"))
 
-        buy_hit = find_text(lines, ["购买"], min_confidence=0.55)
+        buy_hit = find_text(lines, ["购买", "免费"], min_confidence=0.55)
         buy_center = buy_hit.center if buy_hit is not None else ((card_rect[0] + card_rect[2]) // 2, int(round(card_rect[3] - (card_rect[3] - card_rect[1]) * 0.14)))
 
         # 提取价格（严格限定在「购买」按钮同行或卡片最底 28% 价格条带，绝不从上方描述正文如「当前可信度 x1」错抓价格！）
         price: int | None = None
-        if buy_hit is not None:
+        is_free_offer = (
+            (buy_hit is not None and "免费" in str(buy_hit.label or ""))
+            or any("免费" in str(b.text or "") and b.center[1] >= card_rect[3] - max(1, card_rect[3] - card_rect[1]) * 0.32 for b in lines)
+        )
+        if is_free_offer:
+            price = 0
+        elif buy_hit is not None:
             price = parse_first_int(buy_hit.label)
         if price is None:
             card_h = max(1, card_rect[3] - card_rect[1])
@@ -1218,7 +1275,7 @@ def parse_shop_offers(image: np.ndarray, ocr: OcrEngine) -> tuple[list[ShopOffer
                 if any(tok in txt_b for tok in ("可信", "传闻", "倍率", "×", "x", "X", "+")):
                     continue
                 p = parse_first_int(txt_b)
-                if p is not None and 1 <= p <= 99:
+                if p is not None and 0 <= p <= 99:
                     price = p
                     break
         if price is None:
@@ -1392,10 +1449,22 @@ def parse_informant_popup(
     ocr: OcrEngine,
     *,
     in_shop: bool = False,
+    slot_y: float | None = None,
 ) -> tuple[str, str, str, MatchResult | None]:
     """解析点击左侧知情者后弹出的浮层：(名称, 稀有度, 说明全文, 出售按钮)。"""
-    roi_key = "shop_informant_popup" if in_shop else "informant_popup"
-    lines = ocr.read(image, roi=REDVINE_ROIS[roi_key], use_cache=False)
+    lines: list[OcrBox] = []
+    if in_shop and slot_y is not None:
+        # 按当前点击槽位纵坐标动态贴合黑框弹窗，右界收紧至 0.352 彻底躲开右侧商店商品/「桌边服务」标题串扰
+        dyn_roi: NormBox = (
+            0.212,
+            round(max(0.220, float(slot_y) - 0.045), 4),
+            0.352,
+            round(min(0.760, float(slot_y) + 0.235), 4),
+        )
+        lines = ocr.read(image, roi=dyn_roi, use_cache=False)
+    if not lines:
+        roi_key = "shop_informant_popup" if in_shop else "informant_popup"
+        lines = ocr.read(image, roi=REDVINE_ROIS[roi_key], use_cache=False)
     if not lines:
         return "", "", "", None
     sell_btn = find_text(lines, ["出售"], min_confidence=0.65)
@@ -1418,4 +1487,23 @@ def parse_informant_popup(
             rarity = t
         else:
             desc_parts.append(t)
-    return name, rarity, " ".join(desc_parts), sell_btn
+    desc = " ".join(desc_parts)
+    if in_shop:
+        # 商店背景防串扰守卫：弹窗未真正弹开时，绝不把背景「桌边服务」标题、饮品名或括号附魔碎片误存为知情者
+        clean_nm = re.sub(r"\s+", "", name)
+        full_txt = f"{clean_nm}{desc}"
+        bg_noise = (
+            clean_nm in ("桌边服务", "卓边服务", "商店", "下一回合", "更换", "刷新")
+            or clean_nm.startswith(("(", "（", "[", "【"))
+            or any(clean_nm.endswith(sfx) for sfx in ("拉格", "汽水", "啤酒", "鸡尾酒", "红酒"))
+        )
+        if bg_noise:
+            return "", "", "", None
+        has_fate = ("宿命" in full_txt) or ("无法卖出" in full_txt)
+        has_effect_kw = any(
+            kw in full_txt
+            for kw in ("+", "＋", "×", "x", "X", "传闻", "可信", "倍率", "触发", "计分", "回合", "出牌", "弃牌", "线索", "点数", "花色")
+        )
+        if sell_btn is None and not has_fate and not has_effect_kw:
+            return "", "", "", None
+    return name, rarity, desc, sell_btn

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -17,6 +18,20 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from svhp.activities.redvine.ai_advisor import (
+    AI_REASONING_EFFORTS,
+    AI_TABLE_MODES,
+    AISettings,
+    InformantEffectCache,
+    OpenAICompatClient,
+    decide_table_action_with_ai,
+    enhance_informant_effect_with_ai,
+    plan_shop_with_ai,
+)
+from svhp.activities.redvine.memory import (
+    RunMemoryStore,
+    build_run_memory_record,
+)
 from svhp.activities.redvine.rules import (
     SUIT_COLORS_HEX,
     SUIT_GLYPHS,
@@ -25,8 +40,11 @@ from svhp.activities.redvine.rules import (
     HandCard,
     InformantEffect,
     ScoreCalibrator,
+    ShopOffer,
+    StrategyDirective,
     TableState,
     WaxInstruction,
+    classify_hand,
     informant_order_priority,
     parse_drink_upgrade,
     parse_informant_effect,
@@ -65,6 +83,7 @@ from svhp.activities.redvine.vision import (
     max_difficulty_for_character,
     parse_char_index,
     parse_char_progress,
+    parse_first_int,
     parse_hand_count,
     parse_informant_popup,
     parse_result_tickets,
@@ -79,6 +98,7 @@ from svhp.activities.redvine.vision import (
 from svhp.capture import BlackFrameError, open_window_source
 from svhp.config import DATA_DIR
 from svhp.engine import BotContext, StopRequested, TaskTimeoutError
+from svhp.input import DryRunInput
 from svhp.vision import MatchResult, OcrEngine, find_text
 from svhp.window import find_game_windows, window_info
 
@@ -101,6 +121,33 @@ class RedvineConfig:
     ticket_cost_fallback: int = 5
     advisor_display: str = "both"  # "both"(牌序+牌名) | "card"(花色+点数) | "rank"(仅点数 Q A J) | "slot"(仅牌序)
     advisor_rel_pos: tuple[float, float] | None = None  # 用户拖动浮窗后的相对游戏客户区位置 (rx, ry)
+    # AI 战略大脑与战局记忆配置（默认关闭，开启后仅使用标准库请求 OpenAI 兼容接口）
+    ai_enabled: bool = False
+    ai_base_url: str = "https://api.deepseek.com/v1"
+    ai_api_key: str = ""
+    ai_model: str = "deepseek-chat"
+    ai_timeout_s: float = 8.0
+    ai_allow_auto_sell: bool = False  # 商店满槽自动卖卡换购（出售不可撤销，默认关闭）
+    ai_memory_enabled: bool = True    # 自动保存最近 100 局战局记忆并在规划时检索 Top-3 相似局
+    ai_parse_effects: bool = True     # 首次遇到复杂未知知情者词条时调用 AI 编译并本地永久缓存
+    ai_table_rescue: bool = False     # 兼容旧字段：旧版 True 自动映射为 ai_table_mode="rescue"
+    ai_table_mode: str = "off"        # "off"(仅本地) | "rescue"(仅生死局) | "always"(常规出牌全程 AI，除一击斩杀秒出)
+    ai_reasoning_effort: str = "none"  # "none"(关闭思考·最省最快·推荐) | "low" | "minimal" | "default"(不限制)
+
+    def ai_settings(self) -> AISettings:
+        return AISettings(
+            enabled=self.ai_enabled,
+            base_url=self.ai_base_url,
+            api_key=self.ai_api_key,
+            model=self.ai_model,
+            timeout_s=self.ai_timeout_s,
+            allow_auto_sell=self.ai_allow_auto_sell,
+            memory_enabled=self.ai_memory_enabled,
+            parse_effects=self.ai_parse_effects,
+            table_rescue=self.ai_table_rescue,
+            table_mode=self.ai_table_mode,
+            reasoning_effort=self.ai_reasoning_effort,
+        ).normalized()
 
     def normalized(self) -> RedvineConfig:
         mode = self.entry_mode if self.entry_mode in ("table", "world") else "world"
@@ -121,6 +168,7 @@ class RedvineConfig:
                 rel_pos = (round(rx, 4), round(ry, 4))
             except Exception:
                 rel_pos = None
+        ai = self.ai_settings()
         return RedvineConfig(
             entry_mode=mode,
             character_index=char_idx,
@@ -134,6 +182,17 @@ class RedvineConfig:
             ticket_cost_fallback=cost,
             advisor_display=disp,
             advisor_rel_pos=rel_pos,
+            ai_enabled=ai.enabled,
+            ai_base_url=ai.base_url,
+            ai_api_key=ai.api_key,
+            ai_model=ai.model,
+            ai_timeout_s=ai.timeout_s,
+            ai_allow_auto_sell=ai.allow_auto_sell,
+            ai_memory_enabled=ai.memory_enabled,
+            ai_parse_effects=ai.parse_effects,
+            ai_table_rescue=ai.table_rescue,
+            ai_table_mode=ai.table_mode,
+            ai_reasoning_effort=ai.reasoning_effort,
         )
 
 
@@ -147,6 +206,13 @@ def load_redvine_config(path: Path) -> RedvineConfig:
             return RedvineConfig()
         raw_pos = data.get("advisor_rel_pos")
         rel_pos = tuple(raw_pos) if isinstance(raw_pos, (list, tuple)) and len(raw_pos) == 2 else None
+        raw_table_mode = str(data.get("ai_table_mode") or "").strip().lower()
+        raw_table_rescue = bool(data.get("ai_table_rescue", False))
+        if raw_table_mode not in AI_TABLE_MODES:
+            raw_table_mode = "rescue" if raw_table_rescue else "off"
+        raw_effort = str(data.get("ai_reasoning_effort") or "none").strip().lower()
+        if raw_effort not in AI_REASONING_EFFORTS:
+            raw_effort = "none"
         return RedvineConfig(
             entry_mode=str(data.get("entry_mode", "world")),
             character_index=int(data.get("character_index", 0)),
@@ -160,6 +226,17 @@ def load_redvine_config(path: Path) -> RedvineConfig:
             ticket_cost_fallback=int(data.get("ticket_cost_fallback", 5)),
             advisor_display=str(data.get("advisor_display", "both")),
             advisor_rel_pos=rel_pos,  # type: ignore[arg-type]
+            ai_enabled=bool(data.get("ai_enabled", False)),
+            ai_base_url=str(data.get("ai_base_url", "https://api.deepseek.com/v1")),
+            ai_api_key=str(data.get("ai_api_key", "")),
+            ai_model=str(data.get("ai_model", "deepseek-chat")),
+            ai_timeout_s=float(data.get("ai_timeout_s", 8.0)),
+            ai_allow_auto_sell=bool(data.get("ai_allow_auto_sell", False)),
+            ai_memory_enabled=bool(data.get("ai_memory_enabled", True)),
+            ai_parse_effects=bool(data.get("ai_parse_effects", True)),
+            ai_table_rescue=(raw_table_mode != "off"),
+            ai_table_mode=raw_table_mode,
+            ai_reasoning_effort=raw_effort,
         ).normalized()
     except Exception:
         return RedvineConfig()
@@ -212,10 +289,13 @@ def compute_advisor_geometry(
 
 
 def save_redvine_config(path: Path, cfg: RedvineConfig) -> None:
-    """保存红藤秘弈独立配置文件。"""
+    """原子保存红藤秘弈独立配置文件（避免异常中断清空配置与 API Key）。"""
     norm = cfg.normalized()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(asdict(norm), ensure_ascii=False, indent=2), encoding="utf-8")
+    content = json.dumps(asdict(norm), ensure_ascii=False, indent=2)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, path)
 
 
 @dataclass
@@ -507,24 +587,44 @@ class RedvineAdvisorSession:
         on_status: Callable[[str], None] | None = None,
         keep_interest: bool = False,
         display_mode: str = "both",
+        character_index: int = 0,
         overlay_hwnd_getter: Callable[[], int] | None = None,
         poll_s: float = 0.65,
+        ai_settings: AISettings | None = None,
+        memory_store: RunMemoryStore | None = None,
+        ai_client: OpenAICompatClient | None = None,
     ) -> None:
         self._on_snapshot = on_snapshot
         self._on_status = on_status
         self.keep_interest = bool(keep_interest)
         self.display_mode = display_mode if display_mode in ADVISOR_DISPLAY_MODES else "both"
+        self._character_index = max(0, min(CHARACTER_COUNT, int(character_index)))
         self._overlay_hwnd_getter = overlay_hwnd_getter
         self.poll_s = max(0.25, float(poll_s))
+        self.ai_settings: AISettings = (ai_settings or AISettings()).normalized()
+        self._memory_store: RunMemoryStore = memory_store or RunMemoryStore()
+        self._ai_client = ai_client
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
-        self._tracker = DeckTracker()
+        self._tracker = DeckTracker(character_index=self._character_index)
         self._last_round = 0
         self._last_slot_state: tuple[int, int, int, int] | None = None
         self._last_frame_sig: Any = None
         self._last_snap: AdvisorSnapshot | None = None
         self._last_snap_display: str = self.display_mode
+        self._last_shop_ai_sig: Any = None
+        self._last_shop_ai_rec: ShopRecommendation | None = None
+        self._shop_ai_pending_sig: Any = None
+        self._shop_ai_lock = threading.Lock()
+        self._current_directive: StrategyDirective | None = None
         self._ocr = OcrEngine()
+
+    def set_character_index(self, character_index: int) -> None:
+        """同步用户当前选择的角色以匹配 03 劳伦 / 06 库拉蒂专属记牌库。"""
+        cid = max(0, min(CHARACTER_COUNT, int(character_index)))
+        if cid != self._character_index:
+            self._character_index = cid
+            self._tracker.reset_run(character_index=cid)
 
     @property
     def running(self) -> bool:
@@ -697,7 +797,7 @@ class RedvineAdvisorSession:
             hand_cards = detect_hand_cards(image, ocr=self._ocr)
             cards = [hc.card for hc in hand_cards]
             self._tracker.observe_hand(cards)
-            rec = recommend_action(cards, self._tracker, state)
+            rec = recommend_action(cards, self._tracker, state, directive=self._current_directive)
             snap = AdvisorSnapshot(
                 page="table",
                 visible=True,
@@ -723,6 +823,7 @@ class RedvineAdvisorSession:
             live_slots = parse_shop_slots(image, self._ocr)
             inf_used, inf_cap, wax_used, wax_cap = live_slots or self._last_slot_state or (0, 5, 0, 2)
             st = TableState(
+                round_index=max(1, self._last_round),
                 clues=clues or 0,
                 informants_used=inf_used,
                 informants_cap=inf_cap,
@@ -730,6 +831,75 @@ class RedvineAdvisorSession:
                 wax_cap=wax_cap,
             )
             srec = recommend_shop(offers, clues or 0, st, keep_interest=self.keep_interest)
+            if self.ai_settings.is_ready and offers:
+                shop_sig = (
+                    self._last_round,
+                    clues or 0,
+                    inf_used,
+                    wax_used,
+                    self.ai_settings.model,
+                    self.ai_settings.allow_auto_sell,
+                    self.ai_settings.reasoning_effort,
+                    tuple((o.slot_index, o.name, o.price, o.sold_out) for o in offers),
+                )
+                with self._shop_ai_lock:
+                    cached_sig = self._last_shop_ai_sig
+                    cached_rec = self._last_shop_ai_rec
+                    pending_sig = self._shop_ai_pending_sig
+
+                if shop_sig == cached_sig and cached_rec is not None:
+                    srec = cached_rec
+                else:
+                    if shop_sig != pending_sig:
+                        with self._shop_ai_lock:
+                            self._shop_ai_pending_sig = shop_sig
+                        ai_cfg_snap = self.ai_settings
+                        offers_snap = list(offers)
+                        clues_snap = clues or 0
+                        suits_snap = self._tracker.suit_counts()
+                        base_srec = srec
+
+                        def _fetch_shop_ai() -> None:
+                            plan = plan_shop_with_ai(
+                                ai_cfg_snap,
+                                offers=offers_snap,
+                                clues=clues_snap,
+                                state=st,
+                                owned_informants=(),
+                                deck_suit_counts=suits_snap,
+                                memory_store=self._memory_store,
+                                client=self._ai_client,
+                            )
+                            with self._shop_ai_lock:
+                                if self._shop_ai_pending_sig == shop_sig:
+                                    self._shop_ai_pending_sig = None
+                                if self._stop_evt.is_set():
+                                    return
+                                if plan is not None:
+                                    offer_map = {o.slot_index: o for o in offers_snap}
+                                    ai_buys = tuple(offer_map[s] for s in plan.buy_slots if s in offer_map)
+                                    arch_tag = f"[{plan.directive.archetype}] " if plan.directive.archetype else ""
+                                    self._last_shop_ai_sig = shop_sig
+                                    self._last_shop_ai_rec = ShopRecommendation(
+                                        buy_order=ai_buys,
+                                        scored_offers=base_srec.scored_offers,
+                                        keep_reserve=base_srec.keep_reserve,
+                                        expected_interest=base_srec.expected_interest,
+                                        should_reroll=plan.should_reroll,
+                                        reason=f"AI·{arch_tag}{plan.reason}",
+                                    )
+                                    if plan.directive.is_active:
+                                        self._current_directive = plan.directive
+
+                        threading.Thread(target=_fetch_shop_ai, name="redvine-advisor-shop-ai", daemon=True).start()
+                    srec = ShopRecommendation(
+                        buy_order=srec.buy_order,
+                        scored_offers=srec.scored_offers,
+                        keep_reserve=srec.keep_reserve,
+                        expected_interest=srec.expected_interest,
+                        should_reroll=srec.should_reroll,
+                        reason=f"{srec.reason}（AI 战略规划中...）",
+                    )
             return AdvisorSnapshot(
                 page="shop",
                 visible=True,
@@ -968,8 +1138,13 @@ def _select_and_verify_cards(
         return True
 
     slots = detect_card_slots(chk_frame.image, roi=hand_roi, expected_count=expected_count)
-    # 若分割槽位数异常（如覆盖不了最大目标槽位），宁可信任刚执行的点击也绝不乱点重置清牌
-    if not slots or (target_slots and max(target_slots) >= len(slots)):
+    # 若分割槽位数与真实手牌张数不符（如 10 张叠瓦误切成 9 份），说明核验帧槽位已错位，
+    # 严禁拿错位下标反选纠偏拆毁已选好的同花/葫芦，直接信任刚执行的点击！
+    if (
+        not slots
+        or (expected_count is not None and len(slots) != expected_count)
+        or (target_slots and max(target_slots) >= len(slots))
+    ):
         return True
     actual_selected = {idx for idx, s in enumerate(slots) if s[3]}
     if actual_selected == target_slots:
@@ -1024,27 +1199,52 @@ def _pick_wax_target_indices(
     target_suit: str | None,
     *,
     preferred_indices: tuple[int, ...] = (),
+    directive: StrategyDirective | None = None,
 ) -> tuple[int, ...]:
-    """根据火漆效果策略挑选要施加印记/改造/摧毁的手牌下标。"""
+    """根据火漆效果策略与 AI 流派指令挑选要施加印记/改造/摧毁的手牌下标。"""
     if need_cards <= 0 or len(hand_cards) < need_cards:
         return ()
     pref_set = set(preferred_indices)
+    dir_suit = directive.target_suit if directive is not None else None
+    dir_pref_ranks = set(directive.prefer_ranks) if directive is not None else set()
+    dir_hold_ranks = set(directive.hold_ranks) if directive is not None else set()
     # 排除本身已是无面混沌牌的槽位（避免重复把混沌/改色/正面印记浪费在混沌牌上）
     regular_idxs = [i for i in range(len(hand_cards)) if not hand_cards[i].card.is_stone]
     idxs = regular_idxs if len(regular_idxs) >= need_cards else list(range(len(hand_cards)))
 
     if target_mode == "lowest":
-        # 摧毁/混沌转化：严格避开本手即将打出的核心牌，专挑最低点数废牌变废为宝或精简牌库
-        idxs.sort(key=lambda i: (i in pref_set, hand_cards[i].card.rank))
+        # 摧毁/混沌转化：避开即将打出的核心牌、AI 主攻花色与核心点数，专挑非主攻废牌精简牌库
+        idxs.sort(
+            key=lambda i: (
+                i in pref_set,
+                hand_cards[i].card.rank in dir_pref_ranks or hand_cards[i].card.rank in dir_hold_ranks,
+                bool(dir_suit and hand_cards[i].card.suit == dir_suit),
+                hand_cards[i].card.rank,
+            )
+        )
     elif target_mode == "hold_keep":
-        # 留手触发印记（如蛰伏 ×1.5）：严格避开本手即将打出的核心牌，贴在留手的中低点数牌上避免下一秒被打出
-        idxs.sort(key=lambda i: (i in pref_set, hand_cards[i].card.rank))
+        # 留手触发印记（如蛰伏 ×1.5）：优先贴在 AI 指定的留手点数或非出牌核心的牌上
+        idxs.sort(
+            key=lambda i: (
+                i in pref_set,
+                hand_cards[i].card.rank not in dir_hold_ranks,
+                hand_cards[i].card.rank,
+            )
+        )
     elif target_mode == "non_suit" and target_suit is not None:
-        # 改花色凑同花：优先改造非目标花色且不在当前强牌核心内的牌，同条件优先高点数让同花分更高
+        # 改花色凑同花：优先改造非目标花色且高点数的牌，让同花分更高
         idxs.sort(key=lambda i: (hand_cards[i].card.suit == target_suit, -hand_cards[i].card.rank))
     else:
-        # 打出计分强化印记（愉悦/加传闻/加可信度）：优先贴在本手即将打出的最强组合核心牌上，立竿见影打出吃满加成
-        idxs.sort(key=lambda i: (i in pref_set, hand_cards[i].card.rank), reverse=True)
+        # 打出计分强化印记（愉悦/加传闻/加可信度）：优先贴在即将打出的核心牌或 AI 主攻花色/点数上
+        idxs.sort(
+            key=lambda i: (
+                i in pref_set,
+                hand_cards[i].card.rank in dir_pref_ranks,
+                bool(dir_suit and hand_cards[i].card.suit == dir_suit),
+                hand_cards[i].card.rank,
+            ),
+            reverse=True,
+        )
     return tuple(sorted(idxs[:need_cards]))
 
 
@@ -1113,8 +1313,13 @@ def _try_use_wax_seals(
     *,
     hand_cards: Sequence[HandCard] = (),
     rec: ActionRecommendation | None = None,
+    only_pre_decision: bool = False,
 ) -> WaxInstruction | None:
-    """点击右侧已持有的火漆印章，读懂效果并择机触发「使用」；返回已触发的 WaxInstruction 供 wax_select 页面精准选牌。"""
+    """点击右侧已持有的火漆印章，读懂效果并择机触发「使用」；返回已触发的 WaxInstruction 供 wax_select 页面精准选牌。
+
+    当 ``only_pre_decision=True`` 时，仅触发不依赖牌桌 AI 具体出牌决策的火漆（永久染色/线索翻倍），
+    避免先耗 10~28s 调完牌桌 AI 再改花色导致决策作废重调。
+    """
     if state.wax_used <= 0:
         return None
     slot_points = compute_wax_slot_points(state.wax_used)
@@ -1128,6 +1333,9 @@ def _try_use_wax_seals(
         name, desc, use_btn, _sell_btn = parse_wax_popup(pop_frame.image, ctx.ocr)
         if use_btn is not None:
             inst = parse_wax_instruction(name, desc)
+            if only_pre_decision and inst.effect_kind not in ("suit_convert", "clue_double"):
+                ctx.click_norm(0.50, 0.25, cooldown_s=0.18)
+                continue
             # 当手牌上下文存在时，严格按效果择机使用；时机不合适则收起弹窗留待更好时机
             if hand_cards and not _should_use_wax_now(
                 inst,
@@ -1265,10 +1473,10 @@ def _reorder_informants_by_priority(
     slot_points: Sequence[tuple[float, float]] | None = None,
     *,
     in_shop: bool = False,
+    preferred_order: Sequence[str] = (),
 ) -> tuple[list[InformantEffect], int]:
-    """按「纯传闻/辅助 -> +可信度加算 -> 复合乘算 -> 纯独立/成长乘算」顺序自动拖动重排左侧知情者。
+    """按结算最优顺序自动拖动重排左侧知情者（常规按加算在前/乘算在后；存在位置联动卡时优先遵循 AI preferred_order）。
 
-    确保从上到下依次结算时先把可信度加满，再吃独立乘算（(基础+加算)×乘算 远大于 基础×乘算+加算）。
     自动按实际数量 ``len(effects)`` 生成动态叠瓦槽位坐标（完美兼容 5/6/7/8+ 任意槽位数）。
     返回 ``(重排后的效果列表, 实际执行拖动次数)``。
     """
@@ -1277,7 +1485,7 @@ def _reorder_informants_by_priority(
     if n < 2:
         return list(effects), 0
     cur = list(effects[:n])
-    moves = plan_informant_reorder_moves(cur)
+    moves = plan_informant_reorder_moves(cur, preferred_order=preferred_order)
     if not moves:
         return list(effects), 0
 
@@ -1291,7 +1499,8 @@ def _reorder_informants_by_priority(
         p_from = pts[f_idx]
         p_to = _compute_informant_drag_target(p_from, pts[t_idx], overshoot_y=dyn_overshoot)
         log.info(
-            "[红藤] 自动拖动排序知情者（加算在前、乘算在后）：将「%s」从槽位 %d 拖至槽位 %d（共 %d 槽，过冲 %.3f）",
+            "[红藤] 自动拖动排序知情者（%s）：将「%s」从槽位 %d 拖至槽位 %d（共 %d 槽，过冲 %.3f）",
+            "AI位置联动" if preferred_order else "加算在前、乘算在后",
             card_name,
             f_idx + 1,
             t_idx + 1,
@@ -1312,8 +1521,10 @@ def _scan_and_prune_informants(
     allow_sell: bool = True,
     reorder: bool = True,
     in_shop: bool = False,
+    enhance_fn: Callable[[InformantEffect], InformantEffect] | None = None,
+    preferred_order: Sequence[str] = (),
 ) -> tuple[list[InformantEffect], bool]:
-    """扫描左侧已持有知情者实时弹窗效果供算牌使用；满槽时安全出售 1 张低效普通卡腾位，并自动将乘算卡拖至底部。"""
+    """扫描左侧已持有知情者实时弹窗效果供算牌使用；排序前先应用 AI 词条编译缓存，并按最优结算顺序拖动重排。"""
     count = max(0, min(12, int(state.informants_used)))
     if count <= 0:
         return [], False
@@ -1330,11 +1541,18 @@ def _scan_and_prune_informants(
             last_frame = pop_frame
         except BlackFrameError:
             break
-        name, rarity, desc, _sell_btn = parse_informant_popup(pop_frame.image, ctx.ocr, in_shop=in_shop)
+        name, rarity, desc, _sell_btn = parse_informant_popup(
+            pop_frame.image,
+            ctx.ocr,
+            in_shop=in_shop,
+            slot_y=pt[1] if in_shop else None,
+        )
         if not name and not desc:
             log.info("[红藤] 扫描知情者 %d/%d：弹窗未检出文字，跳过该槽", slot_idx + 1, count)
             continue
         eff = parse_informant_effect(name, desc)
+        if enhance_fn is not None:
+            eff = enhance_fn(eff)
         val = score_owned_informant(eff, rarity_text=rarity)
         log.info(
             "[红藤] 扫描知情者 %d/%d：「%s」(%s) 层级=%d 评=%.1f",
@@ -1381,7 +1599,12 @@ def _scan_and_prune_informants(
             except BlackFrameError:
                 sell_frame = None
             if sell_frame is not None:
-                _, _, _, sell_btn = parse_informant_popup(sell_frame.image, ctx.ocr, in_shop=in_shop)
+                _, _, _, sell_btn = parse_informant_popup(
+                    sell_frame.image,
+                    ctx.ocr,
+                    in_shop=in_shop,
+                    slot_y=slot_points[w_idx][1] if in_shop else None,
+                )
                 if sell_btn is not None:
                     log.info(
                         "[红藤] 知情者满槽 (%d/%d)，出售低效%s知情者「%s」(评分 %.1f) 腾位",
@@ -1400,9 +1623,15 @@ def _scan_and_prune_informants(
         ctx.click_norm(0.50, 0.25, cooldown_s=0.22)
 
     effects = [item[1] for item in scanned]
-    # 扫描完整（每张槽位均被成功读取）且 >=2 张知情者时，按当前最新槽位数动态算坐标并把乘算卡拖至下方最晚结算位置
+    # 扫描完整（每张槽位均被成功读取）且 >=2 张知情者时，按当前最新槽位数动态算坐标并执行最少步数拖拽重排
     if reorder and len(effects) >= 2 and (len(effects) == count - (1 if sold else 0)):
-        effects, drag_cnt = _reorder_informants_by_priority(ctx, last_frame, effects, in_shop=in_shop)
+        effects, drag_cnt = _reorder_informants_by_priority(
+            ctx,
+            last_frame,
+            effects,
+            in_shop=in_shop,
+            preferred_order=preferred_order,
+        )
         if drag_cnt > 0:
             # 拖动完成后轻点空白处收起可能弹出的卡片详情浮层
             ctx.click_norm(0.50, 0.25, cooldown_s=0.20)
@@ -1431,7 +1660,12 @@ def _try_swap_weak_informant_in_shop(
             pop_frame = ctx.grab()
         except BlackFrameError:
             break
-        name, rarity, desc, sell_btn = parse_informant_popup(pop_frame.image, ctx.ocr, in_shop=True)
+        name, rarity, desc, sell_btn = parse_informant_popup(
+            pop_frame.image,
+            ctx.ocr,
+            in_shop=True,
+            slot_y=slot_points[slot_idx][1],
+        )
         if not name and not desc:
             continue
         eff = parse_informant_effect(name, desc)
@@ -1452,7 +1686,12 @@ def _try_swap_weak_informant_in_shop(
         sell_frame = ctx.grab()
     except BlackFrameError:
         return [item[1] for item in scanned], False
-    _, _, _, sell_btn = parse_informant_popup(sell_frame.image, ctx.ocr, in_shop=True)
+    _, _, _, sell_btn = parse_informant_popup(
+        sell_frame.image,
+        ctx.ocr,
+        in_shop=True,
+        slot_y=slot_points[w_idx][1],
+    )
     if sell_btn is None:
         ctx.click_norm(0.50, 0.20, cooldown_s=0.22)
         return [item[1] for item in scanned], False
@@ -1468,6 +1707,54 @@ def _try_swap_weak_informant_in_shop(
     ctx.click_match(sell_btn, sell_frame, cooldown_s=0.60)
     remaining = [item[1] for item in scanned if item[0] != w_idx]
     return remaining, True
+
+
+def _sell_owned_informants_in_shop(
+    ctx: BotContext,
+    state: TableState,
+    owned_informants: Sequence[InformantEffect],
+    sell_slots: Sequence[int],
+) -> tuple[list[InformantEffect], int]:
+    """按 AI 指定的 0-based 槽位降序在商店内安全出售旧知情者（二次 OCR 校验非宿命且存在出售按钮）。"""
+    cur_list = list(owned_informants)
+    cur_count = max(0, min(12, int(state.informants_used)))
+    if cur_count <= 0 or not sell_slots:
+        return cur_list, 0
+
+    sold_cnt = 0
+    # 严格降序出售：先卖下方槽位，避免上方卡片移除导致下方槽位上移错位
+    for slot_idx in sorted({int(i) for i in sell_slots if 0 <= int(i) < cur_count}, reverse=True):
+        ctx.check_stop()
+        pts = compute_informant_slot_points(cur_count, in_shop=True)
+        if slot_idx >= len(pts):
+            continue
+        ctx.click_norm(*pts[slot_idx], cooldown_s=0.36)
+        try:
+            pop_frame = ctx.grab()
+        except BlackFrameError:
+            break
+        name, rarity, desc, sell_btn = parse_informant_popup(
+            pop_frame.image,
+            ctx.ocr,
+            in_shop=True,
+            slot_y=pts[slot_idx][1],
+        )
+        if sell_btn is None or "宿命" in desc or "无法卖出" in desc:
+            log.info("[红藤·AI] 安全跳过出售槽位 %d（%s）：无出售按钮或含宿命词条", slot_idx + 1, name or "未知")
+            ctx.click_norm(0.50, 0.20, cooldown_s=0.22)
+            continue
+        log.info(
+            "[红藤·AI] 商店卖卡换购：出售槽位 %d 的%s知情者「%s」",
+            slot_idx + 1,
+            rarity or "普通",
+            name or "未知",
+        )
+        ctx.click_match(sell_btn, pop_frame, cooldown_s=0.60)
+        sold_cnt += 1
+        cur_count = max(0, cur_count - 1)
+        if slot_idx < len(cur_list):
+            cur_list.pop(slot_idx)
+    return cur_list, sold_cnt
 
 
 def _select_difficulty(ctx: BotContext, frame: Any, difficulty: int) -> None:
@@ -1497,14 +1784,24 @@ def run_redvine(
     rank_matcher: RankMatcherFn | None = None,
     max_steps: int = 2400,
     single_step: bool | None = None,
+    memory_store: RunMemoryStore | None = None,
+    effect_cache: InformantEffectCache | None = None,
+    ai_client: OpenAICompatClient | None = None,
 ) -> str:
-    """「红藤秘弈」全自动纯视觉任务入口（接入 BotContext 与 F8 急停）。"""
+    """「红藤秘弈」全自动纯视觉任务入口（接入 BotContext、AI 战略大脑、战局记忆与 F8 急停）。"""
     cfg = (config or RedvineConfig()).normalized()
+    ai_cfg = cfg.ai_settings()
+    # 离线单测 / dry_run 且未显式注入 mock ai_client 时严禁发起真实网络请求
+    ai_live_allowed = ai_cfg.is_ready and (not ctx.dry_run or ai_client is not None)
+    mem_store = memory_store if memory_store is not None else RunMemoryStore()
+    eff_cache = effect_cache if effect_cache is not None else InformantEffectCache()
     one_shot = bool(ctx.dry_run) if single_step is None else bool(single_step)
     if not one_shot:
+        ai_tag = f" | AI大脑:{ai_cfg.model}" if ai_live_allowed else ""
         log.info(
-            "[红藤] 全自动竞秘已启动（起步：%s），正在识别当前游戏画面...",
+            "[红藤] 全自动竞秘已启动（起步：%s%s），正在识别当前游戏画面...",
             "大世界自动导航 / 局内接管" if cfg.entry_mode == "world" else "仅局内接管",
+            ai_tag,
         )
     ctx.wait_foreground(timeout_s=8.0)
 
@@ -1519,9 +1816,16 @@ def run_redvine(
     # 记录本局已持有知情者词条（商店购入即记 + 满槽扫描同步），零额外耗时注入牌桌算牌与商店流派协同
     run_owned_informants: list[InformantEffect] = []
     counted_shop_informants: set[tuple[int, int, str]] = set()
+    current_directive: StrategyDirective | None = None
+    last_ai_reason = ""
+    last_clues_seen = 0
+    last_table_ai_sig: Any = None
+    last_table_ai_override: Any = None
     shop_rerolled_round = -1
     shop_rerolls_in_round = 0
     shop_swaps_in_round = 0
+    shop_exited_round = -1
+    shop_empty_retries = 0
     informant_synced_once = False
     informant_order_dirty = False
     last_sorted_informant_count = 0
@@ -1532,6 +1836,8 @@ def run_redvine(
     last_slot_state: tuple[int, int, int, int] | None = None
     wax_attempts_round = -1
     wax_attempts_count = 0
+    wax_pre_checked_round = -1
+    wax_discard_checked_round = -1
     wax_select_stuck = 0
     pending_wax_inst: WaxInstruction | None = None
     round_protected_play_keys: set[tuple[int, str]] = set()
@@ -1557,12 +1863,57 @@ def run_redvine(
     pending_result_tag = ""
     actions_taken = 0
 
+    def _enhance_effect_if_needed(eff: InformantEffect) -> InformantEffect:
+        if not eff.conditional_uncertain:
+            return eff
+        if not (ai_live_allowed and ai_cfg.parse_effects):
+            return eff
+        return enhance_informant_effect_with_ai(eff, ai_cfg, cache=eff_cache, client=ai_client)
+
+    def _record_run_memory(victory: bool) -> None:
+        if not cfg.ai_memory_enabled:
+            return
+        # 离线演练或使用 DryRunInput 的单测且未显式传入隔离 memory_store 时，绝不污染用户真实战局记忆
+        if memory_store is None and (ctx.dry_run or isinstance(ctx.input, DryRunInput)):
+            return
+        upg_summary: dict[str, int] = {}
+        for ht, (br, bc, bl) in run_drink_upgrades.items():
+            lvl_cnt = bl if bl > 0 else (1 if (br > 0 or bc > 0) else 0)
+            if lvl_cnt > 0:
+                upg_summary[ht] = lvl_cnt
+        rec_mem = build_run_memory_record(
+            character_index=active_character_index,
+            difficulty=current_difficulty,
+            victory=victory,
+            reached_round=max(1, last_round),
+            total_rounds=max(1, last_total_rounds),
+            max_single_hand=calibrator.max_observed_play_score(),
+            final_clues=last_clues_seen,
+            informant_names=[e.name for e in run_owned_informants if e.name],
+            upgraded_hands=upg_summary,
+            archetype=current_directive.archetype if current_directive is not None else "",
+            takeaway=last_ai_reason if (victory and last_ai_reason) else "",
+        )
+        mem_store.append(rec_mem)
+        log.info(
+            "[红藤] 已记录战局记忆：角色0%d 难度%d %s（R%d/%d，流派=%s，知情者=%d）",
+            rec_mem.character_index,
+            rec_mem.difficulty,
+            "通关" if victory else "失败",
+            rec_mem.reached_round,
+            rec_mem.total_rounds,
+            rec_mem.archetype,
+            len(rec_mem.informants),
+        )
+
     def _reset_run_state() -> None:
-        """统一清空单局所有跨回合追踪状态（含永久改牌库、得分自校准、知情者与饮品），根绝重开状态污染。"""
-        nonlocal shop_rerolled_round, shop_rerolls_in_round, shop_swaps_in_round, informant_synced_once
-        nonlocal informant_order_dirty, last_sorted_informant_count
+        """统一清空单局所有跨回合追踪状态（含永久改牌库、得分自校准、知情者、AI 指令与饮品），根绝重开状态污染。"""
+        nonlocal shop_rerolled_round, shop_rerolls_in_round, shop_swaps_in_round, shop_exited_round, shop_empty_retries
+        nonlocal informant_synced_once
+        nonlocal informant_order_dirty, last_sorted_informant_count, current_directive, last_ai_reason, last_clues_seen
+        nonlocal last_table_ai_sig, last_table_ai_override
         nonlocal last_round, last_total_rounds, last_target_score, round_max_plays, last_slot_state
-        nonlocal wax_attempts_round, wax_attempts_count, wax_select_stuck, pending_wax_inst
+        nonlocal wax_attempts_round, wax_attempts_count, wax_pre_checked_round, wax_discard_checked_round, wax_select_stuck, pending_wax_inst
         nonlocal informant_prune_last_round, select_verify_retries, speed_bumped, pending_score_check
         tracker.reset_run(character_index=active_character_index)
         calibrator.reset()
@@ -1571,12 +1922,19 @@ def run_redvine(
         counted_shop_drinks.clear()
         run_owned_informants.clear()
         counted_shop_informants.clear()
+        current_directive = None
+        last_ai_reason = ""
+        last_clues_seen = 0
+        last_table_ai_sig = None
+        last_table_ai_override = None
         round_protected_play_keys.clear()
         round_hold_keys.clear()
         pending_wax_inst = None
         shop_rerolled_round = -1
         shop_rerolls_in_round = 0
         shop_swaps_in_round = 0
+        shop_exited_round = -1
+        shop_empty_retries = 0
         informant_synced_once = False
         informant_order_dirty = False
         last_sorted_informant_count = 0
@@ -1587,6 +1945,8 @@ def run_redvine(
         last_slot_state = None
         wax_attempts_round = -1
         wax_attempts_count = 0
+        wax_pre_checked_round = -1
+        wax_discard_checked_round = -1
         wax_select_stuck = 0
         informant_prune_last_round = -99
         select_verify_retries = 0
@@ -1611,6 +1971,8 @@ def run_redvine(
         )
         page = page_res.page
         if page == "table":
+            shop_exited_round = -1
+            shop_empty_retries = 0
             if "reset" in page_res.buttons:
                 cached_reset_btn = page_res.buttons["reset"]
             elif cached_reset_btn is not None:
@@ -1790,6 +2152,8 @@ def run_redvine(
             continue
 
         if page == "round_banner":
+            shop_exited_round = -1
+            shop_empty_retries = 0
             if "settle" in page_res.buttons:
                 log.info("[红藤] 常规回合已通关，点击「结算」跳过无尽模式（红藤尽头）")
                 ctx.click_match(page_res.buttons["settle"], frame, cooldown_s=0.9)
@@ -1804,15 +2168,17 @@ def run_redvine(
             continue
 
         if page == "table":
-            # 继承上一帧有效槽位作为兜底，防止偶发动画遮挡漏识「知情者 X/Y」时跌回 0 误清整局知情者追踪表
-            base_hud = None
-            if last_slot_state is not None:
-                base_hud = TableState(
-                    informants_used=last_slot_state[0],
-                    informants_cap=last_slot_state[1],
-                    wax_used=last_slot_state[2],
-                    wax_cap=last_slot_state[3],
-                )
+            shop_exited_round = -1
+            shop_empty_retries = 0
+            # 继承上一帧有效槽位与回合号作为兜底，防止偶发过渡动画遮挡漏识回合号或槽位时跌回 R1/0 误清整局追踪表
+            base_hud = TableState(
+                round_index=max(1, int(last_round)) if last_round > 0 else 1,
+                total_rounds=max(1, int(last_total_rounds)),
+                informants_used=last_slot_state[0] if last_slot_state is not None else 0,
+                informants_cap=last_slot_state[1] if last_slot_state is not None else 5,
+                wax_used=last_slot_state[2] if last_slot_state is not None else 0,
+                wax_cap=last_slot_state[3] if last_slot_state is not None else 2,
+            )
             state = parse_table_hud(
                 frame.image,
                 ctx.ocr,
@@ -1821,10 +2187,27 @@ def run_redvine(
                 read_speed=(cfg.auto_speed_up and not speed_bumped),
             )
             state.character_index = active_character_index
-            # 跨局回退守卫：若回合号倒退（例如外部/重开进入新局），立刻清空上一局遗留的知情者与饮品状态
+            # 跨局回退守卫：必须同时确认回退至 R1、当前 0 分且目标分为低分新局（<=600 且明显低于上局目标），
+            # 彻底杜绝 R9->商店结算过渡帧漏读回合号误把整局知情者/饮品/校准全清零！
             if last_round > 1 and 1 <= state.round_index < last_round:
-                log.info("[红藤] 检测到回合从 R%d 回退至 R%d，自动重置单局知情者与饮品追踪状态", last_round, state.round_index)
-                _reset_run_state()
+                is_genuine_new_run = (
+                    state.round_index == 1
+                    and state.my_score == 0
+                    and 0 < state.target_score <= 600
+                    and (last_target_score <= 0 or state.target_score < int(last_target_score * 0.6))
+                )
+                if is_genuine_new_run:
+                    log.info(
+                        "[红藤] 检测到新局从 R%d 回退至 R%d（目标 %d），自动重置单局知情者与饮品追踪状态",
+                        last_round,
+                        state.round_index,
+                        state.target_score,
+                    )
+                    _reset_run_state()
+                else:
+                    # 过渡帧偶发误读小回合号时维持上一有效回合号，绝不破坏已追踪状态
+                    state.round_index = last_round
+                    state.total_rounds = max(state.total_rounds, last_total_rounds)
             # 知情者槽位一致性守卫：防止幽灵知情者或未购成卡污染算牌得分
             if state.informants_used == 0 and run_owned_informants:
                 log.info("[红藤] 牌桌在场知情者为 0，清空残留追踪列表 (%d 张)", len(run_owned_informants))
@@ -1887,6 +2270,8 @@ def run_redvine(
                 last_total_rounds = int(state.total_rounds)
             if state.target_score > 0:
                 last_target_score = int(state.target_score)
+            if state.clues >= 0:
+                last_clues_seen = int(state.clues)
 
             # 自动切高倍速（仅切一次）
             if cfg.auto_speed_up and not speed_bumped and state.speed <= 1.05 and "speed" in page_res.buttons:
@@ -1911,12 +2296,15 @@ def run_redvine(
             if not one_shot and not ctx.dry_run and (need_resume_sync or need_reorder_sync):
                 informant_synced_once = True
                 informant_order_dirty = False
+                pref_ord = current_directive.preferred_order if current_directive is not None else ()
                 scanned_infs, _ = _scan_and_prune_informants(
                     ctx,
                     state,
                     allow_sell=False,
                     reorder=True,
                     in_shop=False,
+                    enhance_fn=_enhance_effect_if_needed,
+                    preferred_order=pref_ord,
                 )
                 if scanned_infs:
                     run_owned_informants = list(scanned_infs)
@@ -1949,7 +2337,12 @@ def run_redvine(
                     str(expected_cnt) if expected_cnt is not None else "?",
                     low_hand_retries,
                 )
-                ctx.sleep(0.55)
+                # 第 2 次仍识别不完整且存在「重置」按钮时，轻点一次重置让残留弹起的牌全部落平再重认
+                if low_hand_retries == 2 and "reset" in page_res.buttons and any(hc.selected for hc in hand_cards):
+                    log.info("[红藤] 检测到部分牌处于弹起态且识别不完整，点击「重置」落平手牌后重新识别")
+                    ctx.click_match(page_res.buttons["reset"], frame, cooldown_s=0.45)
+                else:
+                    ctx.sleep(0.55)
                 continue
             low_hand_retries = 0
             wax_select_stuck = 0
@@ -1963,20 +2356,199 @@ def run_redvine(
                 informants=run_owned_informants or None,
                 protected_discard_keys=round_protected_play_keys,
                 hold_keys=round_hold_keys,
+                directive=current_directive,
             )
 
-            # 实机：先算清当前手牌决策，再结合火漆真实效果择机使用（每回合最多检查 3 次防死循环）
+            # 实机前置火漆：不依赖 AI 出牌决策的火漆（永久染色/线索翻倍）在调用牌桌 AI 之前先行处理，
+            # 避免先花 10~28s 调完 AI 再用染色改手牌导致刚才的 AI 决策作废重调
             if state.round_index != wax_attempts_round:
                 wax_attempts_round = state.round_index
                 wax_attempts_count = 0
-            if not one_shot and not ctx.dry_run and state.wax_used > 0 and wax_attempts_count < 3 and hand_cards:
-                wax_attempts_count += 1
-                used_inst = _try_use_wax_seals(ctx, state, hand_cards=hand_cards, rec=rec)
-                if used_inst is not None:
-                    pending_wax_inst = used_inst
+                wax_discard_checked_round = -1
+            if (
+                not one_shot
+                and not ctx.dry_run
+                and ai_live_allowed
+                and ai_cfg.table_mode == "always"
+                and state.wax_used > 0
+                and wax_pre_checked_round != state.round_index
+                and wax_attempts_count < 3
+                and hand_cards
+                and not rec.win_now
+            ):
+                wax_pre_checked_round = state.round_index
+                pre_inst = _try_use_wax_seals(
+                    ctx,
+                    state,
+                    hand_cards=hand_cards,
+                    rec=rec,
+                    only_pre_decision=True,
+                )
+                if pre_inst is not None:
+                    wax_attempts_count += 1
+                    pending_wax_inst = pre_inst
                     actions_taken += 1
                     ctx.sleep(0.55)
                     continue
+
+            # 牌桌 AI 决策（支持「常规出牌全程 AI」与「仅生死局复核」；可靠一击斩杀直接本地秒出，
+            # 若斩杀仅靠高校准放大(>1.8x)勉强过线(<1.35倍差额)，仍交由 AI 结合实测均分复核防假斩杀）
+            rec_scale = float(state.score_scale_by_hand.get(rec.hand_type, state.global_score_scale)) if rec.hand_type else 1.0
+            late_pair_edge_kill = (
+                rec.hand_type == "one_pair"
+                and state.round_index >= 8
+                and rec.estimated_score < int(state.score_gap * 1.25)
+            )
+            reliable_win_now = bool(
+                rec.win_now
+                and not late_pair_edge_kill
+                and (rec_scale <= 1.8 or rec.estimated_score >= int(state.score_gap * 1.35))
+            )
+            want_table_ai = False
+            if ai_live_allowed and cards and rec.action in ("play", "discard") and not reliable_win_now:
+                if ai_cfg.table_mode == "always":
+                    want_table_ai = state.plays_left > 0
+                elif ai_cfg.table_mode == "rescue":
+                    want_table_ai = (
+                        state.plays_left == 1
+                        and state.score_gap > 0
+                        and (rec.estimated_score < state.score_gap or not reliable_win_now)
+                    )
+
+            if want_table_ai:
+                table_ai_sig = (
+                    state.round_index,
+                    state.my_score,
+                    state.target_score,
+                    state.plays_left,
+                    state.discards_left,
+                    tuple(c.key for c in cards),
+                    frozenset(round_hold_keys),
+                )
+                if table_ai_sig == last_table_ai_sig and last_table_ai_override is not None:
+                    ai_override = last_table_ai_override
+                else:
+                    top_play_payload = [
+                        {
+                            "indices": list(cand.indices),
+                            "cards": [c.label for c in cand.cards],
+                            "hand": cand.breakdown.hand_name,
+                            "score": int(cand.effective_score),
+                        }
+                        for cand in rec.alternatives[:4]
+                    ]
+                    prot_idxs = [i for i, c in enumerate(cards) if c.key in round_protected_play_keys]
+                    hold_idxs = [i for i, c in enumerate(cards) if c.key in round_hold_keys or c.hold_mult > 1.0]
+                    ai_override = decide_table_action_with_ai(
+                        ai_cfg,
+                        hand=cards,
+                        state=state,
+                        owned_informants=run_owned_informants,
+                        deck_suit_counts=tracker.suit_counts(),
+                        deck_rank_counts=tracker.rank_counts(),
+                        deck_remaining=tracker.remaining_count,
+                        local_action=rec.action,
+                        local_indices=rec.indices,
+                        local_est_score=rec.estimated_score,
+                        local_reason=rec.reason,
+                        top_play_options=top_play_payload,
+                        protected_play_indices=prot_idxs,
+                        hold_indices=hold_idxs,
+                        observed_hand_scores=calibrator.summary_text(),
+                        directive=current_directive,
+                        client=ai_client,
+                    )
+                    ctx.check_stop()
+                    last_table_ai_sig = table_ai_sig
+                    last_table_ai_override = ai_override
+                if ai_override is not None:
+                    ov_cards = tuple(cards[i] for i in ai_override.indices)
+                    tag_prefix = "AI牌桌决策" if ai_cfg.table_mode == "always" else "AI生死复核"
+                    if ai_override.action == "play":
+                        ov_bd = score_hand(ov_cards, state, informants=run_owned_informants or None)
+                        # 同步计算留手触发倍率（蛰伏印记 + AI 编译的留手知情者），防斩杀误判与自校准污染
+                        ov_idx_set = set(ai_override.indices)
+                        ov_hold_m = 1.0
+                        hold_effs = [
+                            e
+                            for e in run_owned_informants
+                            if not e.conditional_uncertain
+                            and e.hold_trigger_mult > 1.0
+                            and e.condition_tag in ("held_rank", "held_face")
+                        ]
+                        for j, cj in enumerate(cards):
+                            if j in ov_idx_set:
+                                continue
+                            hm = cj.hold_mult if cj.hold_mult > 1.0 else (1.5 if cj.key in round_hold_keys else 1.0)
+                            ov_hold_m *= hm
+                            if not cj.is_stone:
+                                for he in hold_effs:
+                                    if he.condition_tag == "held_face" and cj.is_face:
+                                        ov_hold_m *= he.hold_trigger_mult
+                                    elif he.condition_tag == "held_rank" and cj.rank in he.hold_trigger_ranks:
+                                        ov_hold_m *= he.hold_trigger_mult
+                        ov_eff_score = int(round(ov_bd.total_score * ov_hold_m))
+                        from svhp.activities.redvine.solver import PlayCandidate
+
+                        ov_cand = PlayCandidate(
+                            indices=ai_override.indices,
+                            cards=ov_cards,
+                            breakdown=ov_bd,
+                            effective_score=ov_eff_score,
+                            hold_mult=round(ov_hold_m, 4),
+                        )
+                        rec = ActionRecommendation(
+                            action="play",
+                            indices=ai_override.indices,
+                            cards=ov_cards,
+                            hand_type=ov_bd.hand_type,
+                            hand_name=ov_bd.hand_name,
+                            estimated_score=ov_eff_score,
+                            reason=f"{tag_prefix}：{ai_override.reason}",
+                            win_now=(state.score_gap > 0 and ov_eff_score >= state.score_gap),
+                            alternatives=(ov_cand,) + tuple(rec.alternatives[:2]),
+                        )
+                    else:
+                        ov_ev = classify_hand(ov_cards)
+                        rec = ActionRecommendation(
+                            action="discard",
+                            indices=ai_override.indices,
+                            cards=ov_cards,
+                            hand_type=ov_ev.hand_type,
+                            hand_name="AI策略弃牌",
+                            estimated_score=rec.estimated_score,
+                            reason=f"{tag_prefix}：{ai_override.reason}",
+                            alternatives=rec.alternatives,
+                        )
+                    diag_tag = f", {ai_override.diag}" if ai_override.diag else ""
+                    log.info(
+                        "[红藤·AI] %s (%.0fms%s) -> %s（%s）",
+                        tag_prefix,
+                        ai_override.elapsed_ms,
+                        diag_tag,
+                        rec.summary_text(cfg.advisor_display),
+                        ai_override.reason,
+                    )
+
+            # 实机火漆择机使用：弃牌阶段最多检查 1 次（专供摧毁/复制类火漆，不消耗出牌期预算），
+            # 确保真正出牌阶段(action=="play") 100% 享有 3 次火漆触发机会，「献礼/取悦」绝不再因前3次弃牌耗光预算而憋死！
+            if not one_shot and not ctx.dry_run and state.wax_used > 0 and hand_cards:
+                allow_wax_check = False
+                if rec.action == "play":
+                    allow_wax_check = wax_attempts_count < 3
+                elif rec.action == "discard":
+                    allow_wax_check = wax_discard_checked_round != state.round_index
+                if allow_wax_check:
+                    if rec.action == "play":
+                        wax_attempts_count += 1
+                    else:
+                        wax_discard_checked_round = state.round_index
+                    used_inst = _try_use_wax_seals(ctx, state, hand_cards=hand_cards, rec=rec)
+                    if used_inst is not None:
+                        pending_wax_inst = used_inst
+                        actions_taken += 1
+                        ctx.sleep(0.55)
+                        continue
 
             cards_str = " ".join(c.label for c in cards) if cards else "无"
             cal_tag = f" | {calibrator.summary_text()}" if calibrator.summary_text() else ""
@@ -2021,13 +2593,21 @@ def run_redvine(
 
             btn_key = "play" if rec.action == "play" else "discard"
             if btn_key == "play" and rec.cards:
-                # 记录未校准前的理论原始得分，用于下一帧计算真实/理论自校准比值
+                # 记录未校准前的理论原始得分，用于下一帧计算真实/理论自校准比值（计入留手倍率防污染校准器）
                 raw_st = TableState(
+                    plays_left=state.plays_left,
+                    discards_left=state.discards_left,
                     hand_levels=dict(state.hand_levels),
                     hand_bonus_rumor=dict(state.hand_bonus_rumor),
                     hand_bonus_cred=dict(state.hand_bonus_cred),
                 )
                 raw_pred = score_hand(rec.cards, raw_st, informants=run_owned_informants or None).total_score
+                hold_m = (
+                    float(rec.alternatives[0].hold_mult)
+                    if rec.alternatives and rec.alternatives[0].indices == rec.indices
+                    else 1.0
+                )
+                raw_pred = max(1, int(round(raw_pred * max(1.0, hold_m))))
                 pending_score_check = (state.round_index, rec.hand_type, raw_pred, state.my_score)
             else:
                 pending_score_check = None
@@ -2037,6 +2617,8 @@ def run_redvine(
                 # 兜底点击中下出牌/弃牌按钮实机位置（避免点到下方手牌区）
                 fallback_pt = (0.638, 0.640) if btn_key == "play" else (0.360, 0.641)
                 ctx.click_norm(*fallback_pt, cooldown_s=0.8)
+            if rec.cards:
+                tracker.mark_consumed(rec.cards)
             actions_taken += 1
 
             if one_shot:
@@ -2100,6 +2682,7 @@ def run_redvine(
                 inst.target_mode,
                 inst.target_suit,
                 preferred_indices=pref_idxs,
+                directive=current_directive,
             )
             if targets and "confirm" in page_res.buttons:
                 picked_labels = " ".join(hand_cards[i].card.label for i in targets)
@@ -2156,11 +2739,38 @@ def run_redvine(
             continue
 
         if page == "shop":
+            # 退店防抖：同回合刚点击过「下一回合」且画面仍处于退店淡出/未点透态时，严禁再次调用 AI 规划或重复购卡！
+            if not one_shot and not ctx.dry_run and shop_exited_round == last_round:
+                if "next_round" in page_res.buttons:
+                    log.info("[红藤] 商店退店过渡帧，补点「下一回合」并跳过重复商店规划")
+                    ctx.click_match(page_res.buttons["next_round"], frame, cooldown_s=1.2)
+                    actions_taken += 1
+                else:
+                    ctx.sleep(0.5)
+                continue
+
             offers, clues = parse_shop_offers(frame.image, ctx.ocr)
+            # 刷新/切页空商店过渡保护：刚点「更换」后新商品卡尚未渲染出来时，短等重抓，绝不拿兜底坐标盲点「下一回合」浪费刷新
+            if (
+                not one_shot
+                and not ctx.dry_run
+                and not offers
+                and "next_round" not in page_res.buttons
+                and shop_empty_retries < 3
+            ):
+                shop_empty_retries += 1
+                log.info("[红藤] 商店商品加载过渡帧（未检出商品与按钮），等待刷新落定 (%d/3)", shop_empty_retries)
+                ctx.sleep(0.55)
+                continue
+            shop_empty_retries = 0
+
+            if clues is not None:
+                last_clues_seen = int(clues)
             live_slots = parse_shop_slots(frame.image, ctx.ocr)
             inf_used, inf_cap, wax_used, wax_cap = live_slots or last_slot_state or (0, 5, 0, 2)
             st = TableState(
                 round_index=max(1, last_round),
+                total_rounds=max(1, last_total_rounds),
                 clues=clues or 0,
                 informants_used=inf_used,
                 informants_cap=inf_cap,
@@ -2175,16 +2785,18 @@ def run_redvine(
                 elif b_lvl > 0:
                     st.apply_drink_upgrade(ht, levels=b_lvl)
             # 战力缺口预测（中后期生死局检测）：
-            # 拿本局实测最高单手均分 × 单回合出牌数，对比下一关预期目标分 (last_target_score * 1.45)；
-            # 若战力明显不够且还缺独立乘算/有空槽，开启「危急破息连刷」死找救命乘算知情者，绝不揣着 25 线索死在 R12~R16！
+            # 使用最近实测稳态单手均分（防单手天胡爆发虚高 2 倍）× 单回合出牌数，对比下一关预期目标分；
+            # 若战力不足且还缺独立乘算/有空槽，开启「危急破息连刷」死找救命乘算知情者，绝不揣着 45 线索死在 R10~R14！
+            typical_play_sc = calibrator.typical_observed_play_score()
             max_play_sc = calibrator.max_observed_play_score()
-            est_round_power = max_play_sc * max(1, round_max_plays)
+            steady_play_sc = min(max_play_sc, typical_play_sc) if (max_play_sc > 0 and typical_play_sc > 0) else (typical_play_sc or max_play_sc)
+            est_round_power = steady_play_sc * max(1, round_max_plays)
             next_est_target = int(round(max(300, last_target_score) * 1.45))
             owned_xmult_cnt = sum(1 for e in run_owned_informants if informant_order_priority(e)[0] >= 2)
             urgent_power_gap = (
-                last_round >= max(7, last_total_rounds // 2)
+                last_round >= max(6, last_total_rounds // 2)
                 and est_round_power > 0
-                and est_round_power < int(next_est_target * 1.05)
+                and est_round_power < int(next_est_target * 1.20)
                 and (inf_used < inf_cap or owned_xmult_cnt < 2)
             )
             if shop_rerolled_round != last_round:
@@ -2192,36 +2804,167 @@ def run_redvine(
                 shop_rerolls_in_round = 0
                 shop_swaps_in_round = 0
 
-            # 商店内「以旧换新（卖低权重过渡卡 -> 买高权重核心卡）」：
-            # 仅当商店确实刷出高权重知情者且满槽（或买 T0 神卡只差 1~3 线索）时，当场卖掉 1 张更弱可卖旧卡再重抓帧购入！
-            if not one_shot and not ctx.dry_run and shop_swaps_in_round < 2:
-                swap_cand = find_shop_swap_upgrade(offers, clues or 0, st)
-                if swap_cand is not None:
-                    best_off, best_sc = swap_cand
+            # 中途续打或槽位追踪缺失时，先同步商店左侧在场知情者，防止 AI 误判空槽或卖错槽位
+            if (
+                not one_shot
+                and not ctx.dry_run
+                and inf_used > 0
+                and len(run_owned_informants) != inf_used
+            ):
+                synced_shop_infs, _ = _scan_and_prune_informants(
+                    ctx,
+                    st,
+                    allow_sell=False,
+                    reorder=False,
+                    in_shop=True,
+                    enhance_fn=_enhance_effect_if_needed,
+                )
+                if synced_shop_infs:
+                    run_owned_informants = list(synced_shop_infs)
+                    st.informants = list(run_owned_informants)
+                    informant_synced_once = True
+
+            # 从「更换/刷新」按钮 OCR 动态解析实时刷新费（如 更换 5 / 更换 6），未识别时按递增估算兜底
+            live_reroll_cost = 5 + shop_rerolls_in_round
+            if "reroll" in page_res.buttons:
+                parsed_rc = parse_first_int(page_res.buttons["reroll"].label)
+                if parsed_rc is not None and 1 <= parsed_rc <= 50:
+                    live_reroll_cost = parsed_rc
+
+            late_lack_xmult = last_round >= max(8, int(round(last_total_rounds * 0.55))) and owned_xmult_cnt < 2
+            max_rerolls = 3 if (urgent_power_gap or late_lack_xmult) else (2 if ai_live_allowed else 1)
+
+            # 优先尝试 AI 商店战略大脑（含战局记忆 Top-3 检索与本地合法性校验）；失败或未开启时无缝回退本地引擎
+            ai_plan = None
+            if ai_live_allowed and offers:
+                ai_plan = plan_shop_with_ai(
+                    ai_cfg,
+                    offers=offers,
+                    clues=clues or 0,
+                    state=st,
+                    owned_informants=run_owned_informants,
+                    deck_suit_counts=tracker.suit_counts(),
+                    difficulty=current_difficulty,
+                    est_round_power=est_round_power,
+                    next_est_target=next_est_target,
+                    urgent_power_gap=urgent_power_gap,
+                    observed_hand_scores=calibrator.summary_text(),
+                    reroll_cost=live_reroll_cost,
+                    rerolls_used=shop_rerolls_in_round,
+                    max_rerolls=max_rerolls,
+                    memory_store=mem_store,
+                    client=ai_client,
+                )
+                ctx.check_stop()
+
+            if ai_plan is not None:
+                if ai_plan.directive.is_active:
+                    prev_order = current_directive.preferred_order if current_directive is not None else ()
+                    current_directive = ai_plan.directive
+                    if ai_plan.directive.preferred_order and ai_plan.directive.preferred_order != prev_order:
+                        informant_order_dirty = True
+                if ai_plan.reason:
+                    last_ai_reason = ai_plan.reason
+                diag_tag = f", {ai_plan.diag}" if ai_plan.diag else ""
+                log.info(
+                    "[红藤·AI] 商店规划 (%.0fms, 参考%d局记忆%s) 流派=%s | 卖=%s 买=%s 刷=%s | %s",
+                    ai_plan.elapsed_ms,
+                    ai_plan.used_memories,
+                    diag_tag,
+                    ai_plan.directive.archetype or "默认",
+                    [i + 1 for i in ai_plan.sell_owned_slots],
+                    [i + 1 for i in ai_plan.buy_slots],
+                    "是" if ai_plan.should_reroll else "否",
+                    ai_plan.reason,
+                )
+                # 若 AI 建议卖旧卡换购且用户显式开启了「满槽自动卖卡换购」，先安全卖卡；
+                # 卖卡成功后直接顺延执行本次 AI 已规划的 buy_order（不再重调 AI，根绝卖卡动画期误读线索放弃购买与多等 10s！）
+                actual_sold_cnt = 0
+                if (
+                    not one_shot
+                    and not ctx.dry_run
+                    and ai_cfg.allow_auto_sell
+                    and ai_plan.sell_owned_slots
+                    and shop_swaps_in_round < 2
+                ):
                     shop_swaps_in_round += 1
-                    rem_infs, sold_ok = _try_swap_weak_informant_in_shop(
+                    rem_infs, actual_sold_cnt = _sell_owned_informants_in_shop(
                         ctx,
                         st,
-                        target_offer_name=best_off.name,
-                        target_offer_score=best_sc,
+                        run_owned_informants,
+                        ai_plan.sell_owned_slots,
                     )
-                    if rem_infs is not None:
+                    if actual_sold_cnt > 0:
                         run_owned_informants = list(rem_infs)
-                    if sold_ok:
-                        inf_used = max(0, inf_used - 1)
+                        inf_used = max(0, inf_used - actual_sold_cnt)
                         last_slot_state = (inf_used, inf_cap, wax_used, wax_cap)
                         informant_order_dirty = True
-                        actions_taken += 1
-                        ctx.sleep(0.35)
+                        actions_taken += actual_sold_cnt
+                        ctx.sleep(0.55)
+                        if not ai_plan.buy_slots:
+                            continue
+                offer_map = {int(o.slot_index): o for o in offers}
+                # 卖卡后二次槽位/预算防线：若部分卖卡被现场宿命拦截或未成功，严禁盲目点击满槽买不进的知情者污染追踪表
+                sim_inf = inf_used
+                sim_wax = wax_used
+                sim_clues = max(0, int(clues or 0)) + actual_sold_cnt * 2
+                safe_buys: list[ShopOffer] = []
+                for s in ai_plan.buy_slots:
+                    off = offer_map.get(s)
+                    if off is None or off.sold_out or off.price < 0 or off.price > sim_clues:
                         continue
+                    if off.kind == "informant":
+                        if sim_inf >= inf_cap:
+                            log.info("[红藤·AI] 跳过购买「%s」：当前知情者仍满槽 (%d/%d)", off.name, sim_inf, inf_cap)
+                            continue
+                        sim_inf += 1
+                    elif off.kind == "wax":
+                        if sim_wax >= wax_cap:
+                            continue
+                        sim_wax += 1
+                    sim_clues -= off.price
+                    safe_buys.append(off)
+                ai_buy_order = tuple(safe_buys)
+                srec = ShopRecommendation(
+                    buy_order=ai_buy_order,
+                    scored_offers=(),
+                    keep_reserve=0,
+                    expected_interest=0,
+                    should_reroll=ai_plan.should_reroll,
+                    reason=f"[AI] {ai_plan.reason}",
+                )
+            else:
+                # 商店内「以旧换新（卖低权重过渡卡 -> 买高权重核心卡）」：
+                # 仅当商店确实刷出高权重知情者且满槽（或买 T0 神卡只差 1~3 线索）时，当场卖掉 1 张更弱可卖旧卡再重抓帧购入！
+                if not one_shot and not ctx.dry_run and shop_swaps_in_round < 2:
+                    swap_cand = find_shop_swap_upgrade(offers, clues or 0, st)
+                    if swap_cand is not None:
+                        best_off, best_sc = swap_cand
+                        shop_swaps_in_round += 1
+                        rem_infs, sold_ok = _try_swap_weak_informant_in_shop(
+                            ctx,
+                            st,
+                            target_offer_name=best_off.name,
+                            target_offer_score=best_sc,
+                        )
+                        if rem_infs is not None:
+                            run_owned_informants = list(rem_infs)
+                        if sold_ok:
+                            inf_used = max(0, inf_used - 1)
+                            last_slot_state = (inf_used, inf_cap, wax_used, wax_cap)
+                            informant_order_dirty = True
+                            actions_taken += 1
+                            ctx.sleep(0.35)
+                            continue
 
-            srec = recommend_shop(
-                offers,
-                clues or 0,
-                st,
-                keep_interest=cfg.keep_interest,
-                urgent_power_gap=urgent_power_gap,
-            )
+                srec = recommend_shop(
+                    offers,
+                    clues or 0,
+                    st,
+                    keep_interest=cfg.keep_interest,
+                    urgent_power_gap=urgent_power_gap,
+                )
+
             for off in srec.buy_order:
                 ctx.check_stop()
                 if off.buy_center is not None:
@@ -2242,12 +2985,15 @@ def run_redvine(
                         inf_key = (last_round, off.slot_index, off.name)
                         if inf_key not in counted_shop_informants:
                             counted_shop_informants.add(inf_key)
-                            eff = parse_informant_effect(off.name, off.text)
+                            eff = _enhance_effect_if_needed(parse_informant_effect(off.name, off.text))
                             run_owned_informants.append(eff)
                             informant_order_dirty = True
+                            inf_used = min(inf_cap, inf_used + 1)
+                    elif off.kind == "wax":
+                        wax_used = min(wax_cap, wax_used + 1)
+                    last_slot_state = (inf_used, inf_cap, wax_used, wax_cap)
 
-            # 刷新逻辑：常规期最多刷 1 次；中后期战力告急 (urgent_power_gap) 允许连刷最多 3 次死找乘算知情者！
-            max_rerolls = 3 if urgent_power_gap else 1
+            # 刷新逻辑：常规期最多刷 1 次（AI 启用时最多 2 次）；中后期战力告急允许连刷最多 3 次
             if (
                 not one_shot
                 and srec.should_reroll
@@ -2264,14 +3010,15 @@ def run_redvine(
                     est_round_power,
                     next_est_target,
                 )
-                ctx.click_match(page_res.buttons["reroll"], frame, cooldown_s=0.8)
+                ctx.click_match(page_res.buttons["reroll"], frame, cooldown_s=1.35)
                 actions_taken += 1
                 continue
 
             if "next_round" in page_res.buttons:
-                ctx.click_match(page_res.buttons["next_round"], frame, cooldown_s=0.8)
+                ctx.click_match(page_res.buttons["next_round"], frame, cooldown_s=1.45)
             else:
-                ctx.click_norm(0.64, 0.89, cooldown_s=0.8)
+                ctx.click_norm(0.64, 0.89, cooldown_s=1.45)
+            shop_exited_round = last_round
             if srec.buy_order:
                 calibrator.decay_after_shop()
             actions_taken += 1
@@ -2336,6 +3083,7 @@ def run_redvine(
             if victory:
                 cleared_runs += 1
             actions_taken += 1
+            _record_run_memory(victory)
 
             # 自动闯关模式：通关后退回选关页自动挑战下一难度（打通 VIII 后切下一已解锁角色）；
             # 失败时若开启「闯关失败后继续重试这一关」则原地重开当前难度，否则安全停止。

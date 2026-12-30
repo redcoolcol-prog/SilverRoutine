@@ -21,7 +21,7 @@ from svhp.engine import BotContext, TaskTimeoutError
 from svhp.tasks.nav import click_menu_entry, detect_page, open_menu
 from svhp.vision import MatchResult, find_text
 
-from .config import CoffeeConfig, load_coffee_config
+from .config import MAX_CLEAR_ALL_ROUNDS, CoffeeConfig, load_coffee_config
 from .vision import (
     DEFAULT_LAYOUT,
     CoffeeLayout,
@@ -37,6 +37,7 @@ from .vision import (
     is_stage_tab_selected,
     match_order_slots,
     parse_claim_cost,
+    parse_revenue,
     parse_ticket_count,
 )
 
@@ -51,6 +52,7 @@ class CoffeeStats:
     rounds_done: int = 0
     claims_done: int = 0
     skips_done: int = 0
+    early_exits: int = 0
     step_resets: int = 0
     last_tickets: int | None = None
     last_cost: int | None = None
@@ -316,6 +318,13 @@ def _handle_stage_select(
     if ticket_info is not None:
         stats.last_tickets = ticket_info[0]
         log.info("咖啡工坊：当前空闲行程 %d/%d", ticket_info[0], ticket_info[1])
+        if cfg.clear_all_tickets and (
+            ticket_info[0] <= 0
+            or (stats.last_cost is not None and ticket_info[0] < stats.last_cost)
+        ):
+            stats.stop_reason = f"余下空闲行程已清理完毕（剩余 {ticket_info[0]}）"
+            log.info("咖啡工坊：%s", stats.stop_reason)
+            return "locked_stop"
 
     # 切换顶栏：日常营业 / 峰值营业（若目标页签已处于亮白激活态则跳过多余点击）
     tab_hit = _find_button(ctx, frame, [cfg.tab], layout.roi_stage_tabs, min_confidence=0.65)
@@ -346,7 +355,7 @@ def _handle_stage_select(
             log.warning("咖啡工坊：左栏未找到关卡「%s」，将直接挑战当前已解锁关卡", cfg.stage_name)
     elif cfg.tab == "日常营业" and cfg.auto_advance_stage:
         next_stage, all_3star = find_next_daily_stage(frame.image, ctx.ocr, layout=layout)
-        if all_3star and stats.rounds_done > 0:
+        if all_3star and stats.rounds_done > 0 and not cfg.fast_clear:
             stats.stop_reason = "日常营业全部关卡均已 3 星通关，峰值营业已解锁"
             log.info("咖啡工坊：%s", stats.stop_reason)
             return "locked_stop"
@@ -423,7 +432,7 @@ def _handle_claim_result(
             tickets,
             cost,
         )
-    skip_hit = _find_button(ctx, frame, ["跳过"], layout.roi_claim_buttons, min_confidence=0.65)
+    skip_hit = _find_button(ctx, frame, ["跳过并退出", "跳过"], layout.roi_claim_buttons, min_confidence=0.65)
     if skip_hit is None:
         # 兼容单屏结算（无跳过按钮但有退出/重新挑战）：避免异常中止，交由上层按结果页处理
         exit_hit = _find_button(ctx, frame, ["退出"], layout.roi_claim_buttons, min_confidence=0.65)
@@ -458,34 +467,42 @@ def _handle_post_result(
     if ticket_info is not None:
         stats.last_tickets = ticket_info[0]
 
+    target_rounds = MAX_CLEAR_ALL_ROUNDS if cfg.clear_all_tickets else cfg.max_rounds
     tickets_ok = (
         not cfg.claim_reward
         or stats.last_tickets is None
-        or stats.last_cost is None
-        or stats.last_tickets >= stats.last_cost
+        or (
+            stats.last_tickets > 0
+            and (stats.last_cost is None or stats.last_tickets >= stats.last_cost)
+        )
     )
-    should_continue = stats.rounds_done < cfg.max_rounds and tickets_ok
+    should_continue = stats.rounds_done < target_rounds and tickets_ok
 
     if should_continue:
-        # 日常营业自动推新关：打完当前关点击「退出」回到选关页，自动选中刚解锁的新一关继续挑战！
-        if cfg.tab == "日常营业" and cfg.auto_advance_stage:
+        round_hint = (
+            f"第 {stats.rounds_done} 轮（清完空闲行程模式，剩余约 {stats.last_tickets}）"
+            if cfg.clear_all_tickets
+            else f"第 {stats.rounds_done}/{cfg.max_rounds} 轮"
+        )
+        # 仅在未指定固定关卡的日常自动推新关模式下才点「退出」回选关页冲下一关；
+        # 若指定了速刷关卡（如第 5 关/第 7 关）或关闭推关，直接「重新挑战」省去选关切图耗时！
+        if cfg.tab == "日常营业" and cfg.auto_advance_stage and not cfg.stage_name:
             exit_hit = _find_button(ctx, frame, ["退出"], layout.roi_post_buttons, min_confidence=0.65)
             if exit_hit is not None:
-                log.info(
-                    "咖啡工坊：已完成第 %d/%d 轮，日常自动推关返回选关页挑战下一新关卡",
-                    stats.rounds_done,
-                    cfg.max_rounds,
-                )
+                log.info("咖啡工坊：已完成%s，日常自动推关返回选关页挑战下一新关卡", round_hint)
                 ctx.click_match(exit_hit, frame, cooldown_s=0.65 if not ctx.dry_run else 0.0)
                 return "next_stage"
         retry_hit = _find_button(ctx, frame, ["重新挑战", "再次挑战"], layout.roi_post_buttons, min_confidence=0.65)
         if retry_hit is not None:
-            log.info("咖啡工坊：已完成第 %d/%d 轮，点击「重新挑战」连刷", stats.rounds_done, cfg.max_rounds)
+            log.info("咖啡工坊：已完成%s，点击「重新挑战」连刷", round_hint)
             ctx.click_match(retry_hit, frame, cooldown_s=0.65 if not ctx.dry_run else 0.0)
             return "retry"
 
     if not tickets_ok:
-        stats.stop_reason = f"空闲行程不足（剩余 {stats.last_tickets} < 消耗 {stats.last_cost}）"
+        if cfg.clear_all_tickets:
+            stats.stop_reason = f"余下空闲行程已清理完毕（剩余 {stats.last_tickets} < 消耗 {stats.last_cost}）"
+        else:
+            stats.stop_reason = f"空闲行程不足（剩余 {stats.last_tickets} < 消耗 {stats.last_cost}）"
         log.info("咖啡工坊：%s，点击「退出」安全收尾", stats.stop_reason)
     else:
         stats.stop_reason = f"已完成目标 {stats.rounds_done} 轮"
@@ -608,10 +625,11 @@ def _click_shelf_items(
 
 def _format_summary(stats: CoffeeStats, *, dry_run: bool) -> str:
     mode = "演练" if dry_run else "实机"
+    early = f" / 早退结算 {stats.early_exits} 次" if stats.early_exits > 0 else ""
     reason = f"，{stats.stop_reason}" if stats.stop_reason else ""
     return (
         f"[{mode}] 咖啡工坊完成：{stats.rounds_done} 轮 / 出杯 {stats.cups_served} 杯"
-        f" / 领奖 {stats.claims_done} 次 / 跳过 {stats.skips_done} 次{reason}"
+        f" / 领奖 {stats.claims_done} 次 / 跳过 {stats.skips_done} 次{early}{reason}"
     )
 
 
@@ -625,21 +643,30 @@ def run_coffee(
 ) -> str:
     """执行咖啡工坊自动制作与连刷主循环。"""
     cfg = config or CoffeeConfig()
+    if cfg.clear_all_tickets and not cfg.claim_reward:
+        # 清完空闲行程模式必须开启领奖扣票，防止不消耗票券无限空刷
+        from dataclasses import replace
+
+        cfg = replace(cfg, claim_reward=True)
     own_library = library is None
     lib = library if library is not None else ShelfLibrary(layout=layout)
     stats = CoffeeStats()
-    loop_budget = int(max_loops) if max_loops is not None else max(2400, int(cfg.max_rounds) * 1500)
+    target_rounds = MAX_CLEAR_ALL_ROUNDS if cfg.clear_all_tickets else int(cfg.max_rounds)
+    loop_budget = int(max_loops) if max_loops is not None else max(2400, target_rounds * 1500)
 
     if not ctx.dry_run:
+        goal_desc = "清完余下空闲行程" if cfg.clear_all_tickets else f"{cfg.max_rounds} 轮"
         log.info(
-            "咖啡工坊：自动营业已启动（起步：%s，模式：%s，目标：%d 轮），正在识别当前游戏画面...",
+            "咖啡工坊：自动营业已启动（起步：%s，模式：%s，目标：%s），正在识别当前游戏画面...",
             "大世界自动导航 / 关内接管" if cfg.start_mode == "navigate" else "仅关内接管",
             cfg.tab,
-            cfg.max_rounds,
+            goal_desc,
         )
         ctx.wait_foreground(timeout_s=10.0)
 
     nav_attempted = False
+    use_fast_clear = cfg.tab == "日常营业" and bool(cfg.fast_clear)
+    fast_clear_target_cups = max(1, int(cfg.fast_clear_cups))
 
     # 跨步缓存：当开局第一杯还没见过 Step 2 货架时，暂存本单槽位图与已认领的 Step 1 槽位下标
     pending_order_slots = None
@@ -650,6 +677,11 @@ def run_coffee(
     unknown_since: float | None = None
     in_making = False
     round_counted_this_run = False
+    # 极速清票状态：结合右上角实时营收验真统计本轮连续成功出杯数，绝不把错单/假单计入并杜绝断连击早退失败
+    consecutive_ok_cups = 0
+    last_revenue: int | None = None
+    cup_submitted = False
+    early_exit_pending = False
     # 贴近人类手速的稳健点击节奏（至少 180ms 间隔，防止 60fps 游戏 UI 吞掉连续两次点击）
     human_click_interval = max(0.18, float(cfg.click_interval_s))
     round_deadline = ctx._clock() + max(5.0, float(cfg.round_timeout_s))
@@ -689,9 +721,27 @@ def run_coffee(
             unknown_streak = 0
             pending_order_slots = None
             pending_step1_indices.clear()
+            consecutive_ok_cups = 0
+            last_revenue = None
+            cup_submitted = False
+            early_exit_pending = False
             # 硬守卫：无论结算页是否跳过 post_result 直接回到选关页，一旦已完成目标轮数立即停止，绝不无限连刷！
-            if stats.rounds_done >= cfg.max_rounds:
+            if stats.rounds_done >= target_rounds:
                 stats.stop_reason = f"已完成目标 {stats.rounds_done} 轮"
+                log.info("咖啡工坊：%s，安全停止", stats.stop_reason)
+                break
+            if (
+                cfg.claim_reward
+                and stats.last_tickets is not None
+                and (
+                    stats.last_tickets <= 0
+                    or (stats.last_cost is not None and stats.last_tickets < stats.last_cost)
+                )
+            ):
+                if cfg.clear_all_tickets:
+                    stats.stop_reason = f"余下空闲行程已清理完毕（剩余 {stats.last_tickets} < 消耗 {stats.last_cost}）"
+                else:
+                    stats.stop_reason = f"空闲行程不足（剩余 {stats.last_tickets} < 消耗 {stats.last_cost}）"
                 log.info("咖啡工坊：%s，安全停止", stats.stop_reason)
                 break
             round_counted_this_run = False
@@ -711,15 +761,97 @@ def run_coffee(
             continue
 
         if page == "step1":
-            in_making = True
             round_counted_this_run = False
             unknown_streak = 0
-            if not lib.has_step1:
-                calibrated = lib.calibrate_step1(frame.image)
-                log.info("咖啡工坊：已完成 Step 1 货架自校准（%d 槽位）", len(calibrated))
+            just_returned_from_cup = False
+            settled_after_cup = False
+            # 上一杯已提交并重新回到 Step 1 -> 通过右上角实时营收验真本杯是否真正做对计分（防错单断连击早退失败）
+            if cup_submitted:
+                cup_submitted = False
+                just_returned_from_cup = True
+                cur_rev = parse_revenue(frame.image, ctx.ocr, layout=layout)
+                if (
+                    cur_rev is not None
+                    and last_revenue is not None
+                    and cur_rev <= last_revenue
+                    and not ctx.dry_run
+                ):
+                    # 刚出杯时右上角营收数字可能晚 ~0.25s 跳变，宽容等待重读 1 帧再下结论
+                    ctx.sleep(0.30)
+                    frame = ctx.grab()
+                    settled_after_cup = True
+                    cur_rev = parse_revenue(frame.image, ctx.ocr, layout=layout)
+                if cur_rev is not None:
+                    prev_rev = last_revenue if last_revenue is not None else 0
+                    if cur_rev > prev_rev:
+                        consecutive_ok_cups += 1
+                        last_revenue = cur_rev
+                        log.info(
+                            "咖啡工坊：本轮第 %d 杯出杯成功！当前营收 %d (+%d)",
+                            consecutive_ok_cups,
+                            cur_rev,
+                            cur_rev - prev_rev,
+                        )
+                    else:
+                        consecutive_ok_cups = 0
+                        last_revenue = cur_rev
+                        if own_library:
+                            # 若因开局入场淡入帧截糊货架模板导致连续错单，立即清空触发静止清晰帧自愈重校准
+                            lib.items.clear()
+                            lib.locked_ids.clear()
+                        log.warning(
+                            "咖啡工坊：出杯后营收未上涨（仍为 %d），疑似错单导致连击中断，连续成功杯数重置为 0",
+                            cur_rev,
+                        )
+                else:
+                    consecutive_ok_cups += 1
+                    log.info("咖啡工坊：本轮已完整出杯 %d 杯", consecutive_ok_cups)
+            elif last_revenue is None:
+                init_rev = parse_revenue(frame.image, ctx.ocr, layout=layout)
+                if init_rev is not None:
+                    last_revenue = init_rev
 
-            # 先零 OCR 提取当前订单槽位，仅在未匹配到有效原料时再走 OCR 跳过已完成过渡单，省去每杯重复 OCR
-            active = extract_active_order_slots(frame.image, None, layout=layout, check_completed=False)
+            # 极速清票早退机制：日常营业连续成功完成目标杯数（默认 5 杯达成 1 星），
+            # 或第 7 关「理论与实践」累计营收已达 1000（达成目标 1）时，立即按 Esc 呼出暂停菜单提前退出结算
+            revenue_goal_met = (
+                cfg.stage_name == "理论与实践"
+                and last_revenue is not None
+                and last_revenue >= 1000
+            )
+            if use_fast_clear and (
+                early_exit_pending
+                or consecutive_ok_cups >= fast_clear_target_cups
+                or revenue_goal_met
+            ):
+                early_exit_pending = True
+                in_making = False
+                pending_order_slots = None
+                pending_step1_indices.clear()
+                reason_tag = (
+                    f"营收已达 {last_revenue} ≥ 1000"
+                    if revenue_goal_met and consecutive_ok_cups < fast_clear_target_cups
+                    else f"已连续成功 {consecutive_ok_cups}/{fast_clear_target_cups} 杯（营收 {last_revenue if last_revenue is not None else '未知'}）"
+                )
+                log.info("咖啡工坊：极速清票%s，按 Esc 呼出暂停菜单提前退出结算", reason_tag)
+                ctx.press("esc", cooldown_s=0.45 if not ctx.dry_run else 0.0)
+                continue
+
+            # 刚出完杯回到 Step 1 时，已完成点赞卡正在向上滑出、下一张新订单卡正在上滑归位（约 0.3s）；
+            # 若此前未睡过防抖，稍等 0.35s 重抓一帧待订单卡片彻底落稳再匹配，彻底杜绝滑入半截认错咖啡豆断连击！
+            if just_returned_from_cup and not settled_after_cup and not ctx.dry_run:
+                ctx.sleep(0.35)
+                frame = ctx.grab()
+
+            in_making = True
+
+            # 刚出完杯回到 Step 1 时顶部卡常在播「This is delicious!」点赞动画，启用完整过滤（白瓷杯视觉 + 模糊 OCR）；
+            # 其余帧也内置 0ms 白瓷杯拦截，彻底防止把点赞成品杯误认成果香豆送错单断连击
+            active = extract_active_order_slots(
+                frame.image,
+                ctx.ocr if just_returned_from_cup else None,
+                layout=layout,
+                check_completed=just_returned_from_cup,
+            )
             if active is None:
                 no_order_streak += 1
                 if no_order_streak >= 15:
@@ -729,6 +861,22 @@ def run_coffee(
                 continue
             no_order_streak = 0
 
+            # 仅在真实顾客订单已经出现后才执行 Step 1 货架自校准，彻底杜绝开局入场淡入/滑入半成品帧把模板截糊锁死整局！
+            if not lib.has_step1:
+                if own_library and not ctx.dry_run:
+                    ctx.sleep(0.25)
+                    frame = ctx.grab()
+                    refreshed = extract_active_order_slots(
+                        frame.image,
+                        ctx.ocr if just_returned_from_cup else None,
+                        layout=layout,
+                        check_completed=just_returned_from_cup,
+                    )
+                    if refreshed is not None:
+                        active = refreshed
+                calibrated = lib.calibrate_step1(frame.image)
+                log.info("咖啡工坊：已完成 Step 1 货架自校准（%d 槽位）", len(calibrated))
+
             if lib.has_step2:
                 parsed = match_order_slots(active, lib, min_score=cfg.min_match_score)
                 s1_items = parsed.step1_items
@@ -737,10 +885,15 @@ def run_coffee(
                 parsed_s1 = match_order_slots(active, lib, min_score=cfg.min_match_score, step_filter=1)
                 s1_items = parsed_s1.step1_items
 
-            # 若顶部卡未匹配到任何有效咖啡豆或杯型（极可能是 This is delicious! 已完成过渡卡或动画滑入中），启用 OCR 跳过已完成卡再取下一单
+            # 若顶部卡未匹配到有效原料，或仅命中单个低置信度咖啡豆（<0.80，常见于已完成点赞卡成品咖啡杯残留），
+            # 强制走 OCR 跳过已完成过渡卡并读取下一张真实订单
             has_bean = any(m.item.slot.category == "bean" for m in s1_items)
             has_cup = any(m.item.slot.category == "cup" for m in s1_items)
-            if not (has_bean or has_cup):
+            suspect_completed = (
+                not (has_bean or has_cup)
+                or (len(s1_items) == 1 and has_bean and s1_items[0].score < 0.80)
+            )
+            if suspect_completed and not just_returned_from_cup:
                 active_ocr = extract_active_order_slots(frame.image, ctx.ocr, layout=layout, check_completed=True)
                 if active_ocr is not None and active_ocr.card_index != active.card_index:
                     active = active_ocr
@@ -753,6 +906,9 @@ def run_coffee(
                     s1_items = parsed_retry.step1_items
                     has_bean = any(m.item.slot.category == "bean" for m in s1_items)
                     has_cup = any(m.item.slot.category == "cup" for m in s1_items)
+                elif active_ocr is None:
+                    # 顶部卡已确认为已完成点赞卡且暂无下一单滑入，等待过渡结束，绝不拿已完成卡盲点
+                    s1_items = ()
 
             # 防呆：若当前帧仍未识别出任何 Step 1 原料（订单滑入过渡动画），等待下一帧滑稳，绝不空选盲按 Space！
             if not s1_items:
@@ -794,6 +950,10 @@ def run_coffee(
             in_making = True
             unknown_streak = 0
             if not lib.has_step2:
+                if own_library and not ctx.dry_run:
+                    # 稍等 0.22s 待 Step 2 货架彻底淡入落稳再自校准，避免半透明动画帧污染模板
+                    ctx.sleep(0.22)
+                    frame = ctx.grab()
                 calibrated = lib.calibrate_step2(frame.image)
                 log.info("咖啡工坊：已完成 Step 2 货架自校准（%d 槽位）", len(calibrated))
 
@@ -824,15 +984,33 @@ def run_coffee(
                 ctx.sleep(0.14)
             ctx.press("space", hold_s=0.07, cooldown_s=0.0 if ctx.dry_run else 0.34)
             stats.cups_served += 1
+            cup_submitted = True
             _extend_round_deadline(90.0)
             pending_order_slots = None
             pending_step1_indices.clear()
+            continue
+
+        if page == "heat_qte":
+            in_making = True
+            unknown_streak = 0
+            pending_order_slots = None
+            pending_step1_indices.clear()
+            # 攻略实测：Step 3 布粉（火候控制）不精准也不会判定失败，速刷直接轻按 Space 瞬过，每杯省 3~5 秒
+            if cfg.skip_heat_qte:
+                log.info("咖啡工坊：检测到 Step 3 火候控制（布粉），速刷轻按 Space 瞬过")
+                ctx.press("space", hold_s=0.12, cooldown_s=0.0 if ctx.dry_run else 0.55)
+            else:
+                log.info("咖啡工坊：检测到 Step 3 火候控制（布粉），常规蓄力后松开 Space")
+                ctx.press("space", hold_s=0.65, cooldown_s=0.0 if ctx.dry_run else 0.55)
+            cup_submitted = True
+            _extend_round_deadline(90.0)
             continue
 
         if page == "qte":
             in_making = True
             unknown_streak = 0
             _handle_qte(ctx, frame, layout)
+            cup_submitted = True
             _extend_round_deadline(90.0)
             pending_order_slots = None
             pending_step1_indices.clear()
@@ -844,6 +1022,10 @@ def run_coffee(
             _extend_round_deadline(90.0)
             pending_order_slots = None
             pending_step1_indices.clear()
+            consecutive_ok_cups = 0
+            last_revenue = None
+            cup_submitted = False
+            early_exit_pending = False
             if not round_counted_this_run:
                 stats.rounds_done += 1
                 round_counted_this_run = True
@@ -861,6 +1043,10 @@ def run_coffee(
             _extend_round_deadline(90.0)
             pending_order_slots = None
             pending_step1_indices.clear()
+            consecutive_ok_cups = 0
+            last_revenue = None
+            cup_submitted = False
+            early_exit_pending = False
             if not round_counted_this_run:
                 stats.rounds_done += 1
                 round_counted_this_run = True
@@ -889,6 +1075,10 @@ def run_coffee(
             unknown_streak = 0
             pending_order_slots = None
             pending_step1_indices.clear()
+            consecutive_ok_cups = 0
+            last_revenue = None
+            cup_submitted = False
+            early_exit_pending = False
             action = _handle_post_result(
                 ctx,
                 frame,
@@ -909,7 +1099,41 @@ def run_coffee(
         if page == "paused":
             in_making = False
             unknown_streak = 0
-            ctx.press("esc", cooldown_s=0.3 if not ctx.dry_run else 0.0)
+            if early_exit_pending:
+                exit_biz = _find_button(
+                    ctx, frame, ["退出经营"], layout.roi_pause_menu, min_confidence=0.65
+                ) or _find_button(ctx, frame, ["退出经营"], layout.roi_pause_hint, min_confidence=0.65)
+                if exit_biz is not None:
+                    log.info("咖啡工坊：极速清票点击暂停菜单左下「退出经营」")
+                    ctx.click_match(exit_biz, frame, cooldown_s=0.45 if not ctx.dry_run else 0.0)
+                else:
+                    ctx.sleep(0.25 if not ctx.dry_run else 0.0)
+            else:
+                ctx.press("esc", cooldown_s=0.3 if not ctx.dry_run else 0.0)
+            continue
+
+        if page == "exit_confirm":
+            in_making = False
+            unknown_streak = 0
+            if early_exit_pending:
+                confirm_btn = _find_button(ctx, frame, ["确认"], layout.roi_exit_confirm, min_confidence=0.65)
+                if confirm_btn is not None:
+                    log.info("咖啡工坊：极速清票点击「结束经营 → 确认」，进入营业完成结算领奖")
+                    ctx.click_match(confirm_btn, frame, cooldown_s=0.65 if not ctx.dry_run else 0.0)
+                    stats.early_exits += 1
+                    consecutive_ok_cups = 0
+                    last_revenue = None
+                    cup_submitted = False
+                    early_exit_pending = False
+                    _extend_round_deadline(90.0)
+                else:
+                    ctx.sleep(0.25 if not ctx.dry_run else 0.0)
+            else:
+                cancel_btn = _find_button(ctx, frame, ["取消"], layout.roi_exit_confirm, min_confidence=0.65)
+                if cancel_btn is not None:
+                    ctx.click_match(cancel_btn, frame, cooldown_s=0.3 if not ctx.dry_run else 0.0)
+                else:
+                    ctx.press("esc", cooldown_s=0.3 if not ctx.dry_run else 0.0)
             continue
 
         # unknown 状态容忍短暂动画/加载帧，超时安全退出；若设为「仅关内接管」却停在大世界/Esc菜单则立即明确提示

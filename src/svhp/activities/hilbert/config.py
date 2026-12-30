@@ -10,14 +10,14 @@ from typing import Literal
 StartMode = Literal["navigate", "in_game"]
 PlayMode = Literal["full_run", "floor1_farm"]
 DoorPreset = Literal["combat_steady", "combat_high", "supply_fast"]
-CardStrategy = Literal["smart", "first"]
+CardStrategy = Literal["smart_damage", "smart", "smart_survival", "first"]
 IncentiveMode = Literal["skip", "single", "double"]
 
 VALID_START_MODES: tuple[str, ...] = ("navigate", "in_game")
 VALID_PLAY_MODES: tuple[str, ...] = ("full_run", "floor1_farm")
 VALID_TIERS: tuple[str, ...] = ("辉煌岁月层级", "窃语与秘辛层级", "摩登时代层级")
 VALID_DOOR_PRESETS: tuple[str, ...] = ("combat_steady", "combat_high", "supply_fast")
-VALID_CARD_STRATEGIES: tuple[str, ...] = ("smart", "first")
+VALID_CARD_STRATEGIES: tuple[str, ...] = ("smart_damage", "smart", "smart_survival", "first")
 VALID_INCENTIVE_MODES: tuple[str, ...] = ("skip", "single", "double")
 
 PLAY_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
@@ -38,7 +38,9 @@ DOOR_PRIORITY_TABLE: dict[str, tuple[str, ...]] = {
 }
 
 CARD_STRATEGY_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("smart", "智能优先（催化剂优先适配主控，礼宾卡优先高稀有度）"),
+    ("smart_damage", "输出优先（主控适配 + 伤害/暴击/攻击/易伤/破盾 + 高稀有度）"),
+    ("smart", "均衡智能（默认，主控适配 + 综合输出/生存权重 + 高稀有度）"),
+    ("smart_survival", "稳健生存（主控适配 + 护盾/生命/回复/减伤/化解 + 高稀有度）"),
     ("first", "极速固定选第 1 张"),
 )
 
@@ -74,6 +76,7 @@ class HilbertConfig:
     incentive_mode: str = "skip"
     auto_claim_rewards: bool = True
     auto_defend: bool = True
+    ensure_simplified_combat: bool = True
     helper_skill_interval_s: float = 5.0
     round_timeout_s: float = 900.0
     nav_timeout_s: float = 40.0
@@ -109,6 +112,7 @@ class HilbertConfig:
         data["supply_buy"] = bool(self.supply_buy)
         data["auto_claim_rewards"] = bool(self.auto_claim_rewards)
         data["auto_defend"] = bool(self.auto_defend)
+        data["ensure_simplified_combat"] = bool(self.ensure_simplified_combat)
         data["helper_skill_interval_s"] = max(0.0, min(60.0, float(self.helper_skill_interval_s)))
         data["round_timeout_s"] = max(60.0, min(3600.0, float(self.round_timeout_s)))
         data["nav_timeout_s"] = max(10.0, min(180.0, float(self.nav_timeout_s)))
@@ -170,6 +174,7 @@ class HilbertConfig:
             incentive_mode=incentive_mode,
             auto_claim_rewards=bool(raw.get("auto_claim_rewards", True)),
             auto_defend=bool(raw.get("auto_defend", True)),
+            ensure_simplified_combat=bool(raw.get("ensure_simplified_combat", True)),
             helper_skill_interval_s=helper_interval,
             round_timeout_s=round_timeout,
             nav_timeout_s=nav_timeout,

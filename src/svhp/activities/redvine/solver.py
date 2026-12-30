@@ -18,6 +18,7 @@ from svhp.activities.redvine.rules import (
     InformantEffect,
     ScoreBreakdown,
     ShopOffer,
+    StrategyDirective,
     TableState,
     _HAND_KEYWORDS,
     classify_shop_offer_kind,
@@ -33,11 +34,17 @@ ADVISOR_DISPLAY_MODES: tuple[str, ...] = ("both", "card", "rank", "slot")
 
 @dataclass(frozen=True)
 class PlayCandidate:
-    """一组可打出的手牌候选及其得分估算。"""
+    """一组可打出的手牌候选及其得分估算（含留手触发倍率有效分）。"""
 
     indices: tuple[int, ...]
     cards: tuple[Card, ...]
     breakdown: ScoreBreakdown
+    effective_score: int = 0
+    hold_mult: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.effective_score <= 0:
+            object.__setattr__(self, "effective_score", int(self.breakdown.total_score))
 
     @property
     def slots_1based(self) -> tuple[int, ...]:
@@ -124,40 +131,99 @@ def _best_play_from_hand(
     top_k: int = 3,
     hold_indices: set[int] | None = None,
     prefer_play_indices: set[int] | None = None,
+    directive: StrategyDirective | None = None,
 ) -> tuple[PlayCandidate | None, list[PlayCandidate]]:
-    """枚举手牌 1~5 张全部组合，结合留手触发倍率（如蛰伏 ×1.5）与火漆强化优先级返回最优与前 K 名候选。"""
+    """枚举手牌 1~5 张全部组合，结合留手触发倍率（蛰伏 ×1.5 与 AI 编译留手知情者）与战略偏好返回最优与前 K 名候选。"""
     n = len(hand)
     if n == 0:
         return None, []
     max_k = min(5, n)
     hold_set = hold_indices or set()
     pref_set = prefer_play_indices or set()
+    inf_list = informants if informants is not None else state.informants
+    hold_effects = [
+        eff
+        for eff in inf_list
+        if not eff.conditional_uncertain
+        and eff.hold_trigger_mult > 1.0
+        and eff.condition_tag in ("held_rank", "held_face")
+    ]
+    dir_hands = set(directive.target_hands) if directive is not None else set()
+    dir_suit = directive.target_suit if directive is not None else None
+    dir_hold_ranks = set(directive.hold_ranks) if directive is not None else set()
+    dir_pref_ranks = set(directive.prefer_ranks) if directive is not None else set()
+
     best: PlayCandidate | None = None
-    best_key: tuple[int, int, int, int] | None = None
-    top: list[tuple[tuple[int, int, int, int], PlayCandidate]] = []
+    best_key: tuple[int, int, int, int, int] | None = None
+    top: list[tuple[tuple[int, int, int, int, int], PlayCandidate]] = []
     for k in range(1, max_k + 1):
         for idxs in itertools.combinations(range(n), k):
             cards = tuple(hand[i] for i in idxs)
             bd = score_hand(cards, state, informants=informants)
             idx_set = set(idxs)
-            # 留在手牌中未打出的蛰伏/留手倍率牌（每留 1 张给 ×1.5 加权）
+            # 留在手牌中未打出的蛰伏/留手倍率牌 + AI 编译的留手触发知情者（如留手 K ×1.5）
             kept_mult = 1.0
+            kept_dir_hold = 0
             for j in range(n):
                 if j in idx_set:
                     continue
-                hm = hand[j].hold_mult if hand[j].hold_mult > 1.0 else (1.5 if j in hold_set else 1.0)
+                cj = hand[j]
+                hm = cj.hold_mult if cj.hold_mult > 1.0 else (1.5 if j in hold_set else 1.0)
                 kept_mult *= hm
+                if not cj.is_stone:
+                    for heff in hold_effects:
+                        if heff.condition_tag == "held_face" and cj.is_face:
+                            kept_mult *= heff.hold_trigger_mult
+                        elif heff.condition_tag == "held_rank" and cj.rank in heff.hold_trigger_ranks:
+                            kept_mult *= heff.hold_trigger_mult
+                    if cj.rank in dir_hold_ranks:
+                        kept_dir_hold += 1
+
             eff_score = int(round(bd.total_score * kept_mult))
             pref_hit = sum(1 for i in idxs if i in pref_set)
-            # 同分/相近分时优先打出刚贴过打出强化火漆的牌，且不浪费多余好牌
-            key = (eff_score, pref_hit, -len(cards), sum(c.chip_value for c in cards))
-            cand = PlayCandidate(indices=idxs, cards=cards, breakdown=bd)
+            # 战略契合度仅作为相近分数时的轻度平手/微调加权，绝不颠覆明显更高分或斩杀牌
+            strat_bias = 0
+            if bd.hand_type in dir_hands:
+                strat_bias += 2
+            if dir_suit and all((not c.is_stone and c.suit == dir_suit) for c in bd.scoring_cards):
+                strat_bias += 1
+            if dir_pref_ranks:
+                strat_bias += sum(1 for c in bd.scoring_cards if not c.is_stone and c.rank in dir_pref_ranks)
+            strat_bias += kept_dir_hold
+
+            key = (eff_score, pref_hit, strat_bias, -len(cards), sum(c.chip_value for c in cards))
+            cand = PlayCandidate(
+                indices=idxs,
+                cards=cards,
+                breakdown=bd,
+                effective_score=eff_score,
+                hold_mult=round(kept_mult, 4),
+            )
             if best_key is None or key > best_key:
                 best_key = key
                 best = cand
             top.append((key, cand))
     top.sort(key=lambda item: item[0], reverse=True)
-    return best, [c for _, c in top[: max(1, int(top_k))]]
+    # 按牌型去重取多样化候选（避免同一对子不同垫牌霸占前 3 席，让 AI 清楚看到两对/葫芦/同花/顺子等不同牌型的真实算分）
+    limit = max(1, int(top_k))
+    diverse: list[PlayCandidate] = []
+    seen_types: set[str] = set()
+    for _, cand in top:
+        ht = cand.breakdown.hand_type
+        if ht not in seen_types:
+            seen_types.add(ht)
+            diverse.append(cand)
+            if len(diverse) >= limit:
+                break
+    if len(diverse) < limit:
+        picked_idxs = {c.indices for c in diverse}
+        for _, cand in top:
+            if cand.indices not in picked_idxs:
+                picked_idxs.add(cand.indices)
+                diverse.append(cand)
+                if len(diverse) >= limit:
+                    break
+    return best, diverse
 
 
 def _cand_sort_key(cand: PlayCandidate) -> tuple[int, int, int]:
@@ -273,8 +339,9 @@ def _evaluate_discard_options(
     *,
     samples: int = 36,
     protected_indices: set[int] | None = None,
+    directive: StrategyDirective | None = None,
 ) -> tuple[tuple[int, ...], str, float, float] | None:
-    """生成高价值弃牌骨架并结合剩余牌库计算期望得分与成牌率（自动避开刚贴过火漆强化与混沌增强牌）。
+    """生成高价值弃牌骨架并结合剩余牌库计算期望得分与成牌率（自动避开刚贴过火漆强化、混沌增强牌与 AI 流派核心）。
 
     返回 (弃牌下标, 目标方向中文名, 成牌率, 预期弃牌后得分)。
     """
@@ -283,13 +350,28 @@ def _evaluate_discard_options(
         return None
 
     protected = set(protected_indices or ())
-    # 混沌/石刻增强牌与留手强化牌默认不作为垃圾弃掉
+    dir_suit = directive.target_suit if directive is not None else None
+    dir_hands = set(directive.target_hands) if directive is not None else set()
+    dir_keep_ranks = (
+        (set(directive.hold_ranks) | set(directive.prefer_ranks))
+        if directive is not None
+        else set()
+    )
+    # 混沌/石刻增强牌与留手强化牌默认不作为垃圾弃掉；AI 指定的留手/核心点数也优先保护
     for i, c in enumerate(hand):
         if c.is_stone or c.hold_mult > 1.0:
+            protected.add(i)
+        elif dir_keep_ranks and c.rank in dir_keep_ranks:
             protected.add(i)
 
     def _filter_disc(raw_idxs: Sequence[int]) -> tuple[int, ...]:
         filtered = [i for i in raw_idxs if i not in protected]
+        if not filtered and dir_keep_ranks:
+            # 若核心点数过多导致无牌可弃，仅保留硬保护牌（火漆/混沌/留手倍率），允许弃掉多余杂牌
+            hard_prot = set(protected_indices or ()) | {
+                i for i, c in enumerate(hand) if c.is_stone or c.hold_mult > 1.0
+            }
+            filtered = [i for i in raw_idxs if i not in hard_prot]
         return tuple(sorted(filtered[:5]))
 
     plans: list[tuple[tuple[int, ...], str, float]] = []
@@ -400,8 +482,20 @@ def _evaluate_discard_options(
             sim_hand = kept + drawn
             total_score += _quick_eval_score(sim_hand, state, informants)
         exp_score = total_score / sample_n
-        if best_plan is None or exp_score > best_plan[3]:
-            best_plan = (disc, label, prob, exp_score)
+        # AI 战略指令温和加权：向主攻牌型与主攻花色适度倾斜，同时保留真实数学期望基线
+        strat_mult = 1.0
+        if "同花" in label:
+            if "flush" in dir_hands or "straight_flush" in dir_hands:
+                strat_mult *= 1.15
+            if dir_suit and any((not c.is_stone and c.suit == dir_suit) for c in kept):
+                strat_mult *= 1.12
+        elif "顺子" in label and ("straight" in dir_hands or "straight_flush" in dir_hands):
+            strat_mult *= 1.15
+        elif "三二互补" in label and ({"full_house", "four_of_a_kind", "three_of_a_kind"} & dir_hands):
+            strat_mult *= 1.15
+        weighted_exp = exp_score * strat_mult
+        if best_plan is None or weighted_exp > best_plan[3]:
+            best_plan = (disc, label, prob, weighted_exp)
 
     return best_plan
 
@@ -487,7 +581,14 @@ def _pad_weak_play_with_junk(
         return base_play
     final_cards = tuple(hand[i] for i in final_idxs)
     final_bd = score_hand(final_cards, state, informants=informants)
-    return PlayCandidate(indices=final_idxs, cards=final_cards, breakdown=final_bd)
+    final_eff = int(round(final_bd.total_score * base_play.hold_mult))
+    return PlayCandidate(
+        indices=final_idxs,
+        cards=final_cards,
+        breakdown=final_bd,
+        effective_score=final_eff,
+        hold_mult=base_play.hold_mult,
+    )
 
 
 def recommend_action(
@@ -499,8 +600,9 @@ def recommend_action(
     discard_gain_ratio: float = 1.25,
     protected_discard_keys: set[tuple[int, str]] | None = None,
     hold_keys: set[tuple[int, str]] | None = None,
+    directive: StrategyDirective | None = None,
 ) -> ActionRecommendation:
-    """结合精算得分、火漆强化/留手保护与 52 张记牌器剩余牌库分布，给出最优出牌或弃牌建议。"""
+    """结合精算得分、火漆强化/留手保护、AI 战略指令与 52 张记牌器剩余牌库分布，给出最优出牌或弃牌建议。"""
     st = state or TableState()
     if not hand:
         return ActionRecommendation(
@@ -518,17 +620,26 @@ def recommend_action(
     hold_idxs = {i for i, c in enumerate(hand) if c.key in hold_key_set or c.hold_mult > 1.0}
     pref_play_idxs = {i for i, c in enumerate(hand) if c.key in prot_key_set and i not in hold_idxs}
     no_discard_idxs = hold_idxs | pref_play_idxs
+    if directive is not None and directive.hold_ranks:
+        no_discard_idxs |= {i for i, c in enumerate(hand) if not c.is_stone and c.rank in directive.hold_ranks}
+
+    inf_list = informants if informants is not None else st.informants
+    want_zero_discard = bool(directive is not None and directive.prefer_zero_discard) or any(
+        (not e.conditional_uncertain and e.condition_tag == "zero_discards") for e in inf_list
+    )
 
     best_play, top_plays = _best_play_from_hand(
         hand,
         st,
         informants,
-        top_k=3,
+        top_k=4,
         hold_indices=hold_idxs,
         prefer_play_indices=pref_play_idxs,
+        directive=directive,
     )
     assert best_play is not None
     bd = best_play.breakdown
+    eff_best_score = int(best_play.effective_score)
     gap = st.score_gap
     alts = tuple(top_plays)
 
@@ -539,21 +650,21 @@ def recommend_action(
             cards=(),
             hand_type=bd.hand_type,
             hand_name=bd.hand_name,
-            estimated_score=bd.total_score,
+            estimated_score=eff_best_score,
             reason="当前剩余出牌次数为 0，等待回合结算",
             alternatives=alts,
         )
 
-    # 一击斩杀：直接推荐最优出牌，绝不浪费弃牌
-    if gap > 0 and bd.total_score >= gap:
+    # 一击斩杀：直接推荐最优出牌，绝不浪费弃牌（计入留手倍率有效分）
+    if gap > 0 and eff_best_score >= gap:
         return ActionRecommendation(
             action="play",
             indices=best_play.indices,
             cards=best_play.cards,
             hand_type=bd.hand_type,
             hand_name=bd.hand_name,
-            estimated_score=bd.total_score,
-            reason=f"一击斩杀！预计 {bd.total_score} ≥ 差额 {gap}",
+            estimated_score=eff_best_score,
+            reason=f"一击斩杀！预计 {eff_best_score} ≥ 差额 {gap}",
             win_now=True,
             alternatives=alts,
         )
@@ -577,7 +688,7 @@ def recommend_action(
             cards=play_cand.cards,
             hand_type=play_cand.breakdown.hand_type,
             hand_name=play_cand.breakdown.hand_name,
-            estimated_score=play_cand.breakdown.total_score,
+            estimated_score=play_cand.effective_score,
             reason=why,
             alternatives=alts,
         )
@@ -600,66 +711,77 @@ def recommend_action(
             cards=best_play.cards,
             hand_type=bd.hand_type,
             hand_name=bd.hand_name,
-            estimated_score=bd.total_score,
-            reason=f"已成{bd.hand_name}（预计 {bd.total_score} 分），直接出牌拿高分并省弃牌",
+            estimated_score=eff_best_score,
+            reason=f"已成{bd.hand_name}（预计 {eff_best_score} 分），直接出牌拿高分并省弃牌",
             alternatives=alts,
         )
-    if bd.hand_type in ("full_house", "flush", "straight") and (gap <= 0 or bd.total_score >= needed_per_play * 0.75):
+    if bd.hand_type in ("full_house", "flush", "straight") and (gap <= 0 or eff_best_score >= needed_per_play * 0.75):
         return ActionRecommendation(
             action="play",
             indices=best_play.indices,
             cards=best_play.cards,
             hand_type=bd.hand_type,
             hand_name=bd.hand_name,
-            estimated_score=bd.total_score,
-            reason=f"已成{bd.hand_name}（预计 {bd.total_score} 分），直接出牌拿高分并省弃牌",
+            estimated_score=eff_best_score,
+            reason=f"已成{bd.hand_name}（预计 {eff_best_score} 分），直接出牌拿高分并省弃牌",
             alternatives=alts,
         )
 
     # 04 边沁专属机制：回合结束剩余出牌/弃牌直接换秘密线索且无利息；
     # 若当前任意牌型已足额达到本关均需分（>= 1.05×均需）且至少还能稳出 2 手，优先直接出牌省弃牌赚线索！
-    if st.character_index == 4 and gap > 0 and bd.total_score >= needed_per_play * 1.05:
+    if st.character_index == 4 and gap > 0 and eff_best_score >= needed_per_play * 1.05:
         return ActionRecommendation(
             action="play",
             indices=best_play.indices,
             cards=best_play.cards,
             hand_type=bd.hand_type,
             hand_name=bd.hand_name,
-            estimated_score=bd.total_score,
-            reason=f"边沁机制省弃牌赚线索：当前{bd.hand_name}预计 {bd.total_score} 分 ≥ 均需 {int(needed_per_play)}，直接出牌",
+            estimated_score=eff_best_score,
+            reason=f"边沁机制省弃牌赚线索：当前{bd.hand_name}预计 {eff_best_score} 分 ≥ 均需 {int(needed_per_play)}，直接出牌",
             alternatives=alts,
         )
 
-    disc_eval = _evaluate_discard_options(hand, rem_deck, st, informants, protected_indices=no_discard_idxs)
+    disc_eval = _evaluate_discard_options(
+        hand,
+        rem_deck,
+        st,
+        informants,
+        protected_indices=no_discard_idxs,
+        directive=directive,
+    )
     if disc_eval is not None:
         disc_idxs, disc_label, prob, exp_after = disc_eval
         # 若当前已成三二互补/同花/顺子但得分严重偏低，仅在冲主攻流派期望显著更高（>=1.45x 且成牌率 >=30%）时才弃牌拆改
-        if bd.hand_type in ("full_house", "flush", "straight") and not (exp_after >= bd.total_score * 1.45 and prob >= 0.30):
+        if bd.hand_type in ("full_house", "flush", "straight") and not (exp_after >= eff_best_score * 1.45 and prob >= 0.30):
             return ActionRecommendation(
                 action="play",
                 indices=best_play.indices,
                 cards=best_play.cards,
                 hand_type=bd.hand_type,
                 hand_name=bd.hand_name,
-                estimated_score=bd.total_score,
-                reason=f"已成{bd.hand_name}（预计 {bd.total_score} 分），直接出牌拿高分并省弃牌",
+                estimated_score=eff_best_score,
+                reason=f"已成{bd.hand_name}（预计 {eff_best_score} 分），直接出牌拿高分并省弃牌",
                 alternatives=alts,
             )
         # 1) 最后 1 次出牌且当前手牌打不穿目标分：只要还有免费弃牌，拼大牌翻盘（绝不打烂牌自杀）
-        last_chance_draw = st.plays_left == 1 and gap > 0 and bd.total_score < gap and (exp_after > bd.total_score or bd.hand_type in ("high_card", "one_pair"))
+        last_chance_draw = st.plays_left == 1 and gap > 0 and eff_best_score < gap and (exp_after > eff_best_score or bd.hand_type in ("high_card", "one_pair"))
         # 2) 仅剩垃圾单牌且明显低于均需分：坚决弃掉杂牌换牌，绝不白白浪费出牌次数打 1 张单牌
-        weak_high_card = bd.hand_type == "high_card" and gap > 0 and bd.total_score < needed_per_play
-        # 3) 常规期望显著提升或追分压力大
-        strong_ev = exp_after >= bd.total_score * discard_gain_ratio and prob >= 0.25
-        urgent_draw = bd.total_score < needed_per_play * 0.85 and exp_after > bd.total_score * 1.08 and prob >= 0.22
-        if last_chance_draw or weak_high_card or strong_ev or urgent_draw:
+        weak_high_card = bd.hand_type == "high_card" and gap > 0 and eff_best_score < needed_per_play
+        # 3) 常规期望显著提升或追分压力大（若持有剩余弃牌为0触发类知情者，积极清空弃牌触发乘算）
+        eff_ratio = 1.02 if want_zero_discard else discard_gain_ratio
+        strong_ev = exp_after >= eff_best_score * eff_ratio and prob >= (0.18 if want_zero_discard else 0.25)
+        urgent_draw = eff_best_score < needed_per_play * 0.85 and exp_after > eff_best_score * 1.08 and prob >= 0.22
+        zero_disc_push = want_zero_discard and gap > 0 and eff_best_score < gap and exp_after >= eff_best_score * 0.92
+        if last_chance_draw or weak_high_card or strong_ev or urgent_draw or zero_disc_push:
             disc_cards = tuple(hand[i] for i in disc_idxs)
             if last_chance_draw:
-                reason = f"仅剩 1 次出牌且当前 {bd.total_score} < 差额 {gap}，利用免费弃牌{disc_label}拼翻盘"
+                reason = f"仅剩 1 次出牌且当前 {eff_best_score} < 差额 {gap}，利用免费弃牌{disc_label}拼翻盘"
+            elif zero_disc_push and not (weak_high_card or strong_ev or urgent_draw):
+                reason = f"消耗剩余弃牌触发零弃牌知情者，同时{disc_label}（预期 {int(round(exp_after))} 分）"
             elif weak_high_card:
-                reason = f"当前仅单牌 {bd.total_score} 分（均需 {int(needed_per_play)}），优先弃牌{disc_label}"
+                reason = f"当前仅单牌 {eff_best_score} 分（均需 {int(needed_per_play)}），优先弃牌{disc_label}"
             else:
-                reason = f"{disc_label}成牌率 {int(round(prob * 100))}%，预期 {int(round(exp_after))} 分 > 当前 {bd.total_score} 分"
+                reason = f"{disc_label}成牌率 {int(round(prob * 100))}%，预期 {int(round(exp_after))} 分 > 当前 {eff_best_score} 分"
             return ActionRecommendation(
                 action="discard",
                 indices=disc_idxs,
@@ -684,8 +806,8 @@ def recommend_action(
         cards=play_cand.cards,
         hand_type=play_cand.breakdown.hand_type,
         hand_name=play_cand.breakdown.hand_name,
-        estimated_score=play_cand.breakdown.total_score,
-        reason=f"综合收益最优，打出{play_cand.breakdown.hand_name}预计 {play_cand.breakdown.total_score} 分",
+        estimated_score=play_cand.effective_score,
+        reason=f"综合收益最优，打出{play_cand.breakdown.hand_name}预计 {play_cand.effective_score} 分",
         alternatives=alts,
     )
 
@@ -904,10 +1026,10 @@ def _score_single_offer(
         #    把微薄本金留给常驻知情者与攒 5/10/15/20/25 利息！
         # 2) 存款 < 20 或 R1~R5 时，跳过价格 >= 5 的非 T1 普通火漆。
         low_clue_wax_floor = 15 if keep_interest else 10
-        if not is_clue_double and effective_clues < low_clue_wax_floor and state.informants_used < state.informants_cap:
+        if offer.price > 0 and not is_clue_double and effective_clues < low_clue_wax_floor and state.informants_used < state.informants_cap:
             score = min(score, 3.8)
             reasons.append("低存款省钱不买火漆")
-        elif not is_clue_double and score < 13.5 and (state.round_index <= 5 or effective_clues < 20) and offer.price >= 5:
+        elif offer.price > 0 and not is_clue_double and score < 13.5 and (state.round_index <= 5 or effective_clues < 20) and offer.price >= 5:
             score = min(score, 4.0)
             reasons.append("前期/低存款省钱跳过高价火漆")
     else:
@@ -996,11 +1118,11 @@ def recommend_shop(
 
     for item in ranked:
         off = item.offer
-        if off.sold_out or off.price <= 0 or off.price > rem_clues:
+        if off.sold_out or off.price < 0 or off.price > rem_clues:
             continue
         # 危急求生期 (urgent_power_gap)：宁缺毋滥！绝不把救命线索浪费在低效白板或普通消耗品上，
-        # 只买真正能扭转战局的高分核心知情者/强力主攻饮品/T1倍率火漆，其余留钱直接刷新找乘算神卡！
-        min_buy_score = 10.0 if urgent_power_gap else 4.5
+        # 只买真正能扭转战局的高分核心知情者/强力主攻饮品/T1倍率火漆（免费 0 线索商品放宽，白拿不亏本）！
+        min_buy_score = 4.5 if off.price == 0 else (10.0 if urgent_power_gap else 4.5)
         if item.score < min_buy_score:
             continue
         kind = off.kind if off.kind != "unknown" else classify_shop_offer_kind(off.name, off.text)
@@ -1008,7 +1130,7 @@ def recommend_shop(
             continue
         if kind == "wax" and wax_used >= st.wax_cap:
             continue
-        if urgent_power_gap and kind == "wax" and item.score < 13.5:
+        if urgent_power_gap and off.price > 0 and kind == "wax" and item.score < 13.5:
             continue
 
         after_clues = rem_clues - off.price
@@ -1158,7 +1280,7 @@ def find_shop_swap_upgrade(
 
     best: tuple[ShopOffer, float] | None = None
     for off in offers:
-        if off.sold_out or off.price <= 0:
+        if off.sold_out or off.price < 0:
             continue
         kind = off.kind if off.kind != "unknown" else classify_shop_offer_kind(off.name, off.text)
         if kind != "informant":

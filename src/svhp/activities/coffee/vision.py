@@ -23,12 +23,14 @@ from svhp.vision import MatchResult, OcrEngine, find_text
 CoffeePage = Literal[
     "step1",
     "step2",
+    "heat_qte",
     "qte",
     "stage_select",
     "summary_banner",
     "claim_result",
     "post_result",
     "paused",
+    "exit_confirm",
     "unknown",
 ]
 
@@ -78,7 +80,13 @@ class CoffeeLayout:
     roi_claim_buttons: NormBox = (0.18, 0.76, 0.88, 0.96)    # 跳过 / 领取奖励 / 退出 / 重新挑战
     roi_summary_continue: NormBox = (0.34, 0.85, 0.66, 0.97) # 峰值营业战报页底部：点击空白处继续
     roi_post_buttons: NormBox = (0.18, 0.76, 0.88, 0.96)     # 结果页按钮区域
-    roi_pause_hint: NormBox = (0.34, 0.28, 0.66, 0.70)       # 暂停弹层
+    roi_pause_hint: NormBox = (0.34, 0.28, 0.66, 0.70)       # 兼容居中暂停弹层
+    roi_pause_menu: NormBox = (0.01, 0.70, 0.30, 0.98)       # 实机暂停页左下角：继续制作 / 退出经营
+    roi_pause_title: NormBox = (0.01, 0.02, 0.24, 0.16)      # 实机暂停页左上角：暂停中
+    roi_exit_confirm: NormBox = (0.28, 0.32, 0.72, 0.72)     # 实机中央「结束经营」二次确认弹窗：取消 / 确认
+    roi_heat_button: NormBox = (0.82, 0.70, 0.99, 0.96)      # Step 3 布粉右下角圆钮：火候控制
+    roi_heat_label: NormBox = (0.56, 0.30, 0.78, 0.60)       # Step 3 轨道旁提示：精确火候
+    roi_revenue_top_right: NormBox = (0.86, 0.01, 0.99, 0.12) # 局内右上角实时营收数字（非 x/300 分数）
 
     # 关键无 OCR 兜底点击点（1920×1080 像素中心）
     reset_step_pos: tuple[int, int] = (464, 897)             # 左下复位圆箭头按钮（实测中心 464, 897）
@@ -275,29 +283,42 @@ def detect_coffee_page(
     if image is None or image.size == 0:
         return PageStatus("unknown", "空图像")
 
-    # 0. 局内制作极速热路径：先 <1ms 纯像素检 QTE 竖直打发条，再单次小框 OCR 秒辨 Step 1 / Step 2
+    # 0. 局内制作极速热路径：先 <1ms 纯像素检牛奶打发 QTE，再单次小框 OCR 秒辨 Step 1 / Step 2 / Step 3 火候
     if fast_making:
         if detect_coffee_qte(image, layout=layout) is not None:
-            return PageStatus("qte", "检测到 Step 3/4 竖直 QTE 操作条（牛奶打发/萃取）", ("QTE",))
+            return PageStatus("qte", "检测到 Step 4 竖直 QTE 操作条（牛奶打发）", ("QTE",))
         header_fast = ocr.read(image, roi=layout.roi_shelf_header)
         if find_text(header_fast, ["基础配料选择", "基础配料", "糖浆", "雪顶"], min_confidence=0.65) is not None:
             return PageStatus("step2", "货架标题命中基础配料（Step 2）", ("基础配料",))
         if find_text(header_fast, ["咖啡豆"], min_confidence=0.65) is not None:
             return PageStatus("step1", "货架标题命中咖啡豆（Step 1）", ("咖啡豆",))
+        heat_fast = ocr.read(image, roi=layout.roi_heat_button)
+        if find_text(heat_fast, ["火候控制", "火候"], min_confidence=0.60) is not None:
+            return PageStatus("heat_qte", "右下角命中 Step 3 火候控制（布粉）", ("火候控制",))
         step_fast = ocr.read(image, roi=layout.roi_step_label_left) + ocr.read(image, roi=layout.roi_step_label)
+        if find_text(step_fast, ["布粉", "火候控制", "STEP3", "Step3"], min_confidence=0.60) is not None:
+            return PageStatus("heat_qte", "左下提示命中 Step 3 布粉（火候控制）", ("布粉",))
         if find_text(step_fast, ["STEP1", "Step1", "咖啡豆&杯型", "咖啡豆杯型"], min_confidence=0.60) is not None:
             return PageStatus("step1", "处于制作 Step 1（咖啡豆&杯型）", ("Step1",))
         if find_text(step_fast, ["STEP2", "Step2", "配料选择"], min_confidence=0.60) is not None:
             return PageStatus("step2", "处于制作 Step 2（配料选择）", ("Step2",))
-        if find_text(step_fast, ["牛奶打发", "打发", "萃取", "拉花", "STEP3", "STEP4"], min_confidence=0.60) is not None:
+        if find_text(step_fast, ["牛奶打发", "打发", "萃取", "拉花", "STEP4", "Step4"], min_confidence=0.60) is not None:
             return PageStatus("qte", "左下提示命中 QTE 制作步骤", ("牛奶打发",))
+
+    # 0.5 优先检测「结束经营」二次确认弹窗（速刷提前退出确认框）
+    confirm_lines = ocr.read(image, roi=layout.roi_exit_confirm)
+    if (
+        find_text(confirm_lines, ["结束经营", "是否结束当前"], min_confidence=0.65) is not None
+        and find_text(confirm_lines, ["确认"], min_confidence=0.65) is not None
+    ):
+        return PageStatus("exit_confirm", "检测到「结束经营」二次确认弹窗", ("结束经营", "确认"))
 
     # 1. 优先识别结算页（营业完成 / 领奖页 / 峰值战报过场页 / 结果页）
     claim_title = ocr.read(image, roi=layout.roi_claim_title)
     if find_text(claim_title, ["营业完成"], min_confidence=0.70) is not None:
         btns = ocr.read(image, roi=layout.roi_claim_buttons)
         has_claim = find_text(btns, ["领取奖励", "领取"], min_confidence=0.65) is not None
-        has_skip = find_text(btns, ["跳过"], min_confidence=0.65) is not None
+        has_skip = find_text(btns, ["跳过并退出", "跳过"], min_confidence=0.65) is not None
         if has_claim or has_skip:
             return PageStatus("claim_result", "已进入营业完成领奖页", ("营业完成",))
         has_retry = find_text(btns, ["重新挑战", "再次挑战"], min_confidence=0.65) is not None
@@ -333,9 +354,9 @@ def detect_coffee_page(
     if (has_daily and has_peak) or (has_title and (has_daily or has_peak)):
         return PageStatus("stage_select", "已进入咖啡工坊关卡选择页（未检出开始制作按钮）", ("日常营业", "峰值营业"))
 
-    # 4. 制作页 Step 1 / Step 2 / QTE（优先 <1ms 检 QTE，再扫右侧货架标题小框，最后兜底左下标识）
+    # 4. 制作页 Step 1 / Step 2 / Step 3 火候控制 / Step 4 牛奶打发 QTE
     if detect_coffee_qte(image, layout=layout) is not None:
-        return PageStatus("qte", "检测到 Step 3/4 竖直 QTE 操作条（牛奶打发/萃取）", ("QTE",))
+        return PageStatus("qte", "检测到 Step 4 竖直 QTE 操作条（牛奶打发）", ("QTE",))
 
     header_lines = ocr.read(image, roi=layout.roi_shelf_header)
     if find_text(header_lines, ["基础配料选择", "基础配料", "糖浆", "雪顶"], min_confidence=0.65) is not None:
@@ -343,17 +364,29 @@ def detect_coffee_page(
     if find_text(header_lines, ["咖啡豆"], min_confidence=0.65) is not None:
         return PageStatus("step1", "货架标题命中咖啡豆（Step 1）", ("咖啡豆",))
 
+    heat_btn_lines = ocr.read(image, roi=layout.roi_heat_button)
+    if find_text(heat_btn_lines, ["火候控制", "火候"], min_confidence=0.60) is not None:
+        return PageStatus("heat_qte", "右下角命中 Step 3 火候控制（布粉）", ("火候控制",))
+    heat_lbl_lines = ocr.read(image, roi=layout.roi_heat_label)
+    if find_text(heat_lbl_lines, ["精确火候"], min_confidence=0.65) is not None:
+        return PageStatus("heat_qte", "轨道提示命中 Step 3 精确火候", ("精确火候",))
+
     step_lines = ocr.read(image, roi=layout.roi_step_label_left) + ocr.read(image, roi=layout.roi_step_label)
+    if find_text(step_lines, ["布粉", "火候控制", "STEP3", "Step3"], min_confidence=0.60) is not None:
+        return PageStatus("heat_qte", "左下提示命中 Step 3 布粉（火候控制）", ("布粉",))
     if find_text(step_lines, ["STEP1", "Step1", "咖啡豆&杯型", "咖啡豆杯型"], min_confidence=0.60) is not None:
         return PageStatus("step1", "处于制作 Step 1（咖啡豆&杯型）", ("Step1",))
     if find_text(step_lines, ["STEP2", "Step2", "配料选择"], min_confidence=0.60) is not None:
         return PageStatus("step2", "处于制作 Step 2（配料选择）", ("Step2",))
-    if find_text(step_lines, ["牛奶打发", "打发", "萃取", "拉花", "STEP3", "STEP4"], min_confidence=0.60) is not None:
+    if find_text(step_lines, ["牛奶打发", "打发", "萃取", "拉花", "STEP4", "Step4"], min_confidence=0.60) is not None:
         return PageStatus("qte", "左下提示命中 QTE 制作步骤", ("牛奶打发",))
 
-    # 5. 暂停弹层
+    # 5. 暂停弹层（实机左下「继续制作 / 退出经营」+ 左上「暂停中」，兼顾居中旧暂停提示）
+    pause_menu = ocr.read(image, roi=layout.roi_pause_menu)
+    if find_text(pause_menu, ["退出经营", "继续制作"], min_confidence=0.65) is not None:
+        return PageStatus("paused", "检测到暂停菜单（继续制作/退出经营）", ("退出经营",))
     pause_lines = ocr.read(image, roi=layout.roi_pause_hint)
-    if find_text(pause_lines, ["继续游戏", "继续营业", "重新开始"], min_confidence=0.70) is not None:
+    if find_text(pause_lines, ["继续游戏", "继续营业", "重新开始", "继续制作", "退出经营"], min_confidence=0.70) is not None:
         return PageStatus("paused", "检测到暂停弹层", ("继续",))
 
     return PageStatus("unknown", "未识别到已知咖啡工坊界面")
@@ -367,15 +400,43 @@ def parse_ticket_count(
 ) -> tuple[int, int] | None:
     """只读解析右上角「空闲行程 x/300」余量，返回 ``(current, maximum)``。
 
-    注意：严禁点击该区域右侧的 ``+`` 号购买按钮。
+    注意：
+    - 严禁点击该区域右侧的 ``+`` 号购买按钮；
+    - 玩家使用行程计划表补充空闲行程后，当前值可能超过上限（如 ``420/300``），严禁以 ``cur <= cap`` 过滤溢出余量。
     """
     lines = ocr.read(image, roi=layout.roi_ticket_top_right, use_cache=False)
     for line in lines:
         m = _TICKET_FRAC_RE.search(line.text)
         if m:
             cur, cap = int(m.group(1)), int(m.group(2))
-            if 0 <= cur <= cap and cap > 0:
+            if 0 <= cur <= 9999 and cap > 0:
                 return cur, cap
+    return None
+
+
+def parse_revenue(
+    image: np.ndarray,
+    ocr: OcrEngine,
+    *,
+    layout: CoffeeLayout = DEFAULT_LAYOUT,
+) -> int | None:
+    """只读解析制作局内右上角实时营收整数（自动排除 x/300 票券分数与非数字噪声）。"""
+    if image is None or image.size == 0:
+        return None
+    lines = ocr.read(image, roi=layout.roi_revenue_top_right, use_cache=False)
+    for line in lines:
+        txt = str(line.text or "").strip()
+        if not txt or "/" in txt:
+            continue
+        # 兼容钞票图标被 OCR 粘连在左侧（如 "EOD 378" / "[] 822"），取末尾纯数字段
+        m = re.search(r"(\d[\d,]{0,6})\s*$", txt)
+        if m:
+            try:
+                val = int(m.group(1).replace(",", ""))
+                if 0 <= val <= 999999:
+                    return val
+            except ValueError:
+                continue
     return None
 
 
@@ -702,22 +763,54 @@ class ShelfLibrary:
         return best
 
 
+def _has_completed_porcelain_cup(
+    card_image: np.ndarray,
+    *,
+    layout: CoffeeLayout = DEFAULT_LAYOUT,
+) -> bool:
+    """零 OCR 纯视觉检测已完成点赞卡槽位 0 的纯白高光瓷盘咖啡杯成品图。
+
+    实机测量：
+    - 已完成卡槽位 0（白瓷杯碟）纯白高光占比 white(S<45, V>205) ≈ 0.16~0.30, bright_hi(S<55, V>220) ≈ 0.11~0.28；
+    - 正常订单卡槽位 0 永远是三色咖啡豆包装袋（果香橙/酒香蓝/木香绿），white <= 0.04, bright_hi <= 0.025。
+    """
+    if card_image is None or card_image.size == 0 or card_image.ndim < 3:
+        return False
+    h, w = card_image.shape[:2]
+    r = layout.order_slot_radius
+    cx = layout.order_slot_offsets_x[0]
+    cy = layout.order_slot_offset_y
+    if cx + r > w + 10 or cy + r > h + 10:
+        return False
+    slot0 = _safe_crop(card_image, (cx - r, cy - r, cx + r, cy + r))
+    if slot0.size == 0:
+        return False
+    hsv = cv2.cvtColor(slot0, cv2.COLOR_BGR2HSV)
+    white_ratio = float(np.mean((hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 205)))
+    bright_hi = float(np.mean((hsv[:, :, 1] < 55) & (hsv[:, :, 2] > 220)))
+    return white_ratio >= 0.11 and bright_hi >= 0.08
+
+
 def is_order_card_completed(
     card_image: np.ndarray,
     ocr: OcrEngine | None = None,
     *,
     card_roi: NormBox | None = None,
     full_image: np.ndarray | None = None,
+    layout: CoffeeLayout = DEFAULT_LAYOUT,
 ) -> bool:
-    """判定左侧订单横卡是否处于「This is delicious!」已完成点赞过渡态。"""
+    """判定左侧订单横卡是否处于「This is delicious!」已完成点赞过渡态（白瓷杯视觉特征 + 花体字模糊 OCR 双重拦截）。"""
     if card_image is None or card_image.size == 0:
+        return True
+    if _has_completed_porcelain_cup(card_image, layout=layout):
         return True
     if ocr is not None:
         if full_image is not None and card_roi is not None:
             lines = ocr.read(full_image, roi=card_roi)
         else:
             lines = ocr.read(card_image)
-        if find_text(lines, ["DELICIOUS", "THISISDELICIOUS"], min_confidence=0.55) is not None:
+        # 兼容花体英文 OCR 常见错拼（实机曾出现 "This is elciious!"）
+        if find_text(lines, ["DELICIOUS", "THISISDELICIOUS", "THISIS", "ELCIIOUS", "DELIC"], min_confidence=0.55) is not None:
             return True
     return False
 
@@ -731,8 +824,12 @@ def is_order_card_present(card_image: np.ndarray) -> bool:
     return float(np.std(gray)) >= 14.0 and float(np.mean(gray)) >= 22.0
 
 
-def is_order_slot_filled(patch: np.ndarray, *, min_std: float = 12.0, min_mean_v: float = 28.0) -> bool:
-    """判定订单卡内某个圆形槽位是否包含有效原料/杯型图标（排除纯黑或平涂灰褐底色空槽）。"""
+def is_order_slot_filled(patch: np.ndarray, *, min_std: float = 16.0, min_mean_v: float = 28.0) -> bool:
+    """判定订单卡内某个圆形槽位是否包含有效原料/杯型图标（排除纯黑或平涂灰褐底色空槽）。
+
+    实机测量：真实图标灰阶标准差 g_std ≈ 50~65，空槽暗底 g_std ≈ 5~11；
+    严禁仅凭低亮度背景色相噪点（sat_std）放行空槽，防止穿透读取卡片右端背景光斑误认成牛奶。
+    """
     if patch is None or patch.size == 0:
         return False
     h, w = patch.shape[:2]
@@ -742,12 +839,8 @@ def is_order_slot_filled(patch: np.ndarray, *, min_std: float = 12.0, min_mean_v
     if patch.ndim == 3:
         hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
         v_vals = hsv[:, :, 2][mask_bool]
-        s_vals = hsv[:, :, 1][mask_bool]
         gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)[mask_bool]
-        # 必须具备真实亮度与纹理方差（避免纯单色深棕/灰褐底色被误认成槽位）
-        gray_std = float(np.std(gray))
-        sat_std = float(np.std(s_vals))
-        return (gray_std >= min_std or sat_std >= 18.0) and float(np.mean(v_vals)) >= min_mean_v
+        return float(np.std(gray)) >= min_std and float(np.mean(v_vals)) >= min_mean_v
     vals = patch[mask_bool]
     return float(np.std(vals)) >= min_std and float(np.mean(vals)) >= min_mean_v
 
@@ -808,13 +901,19 @@ def extract_active_order_slots(
             ocr,
             card_roi=_card_norm_box(image, card_rect),
             full_image=image,
+            layout=layout,
         ):
+            continue
+        # 即使关闭 OCR 慢检查，也始终执行 0ms 纯视觉白瓷咖啡杯拦截，绝不把已完成点赞成品杯误认成果香豆！
+        if not check_completed and _has_completed_porcelain_cup(card_img, layout=layout):
             continue
         patches: list[tuple[int, np.ndarray]] = []
         for s_idx, s_rect in enumerate(layout.order_slot_rects(idx)):
             patch = _safe_crop(image, s_rect)
-            if is_order_slot_filled(patch):
-                patches.append((s_idx, patch))
+            if not is_order_slot_filled(patch):
+                # 订单槽位严格自左向右连续排布，遇到首个空槽立即截断，绝不越界读取最右端背景光斑
+                break
+            patches.append((s_idx, patch))
         if patches:
             return ActiveOrderSlots(card_index=idx, card_rect=card_rect, slot_patches=tuple(patches))
     return None

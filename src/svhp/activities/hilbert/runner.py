@@ -13,10 +13,18 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
-from svhp.capture import BlackFrameError
+from svhp.capture import BlackFrameError, CaptureError
 from svhp.config import DATA_DIR
-from svhp.engine import BotContext, TaskTimeoutError
-from svhp.tasks.nav import click_menu_entry, detect_page, ensure_menu_page1, open_menu
+from svhp.engine import BotContext, StopRequested, TaskTimeoutError
+from svhp.tasks.combat_setup import ensure_simplified_combat_settings
+from svhp.tasks.nav import (
+    back_to_hud,
+    click_menu_entry,
+    detect_page,
+    ensure_menu_page1,
+    inspect_benign_popup,
+    open_menu,
+)
 from svhp.vision import find_text
 
 from .config import HilbertConfig, load_hilbert_config
@@ -26,6 +34,7 @@ from .vision import (
     HilbertLayout,
     choose_best_card_index,
     choose_best_recommend_row,
+    choose_best_unlocked_difficulty,
     detect_hilbert_defend_prompt,
     detect_hilbert_page,
     detect_lobby_reward_red_dots,
@@ -35,7 +44,6 @@ from .vision import (
     find_interact_prompt,
     find_world_beacon,
     has_refill_risk,
-    is_difficulty_locked,
     is_hilbert_combat,
     is_hilbert_simplified,
     parse_incentive_stamina,
@@ -50,6 +58,63 @@ log = logging.getLogger("svhp")
 _POST_REWARD_WAIT_S = 1.5
 # 静默等待加载/过场心跳日志最小间隔（秒），避免长时间无日志让人误以为卡死，同时绝不刷屏
 _HEARTBEAT_INTERVAL_S = 4.0
+# 瞬时抓帧抖动（非黑屏 CaptureError）允许连续复检上限与间隔
+_CAPTURE_RETRY_MAX = 3
+_CAPTURE_RETRY_SLEEP_S = 0.5
+# 选卡确认按钮被动画吞击时的最大补点/按 F 次数
+_CARD_CONFIRM_RETRY_MAX = 2
+# 补给商店单格商品最多尝试购买次数
+_SHOP_SLOT_MAX_ATTEMPTS = 2
+# 随机事件同一选项连续无进展切换门槛与单次事件最大推进步数
+_EVENT_SAME_CHOICE_MAX = 3
+_EVENT_MAX_STEPS = 18
+# navigate 模式从任意非旅馆子页面退回大世界的最大安全 ESC 次数
+_SUBPAGE_ESCAPE_MAX = 4
+
+
+def _stage_with_room(action: str, room_key: tuple[int, int] | None) -> str:
+    """将当前操作标签与房间进度拼装为清晰阶段描述。"""
+    if room_key is not None:
+        return f"房间 {room_key[0]}/{room_key[1]} {action}"
+    return action
+
+
+def _format_failure_attribution(
+    reason: str,
+    stage: str,
+    room_key: tuple[int, int] | None,
+) -> str:
+    """生成带具体卡住阶段、房间进度与简明排查提示的精准失败归因文案。"""
+    room_txt = f"{room_key[0]}/{room_key[1]}" if room_key is not None else "未进入局内"
+    if "战斗" in stage:
+        tip = "请确认游戏内已开启简化战斗模式，且未出现网络断连或窗口遮挡"
+    elif any(k in stage for k in ("选门", "沙漏", "事件")):
+        tip = "请检查画面比例是否为 16:9，且房间交互目标/门牌未被遮挡"
+    elif "商店" in stage:
+        tip = "请核对补给商店界面识别与局内货币余额，必要时查看脱敏快照"
+    elif any(k in stage for k in ("大厅", "层级", "导航", "红点", "阵容")):
+        tip = "请确认窗口无风险弹窗遮挡，且处于大世界主界面或希尔伯特旅馆界面"
+    else:
+        tip = "请确认游戏为 16:9 简体中文无遮挡，并查看最近脱敏快照排查"
+    return f"{reason}（卡住阶段：{stage}，房间进度：{room_txt}；排查提示：{tip}）"
+
+
+def _ensure_simplified_combat_once(ctx: BotContext, cfg: HilbertConfig) -> None:
+    """大世界/菜单冷启动前做一次简化战斗防呆核验（异常仅记录告警并安全回 HUD，绝不阻塞进本）。"""
+    if not cfg.ensure_simplified_combat or ctx.dry_run:
+        return
+    try:
+        ensure_simplified_combat_settings(ctx)
+    except StopRequested:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("希尔伯特旅馆：冷启动核验简化战斗设置未完成（%s），安全回主界面后继续进本", exc)
+        try:
+            back_to_hud(ctx, max_esc=4)
+        except StopRequested:
+            raise
+        except Exception as back_exc:  # noqa: BLE001
+            log.debug("希尔伯特旅馆：核验简化战斗后回主界面兜底异常（已忽略）：%s", back_exc)
 
 
 @dataclass
@@ -241,17 +306,36 @@ def _handle_tier_select(
         _click_ref(ctx, layout.top_right_back_pos[0], layout.top_right_back_pos[1], cooldown_s=0.65)
         return "back_to_lobby"
 
-    # 若用户指定了固定难度（1..5）且该难度已解锁，则先点选目标难度
-    if 1 <= int(cfg.difficulty) <= 5:
-        target_diff = int(cfg.difficulty)
-        if not is_difficulty_locked(frame.image, target_diff, layout=layout):
-            dx, dy = layout.tier_diff_centers[target_diff - 1]
-            log.info("希尔伯特旅馆：选择难度 %d（ref=(%d, %d)）", target_diff, dx, dy)
+    # 根据目标难度自动选最高已解锁（difficulty==0）或自动向下降级至最高已解锁难度
+    target_diff = int(cfg.difficulty)
+    chosen_diff = choose_best_unlocked_difficulty(frame.image, target_diff, layout=layout)
+    if target_diff == 0:
+        if chosen_diff is not None:
+            dx, dy = layout.tier_diff_centers[chosen_diff - 1]
+            log.info("希尔伯特旅馆：自动选择最高已解锁难度 %d（ref=(%d, %d)）", chosen_diff, dx, dy)
             _click_ref(ctx, dx, dy, cooldown_s=0.45)
             if not ctx.dry_run:
                 frame = ctx.grab()
         else:
-            log.warning("希尔伯特旅馆：指定难度 %d 尚未解锁，沿用当前已解锁难度", target_diff)
+            log.info("希尔伯特旅馆：未能识别已解锁难度槽位，保持当前难度继续")
+    elif 1 <= target_diff <= 5:
+        if chosen_diff is None:
+            log.warning("希尔伯特旅馆：目标难度 %d 未解锁且未检出其他已解锁难度，沿用当前难度", target_diff)
+        else:
+            dx, dy = layout.tier_diff_centers[chosen_diff - 1]
+            if chosen_diff < target_diff:
+                log.warning(
+                    "希尔伯特旅馆：目标难度 %d 未解锁，已自动降级为难度 %d（ref=(%d, %d)）",
+                    target_diff,
+                    chosen_diff,
+                    dx,
+                    dy,
+                )
+            else:
+                log.info("希尔伯特旅馆：选择难度 %d（ref=(%d, %d)）", chosen_diff, dx, dy)
+            _click_ref(ctx, dx, dy, cooldown_s=0.45)
+            if not ctx.dry_run:
+                frame = ctx.grab()
 
     action_lines = ctx.read_ocr(frame, roi=layout.roi_tier_bottom_action)
     checkin = find_text(action_lines, ["登记入住"], min_confidence=0.72)
@@ -313,8 +397,14 @@ def _handle_card_select(
     *,
     card_kind: str,
 ) -> None:
-    """处理三选一页面（催化剂 / 礼宾卡 / 纪念品）：选卡后点右下「确认」，静候 2.5s 待动画与门牌就绪。"""
-    idx = choose_best_card_index(frame.image, card_kind, strategy=cfg.card_strategy, layout=layout)
+    """处理三选一页面（催化剂 / 礼宾卡 / 纪念品）：视觉+流派关键词融合选卡并确认，静候待动画与门牌就绪。"""
+    idx = choose_best_card_index(
+        frame.image,
+        card_kind,
+        strategy=cfg.card_strategy,
+        ocr=ctx.ocr,
+        layout=layout,
+    )
     cx = layout.card_centers_x[idx]
     log.info("希尔伯特旅馆：%s 选中第 %d 张卡（策略=%s），点击确认并等待 %.1fs", card_kind, idx + 1, cfg.card_strategy, _POST_REWARD_WAIT_S)
     _click_ref(ctx, cx, layout.card_click_y, cooldown_s=0.28)
@@ -324,6 +414,29 @@ def _handle_card_select(
     else:
         _click_ref(ctx, 1717, 988, cooldown_s=_POST_REWARD_WAIT_S)
     stats.cards_picked += 1
+
+
+def _retry_card_confirm(
+    ctx: BotContext,
+    frame,
+    layout: HilbertLayout,
+    *,
+    card_kind: str,
+    attempt: int,
+) -> None:
+    """选卡确认按钮疑似被动画吞击未翻页时的补点重试（补点确认并按 F）。"""
+    log.warning(
+        "希尔伯特旅馆：%s 仍停留在选卡页，疑似确认被动画吞击（补试 %d/%d），补点确认并按 F",
+        card_kind,
+        attempt,
+        _CARD_CONFIRM_RETRY_MAX,
+    )
+    confirm = find_text(ctx.read_ocr(frame, roi=layout.roi_card_confirm), ["确认"], min_confidence=0.68)
+    if confirm is not None:
+        ctx.click_match(confirm, frame, cooldown_s=0.25 if not ctx.dry_run else 0.0)
+    else:
+        _click_ref(ctx, 1717, 988, cooldown_s=0.25)
+    ctx.press("F", cooldown_s=_POST_REWARD_WAIT_S if not ctx.dry_run else 0.0)
 
 
 def _handle_catalyst_recast(
@@ -350,6 +463,7 @@ def _run_hilbert_combat(
     *,
     max_combat_s: float = 320.0,
     q_grace_s: float = 5.0,
+    room_key: tuple[int, int] | None = None,
 ) -> str:
     """旅馆专属战斗循环（1 主控站场 + 协战位仅放技能/大招，绝不切人站场）。"""
     deadline = ctx._clock() + max(20.0, float(max_combat_s))
@@ -359,6 +473,7 @@ def _run_hilbert_combat(
     combo_rounds = 0
     non_combat_streak = 0
     non_combat_since: float | None = None
+    capture_err_streak = 0
     locked_once = False
     helper_keys = ("2", "3", "4")
 
@@ -369,8 +484,24 @@ def _run_hilbert_combat(
         try:
             frame = ctx.grab()
         except BlackFrameError:
+            capture_err_streak = 0
             ctx.sleep(0.4 if not ctx.dry_run else 0.0)
             continue
+        except CaptureError as exc:
+            capture_err_streak += 1
+            if capture_err_streak > _CAPTURE_RETRY_MAX:
+                log.error("希尔伯特旅馆：战斗中连续 %d 次抓帧失败，中止运行：%s", capture_err_streak, exc)
+                raise
+            log.warning(
+                "希尔伯特旅馆：战斗中抓帧瞬时抖动（第 %d/%d 次）：%s，%.1fs 后重新抓帧复核",
+                capture_err_streak,
+                _CAPTURE_RETRY_MAX,
+                exc,
+                _CAPTURE_RETRY_SLEEP_S,
+            )
+            ctx.sleep(_CAPTURE_RETRY_SLEEP_S if not ctx.dry_run else 0.0)
+            continue
+        capture_err_streak = 0
 
         # 优先检测明确离战/结算/选卡强正证据，秒切下游不空等
         st = detect_hilbert_page(frame.image, ctx.ocr, layout=layout, fast_in_run=True)
@@ -461,7 +592,13 @@ def _run_hilbert_combat(
         if ctx.dry_run:
             return "dry_run_combat_done"
 
-    raise TaskTimeoutError(f"希尔伯特旅馆单房战斗超时（{max_combat_s:.0f}s）")
+    raise TaskTimeoutError(
+        _format_failure_attribution(
+            f"希尔伯特旅馆单房战斗超时（{max_combat_s:.0f}s）",
+            _stage_with_room("战斗中", room_key),
+            room_key,
+        )
+    )
 
 
 def _handle_shop(
@@ -469,19 +606,54 @@ def _handle_shop(
     frame,
     layout: HilbertLayout,
     stats: HilbertStats,
-) -> str:
-    """在补给商店内按 催化剂 → 礼宾卡 → 纪念品 顺序购买买得起且未售罄的商品，买完按 Esc 退出。"""
+    *,
+    slot_attempts: dict[tuple[int, int], int] | None = None,
+    skipped_slots: set[tuple[int, int]] | None = None,
+    pending_purchase: tuple[tuple[int, int], int] | None = None,
+) -> tuple[str, tuple[tuple[int, int], int] | None]:
+    """在补给商店内按 催化剂 → 礼宾卡 → 纪念品 顺序购买买得起且未售罄的商品，单格最多试 2 次防死循环，买完按 Esc 退出。"""
+    attempts = slot_attempts if slot_attempts is not None else {}
+    skipped = skipped_slots if skipped_slots is not None else set()
+
     currency = parse_run_currency(frame.image, ctx.ocr, layout=layout)
     items = parse_shop_items(frame.image, ctx.ocr, layout=layout)
+
+    # 核验上一拍购买是否真正生效：若未售罄且余额未扣减，超过单格上限则标记跳过防死循环
+    if pending_purchase is not None:
+        prev_slot, prev_currency = pending_purchase
+        prev_item = next((it for it in items if (it.row, it.col) == prev_slot), None)
+        if (
+            prev_item is not None
+            and not prev_item.sold_out
+            and currency is not None
+            and currency >= prev_currency
+        ):
+            tried = attempts.get(prev_slot, 0)
+            if tried >= _SHOP_SLOT_MAX_ATTEMPTS:
+                skipped.add(prev_slot)
+                log.warning(
+                    "希尔伯特旅馆：商店格子 %s 连续 %d 次购买仍未售罄且余额未扣减（%d），标记跳过防死循环",
+                    prev_slot,
+                    tried,
+                    currency,
+                )
+
     if currency is not None:
         for item in items:
-            if item.sold_out or item.price > currency:
+            slot_key = (item.row, item.col)
+            if item.sold_out or item.price > currency or slot_key in skipped:
+                continue
+            if attempts.get(slot_key, 0) >= _SHOP_SLOT_MAX_ATTEMPTS:
+                skipped.add(slot_key)
                 continue
             log.info(
-                "希尔伯特旅馆：商店余额 %d，选购「%s」（价格 %d，ref=%s）",
+                "希尔伯特旅馆：商店余额 %d，选购「%s」（格 %s，价格 %d，尝试 %d/%d，ref=%s）",
                 currency,
                 item.category,
+                slot_key,
                 item.price,
+                attempts.get(slot_key, 0) + 1,
+                _SHOP_SLOT_MAX_ATTEMPTS,
                 item.center,
             )
             _click_ref(ctx, item.center[0], item.center[1], cooldown_s=0.30)
@@ -490,16 +662,22 @@ def _handle_shop(
             # 确认右侧详情未显示「已售罄」再点购买
             detail_lines = ctx.read_ocr(frame, roi=layout.roi_shop_detail_price)
             if find_text(detail_lines, ["已售罄"], min_confidence=0.70) is not None:
+                skipped.add(slot_key)
                 continue
             buy_btn = find_text(ctx.read_ocr(frame, roi=layout.roi_shop_buy_btn), ["购买"], min_confidence=0.68)
             if buy_btn is not None:
+                attempts[slot_key] = attempts.get(slot_key, 0) + 1
                 ctx.click_match(buy_btn, frame, cooldown_s=0.55 if not ctx.dry_run else 0.0)
                 stats.shop_buys += 1
-                return "bought"
+                return "bought", (slot_key, currency)
+            # 未找到购买按钮也记录一次尝试，避免反复点选中同一格死循环
+            attempts[slot_key] = attempts.get(slot_key, 0) + 1
+            if attempts[slot_key] >= _SHOP_SLOT_MAX_ATTEMPTS:
+                skipped.add(slot_key)
 
     log.info("希尔伯特旅馆：商店无可购商品或余额不足（余额=%s），按 Esc 退出商店", currency)
     ctx.press("ESC", cooldown_s=0.55 if not ctx.dry_run else 0.0)
-    return "exited"
+    return "exited", None
 
 
 def _handle_incentive_popup(
@@ -599,6 +777,8 @@ def run_hilbert(
         ctx.wait_foreground(timeout_s=10.0)
 
     nav_attempted = False
+    simplified_combat_checked = False
+    subpage_escape_tries = 0
     applied_recommend = False
     in_run = False
     want_abort_run = False
@@ -607,16 +787,31 @@ def run_hilbert(
     points_checked_post = False
     last_reward_click: tuple[str, tuple[int, int]] | None = None
     same_reward_click_tries = 0
+    lobby_tier_miss_streak = 0
 
-    # 分房间去重记忆，避免同一补给房重复进商店/重复领激励
+    # 分房间去重记忆，避免同一补给房重复进商店/重复领激励/反复点同一格商品
     last_room_key: tuple[int, int] | None = None
+    last_stage: str = "初始化界面识别"
     supply_healed_rooms: set[tuple[int, int]] = set()
     supply_shopped_rooms: set[tuple[int, int]] = set()
     incentive_done_rooms: set[tuple[int, int]] = set()
+    shop_slot_attempts: dict[tuple[int, int], int] = {}
+    shop_skipped_slots: set[tuple[int, int]] = set()
+    shop_pending_purchase: tuple[tuple[int, int], int] | None = None
+    # 选卡确认防吞击 & 随机事件防死循环状态
+    card_stall_kind: str | None = None
+    card_stall_retries = 0
+    event_step_count = 0
+    event_last_choices_sig: tuple[str, ...] | None = None
+    event_same_choice_streak = 0
+    event_choice_index = 0
+    event_choices_tried_cycle = 0
+
     need_npc_sidestep = False
     want_unstuck_escape = False
     door_nav = DoorNavigator()
     pre_nav = PreInteractNavigator()
+    capture_err_streak = 0
     unknown_streak = 0
     unknown_since: float | None = None
     last_unknown_heartbeat_at: float | None = None
@@ -625,9 +820,25 @@ def run_hilbert(
 
     round_deadline = ctx._clock() + max(30.0, float(cfg.round_timeout_s))
 
+    def _reset_event_guard() -> None:
+        nonlocal event_step_count, event_last_choices_sig, event_same_choice_streak
+        nonlocal event_choice_index, event_choices_tried_cycle
+        event_step_count = 0
+        event_last_choices_sig = None
+        event_same_choice_streak = 0
+        event_choice_index = 0
+        event_choices_tried_cycle = 0
+
+    def _reset_shop_room_guard() -> None:
+        nonlocal shop_pending_purchase
+        shop_slot_attempts.clear()
+        shop_skipped_slots.clear()
+        shop_pending_purchase = None
+
     def _reset_run_state() -> None:
         nonlocal in_run, want_abort_run, round_counted, last_room_key
         nonlocal need_npc_sidestep, want_unstuck_escape, round_deadline
+        nonlocal card_stall_kind, card_stall_retries
         in_run = False
         want_abort_run = False
         round_counted = False
@@ -635,6 +846,10 @@ def run_hilbert(
         supply_healed_rooms.clear()
         supply_shopped_rooms.clear()
         incentive_done_rooms.clear()
+        _reset_shop_room_guard()
+        _reset_event_guard()
+        card_stall_kind = None
+        card_stall_retries = 0
         need_npc_sidestep = False
         want_unstuck_escape = False
         door_nav.reset_room()
@@ -646,17 +861,36 @@ def run_hilbert(
         try:
             frame = ctx.grab()
         except BlackFrameError:
+            capture_err_streak = 0
             now_b = ctx._clock()
             if black_since is None:
                 black_since = now_b
                 last_black_heartbeat_at = now_b
             elif not ctx.dry_run and last_black_heartbeat_at is not None and (now_b - last_black_heartbeat_at) >= _HEARTBEAT_INTERVAL_S:
                 last_black_heartbeat_at = now_b
-                log.info("希尔伯特旅馆：正在等待黑屏过场加载完成（已等待 %.0fs）...", now_b - black_since)
+                log.info("希尔伯特旅馆：正在等待黑屏过场加载完成（已等待 %.0fs，阶段：%s）...", now_b - black_since, last_stage)
             if now_b >= round_deadline:
-                raise TaskTimeoutError("希尔伯特旅馆持续黑屏加载超时，已安全停止")
+                raise TaskTimeoutError(
+                    _format_failure_attribution("希尔伯特旅馆持续黑屏加载超时，已安全停止", last_stage, last_room_key)
+                )
             ctx.sleep(0.35 if not ctx.dry_run else 0.0)
             continue
+        except CaptureError as exc:
+            capture_err_streak += 1
+            if capture_err_streak > _CAPTURE_RETRY_MAX:
+                log.error("希尔伯特旅馆：连续 %d 次抓帧失败（阶段：%s），中止运行：%s", capture_err_streak, last_stage, exc)
+                raise
+            log.warning(
+                "希尔伯特旅馆：抓帧瞬时抖动（第 %d/%d 次，阶段：%s）：%s，%.1fs 后重新抓帧复核",
+                capture_err_streak,
+                _CAPTURE_RETRY_MAX,
+                last_stage,
+                exc,
+                _CAPTURE_RETRY_SLEEP_S,
+            )
+            ctx.sleep(_CAPTURE_RETRY_SLEEP_S if not ctx.dry_run else 0.0)
+            continue
+        capture_err_streak = 0
         black_since = None
         last_black_heartbeat_at = None
 
@@ -670,6 +904,7 @@ def run_hilbert(
                 break
             if find_interact_prompt(frame.image, ctx.ocr, layout=layout) == "希尔伯特旅馆":
                 nav_attempted = True
+                last_stage = "大世界导航进本"
                 log.info("希尔伯特旅馆：门口按 F 进入旅馆")
                 ctx.press("F", cooldown_s=0.8 if not ctx.dry_run else 0.0)
                 continue
@@ -678,6 +913,10 @@ def run_hilbert(
                 world_state.page == "hud"
                 and find_text(ctx.read_ocr(frame, roi=layout.roi_run_hud), ["进度"], min_confidence=0.68) is None
             ):
+                last_stage = "大世界导航进本"
+                if not simplified_combat_checked:
+                    simplified_combat_checked = True
+                    _ensure_simplified_combat_once(ctx, cfg)
                 nav_attempted = True
                 _navigate_from_world(ctx, layout, cfg.nav_timeout_s, skip_initial_check=True)
                 if ctx.dry_run:
@@ -698,6 +937,15 @@ def run_hilbert(
             last_unknown_heartbeat_at = None
             # 一旦已识别到任何旅馆内/门口界面，永久关闭大世界自动导航，防止过场/开战过渡帧误开 Esc 菜单！
             nav_attempted = True
+        if page != "card_select":
+            card_stall_kind = None
+            card_stall_retries = 0
+        if page != "lobby":
+            lobby_tier_miss_streak = 0
+        if page not in ("event_dialog", "unknown"):
+            _reset_event_guard()
+        if page not in ("shop", "unknown"):
+            shop_pending_purchase = None
 
         # 0. 硬拦截消费/买精力风险
         if page == "refill_blocked":
@@ -729,9 +977,19 @@ def run_hilbert(
                 incentive_done_rooms.add(last_room_key)
             continue
 
-        # 2. 大世界自动导航（仅启动时确实停在大世界 HUD 或 Esc 菜单页才触发，过场动画耐心等待）
-        if page == "unknown" and cfg.start_mode == "navigate" and not nav_attempted:
-            if ctx.dry_run or detect_page(frame.image, ctx.ocr).page in ("hud", "menu"):
+        # 2. 大世界自动导航与任意常见子页面泛化起步（严禁误伤旅馆内页面与风险弹窗）
+        if page == "unknown" and cfg.start_mode == "navigate" and not nav_attempted and not in_run:
+            popup_kind, popup_word = inspect_benign_popup(frame.image, ctx.ocr)
+            if popup_kind == "risk":
+                stats.stop_reason = f"检测到消费/付费风险弹窗（{popup_word}），已硬拦截并安全停止"
+                log.warning("希尔伯特旅馆：%s", stats.stop_reason)
+                break
+            cur_world = detect_page(frame.image, ctx.ocr)
+            if cur_world.page in ("hud", "menu"):
+                last_stage = "大世界导航进本"
+                if not simplified_combat_checked:
+                    simplified_combat_checked = True
+                    _ensure_simplified_combat_once(ctx, cfg)
                 nav_attempted = True
                 _navigate_from_world(ctx, layout, cfg.nav_timeout_s, skip_initial_check=True)
                 if ctx.dry_run:
@@ -739,18 +997,31 @@ def run_hilbert(
                     break
                 round_deadline = ctx._clock() + max(30.0, float(cfg.round_timeout_s))
                 continue
+            if subpage_escape_tries < _SUBPAGE_ESCAPE_MAX:
+                subpage_escape_tries += 1
+                last_stage = "大世界导航进本"
+                log.info(
+                    "希尔伯特旅馆：当前处于非旅馆子页面（既非旅馆内也非大世界主界面），安全按 ESC 退回主界面（%d/%d）",
+                    subpage_escape_tries,
+                    _SUBPAGE_ESCAPE_MAX,
+                )
+                ctx.press("ESC", cooldown_s=0.55 if not ctx.dry_run else 0.0)
+                continue
 
         if page == "todo_hilbert":
+            last_stage = "大世界导航进本"
             _click_hilbert_todo_card(ctx, frame, layout)
             continue
 
         if page == "world_door":
+            last_stage = "大世界导航进本"
             log.info("希尔伯特旅馆：门口按 F 进入旅馆")
             ctx.press("F", cooldown_s=0.8 if not ctx.dry_run else 0.0)
             continue
 
         # 3. 每周报酬浮层 & 积分兑换页（功绩/等级数字对比 + 绿勾排除，内置同格防死循环保护）
         if page == "weekly_rewards":
+            last_stage = "大厅红点领奖"
             claimable = find_claimable_weekly_slots(frame.image, ctx.ocr, layout=layout) if cfg.auto_claim_rewards else []
             if claimable:
                 slot = claimable[0]
@@ -772,6 +1043,7 @@ def run_hilbert(
             continue
 
         if page == "points_exchange":
+            last_stage = "大厅红点领奖"
             claimable = find_claimable_points_slots(frame.image, ctx.ocr, layout=layout) if cfg.auto_claim_rewards else []
             if claimable:
                 slot = claimable[0]
@@ -797,6 +1069,7 @@ def run_hilbert(
             in_run = False
             finished_all = stats.rounds_done >= cfg.max_rounds
             if finished_all:
+                last_stage = "大厅红点领奖"
                 if cfg.auto_claim_rewards:
                     has_w_dot, has_p_dot = detect_lobby_reward_red_dots(frame.image, layout=layout)
                     if has_w_dot and not weekly_checked_post:
@@ -811,18 +1084,41 @@ def run_hilbert(
                 log.info("希尔伯特旅馆：%s，安全收尾", stats.stop_reason)
                 break
 
-            tier_hit = find_text(ctx.read_ocr(frame, roi=layout.roi_lobby_tiers), [cfg.tier_name, "辉煌岁月"], min_confidence=0.68)
+            last_stage = "大厅选层级"
+            short_name = cfg.tier_name.removesuffix("层级")
+            tier_targets = [cfg.tier_name] if short_name == cfg.tier_name else [cfg.tier_name, short_name]
+            tier_hit = find_text(ctx.read_ocr(frame, roi=layout.roi_lobby_tiers), tier_targets, min_confidence=0.68)
             if tier_hit is not None:
-                log.info("希尔伯特旅馆：大厅选择层级「%s」", tier_hit.label)
+                lobby_tier_miss_streak = 0
+                log.info("希尔伯特旅馆：大厅选择层级「%s」（命中「%s」）", cfg.tier_name, tier_hit.label)
                 ctx.click_match(tier_hit, frame, cooldown_s=0.7 if not ctx.dry_run else 0.0)
             else:
-                _click_ref(ctx, 1235, 984, cooldown_s=0.7)
+                lobby_tier_miss_streak += 1
+                if lobby_tier_miss_streak <= 2:
+                    log.warning(
+                        "希尔伯特旅馆：大厅暂未识别到目标层级「%s」（第 %d/2 次重试），绝不跨层级误点，稍候重试",
+                        cfg.tier_name,
+                        lobby_tier_miss_streak,
+                    )
+                    ctx.sleep(0.45 if not ctx.dry_run else 0.0)
+                else:
+                    fallback_map = dict(layout.lobby_tier_fallback_pos)
+                    fx, fy = fallback_map.get(cfg.tier_name, (1235, 984))
+                    log.warning(
+                        "希尔伯特旅馆：大厅连续未识别到目标层级「%s」，使用该层级专属兜底位置 ref=(%d, %d)",
+                        cfg.tier_name,
+                        fx,
+                        fy,
+                    )
+                    lobby_tier_miss_streak = 0
+                    _click_ref(ctx, fx, fy, cooldown_s=0.7)
             continue
 
         # 5. 层级难度页 & 编队页 & 推荐搭档弹窗
         if page == "tier_select":
             in_run = False
             finished_all = stats.rounds_done >= cfg.max_rounds
+            last_stage = "大厅红点领奖" if finished_all else "层级难度选择"
             if finished_all and not cfg.auto_claim_rewards:
                 stats.stop_reason = f"已完成目标 {stats.rounds_done} 轮"
                 break
@@ -838,6 +1134,7 @@ def run_hilbert(
             continue
 
         if page == "team_select":
+            last_stage = "配置阵容"
             act = _handle_team_select(ctx, frame, layout, applied_recommend=applied_recommend)
             if act == "checkin":
                 _reset_run_state()
@@ -848,6 +1145,7 @@ def run_hilbert(
             continue
 
         if page == "recommend_popup":
+            last_stage = "推荐搭档配队"
             _handle_recommend_popup(ctx, frame, layout)
             applied_recommend = True
             continue
@@ -856,8 +1154,9 @@ def run_hilbert(
         if page == "combat":
             in_run = True
             round_counted = False
+            last_stage = _stage_with_room("战斗中", last_room_key)
             door_nav.reset_room()
-            _run_hilbert_combat(ctx, cfg, layout)
+            _run_hilbert_combat(ctx, cfg, layout, room_key=last_room_key)
             stats.rooms_cleared += 1
             round_deadline = max(round_deadline, ctx._clock() + 300.0)
             if ctx.dry_run:
@@ -868,30 +1167,84 @@ def run_hilbert(
         if page == "card_select":
             in_run = True
             kind = status.hits[0] if status.hits else "礼宾卡选择"
-            _handle_card_select(ctx, frame, cfg, layout, stats, card_kind=kind)
+            last_stage = _stage_with_room(f"选卡({kind})", last_room_key)
+            if card_stall_kind == kind and card_stall_retries < _CARD_CONFIRM_RETRY_MAX:
+                card_stall_retries += 1
+                _retry_card_confirm(ctx, frame, layout, card_kind=kind, attempt=card_stall_retries)
+            else:
+                _handle_card_select(ctx, frame, cfg, layout, stats, card_kind=kind)
+                card_stall_kind = kind
+                card_stall_retries = 0
             door_nav.mark_post_reward_survey()
             continue
 
         if page == "catalyst_recast":
             in_run = True
+            last_stage = _stage_with_room("催化剂重塑", last_room_key)
             _handle_catalyst_recast(ctx, frame, layout, stats)
             door_nav.mark_post_reward_survey()
             continue
 
         if page == "event_dialog":
             in_run = True
+            last_stage = _stage_with_room("随机事件对话", last_room_key)
+            event_step_count += 1
+            if event_step_count > _EVENT_MAX_STEPS:
+                log.warning("希尔伯特旅馆：随机事件推进已达上限（%d 步），尝试点击安全空白处并按 ESC 跳出防死循环", _EVENT_MAX_STEPS)
+                _click_ref(ctx, layout.safe_blank_click_pos[0], layout.safe_blank_click_pos[1], cooldown_s=0.30)
+                ctx.press("ESC", cooldown_s=0.45 if not ctx.dry_run else 0.0)
+                _reset_event_guard()
+                continue
+
             choices = find_event_choices(frame.image, ctx.ocr, layout=layout)
             if choices:
-                log.info("希尔伯特旅馆：随机事件选择分支「%s」", choices[0].label)
-                ctx.click_match(choices[0], frame, cooldown_s=0.45 if not ctx.dry_run else 0.0)
+                sig = tuple(c.label for c in choices)
+                if sig == event_last_choices_sig:
+                    if event_same_choice_streak >= _EVENT_SAME_CHOICE_MAX:
+                        event_choices_tried_cycle += 1
+                        if event_choices_tried_cycle >= len(choices):
+                            log.warning("希尔伯特旅馆：随机事件全部 %d 个选项均无进展，尝试点击空白处安全跳出", len(choices))
+                            _click_ref(ctx, layout.safe_blank_click_pos[0], layout.safe_blank_click_pos[1], cooldown_s=0.35)
+                            _reset_event_guard()
+                            continue
+                        event_choice_index = (event_choice_index + 1) % len(choices)
+                        event_same_choice_streak = 0
+                        log.warning(
+                            "希尔伯特旅馆：随机事件选项连续点击 %d 次无进展，自动顺延尝试下一选项「%s」",
+                            _EVENT_SAME_CHOICE_MAX,
+                            choices[event_choice_index].label,
+                        )
+                else:
+                    event_last_choices_sig = sig
+                    event_choice_index = 0
+                    event_same_choice_streak = 0
+                    event_choices_tried_cycle = 0
+
+                pick = choices[min(event_choice_index, len(choices) - 1)]
+                event_same_choice_streak += 1
+                log.info("希尔伯特旅馆：随机事件选择分支「%s」（选项 #%d，第 %d 次）", pick.label, event_choice_index + 1, event_same_choice_streak)
+                ctx.click_match(pick, frame, cooldown_s=0.45 if not ctx.dry_run else 0.0)
                 stats.events_done += 1
             else:
+                event_last_choices_sig = None
+                event_choice_index = 0
+                event_same_choice_streak = 0
+                event_choices_tried_cycle = 0
                 _click_ref(ctx, layout.event_advance_pos[0], layout.event_advance_pos[1], cooldown_s=0.35)
             continue
 
         if page == "shop":
             in_run = True
-            shop_act = _handle_shop(ctx, frame, layout, stats)
+            last_stage = _stage_with_room("补给商店", last_room_key)
+            shop_act, shop_pending_purchase = _handle_shop(
+                ctx,
+                frame,
+                layout,
+                stats,
+                slot_attempts=shop_slot_attempts,
+                skipped_slots=shop_skipped_slots,
+                pending_purchase=shop_pending_purchase,
+            )
             if shop_act == "exited":
                 if last_room_key is not None:
                     supply_shopped_rooms.add(last_room_key)
@@ -904,6 +1257,9 @@ def run_hilbert(
             if prog is not None and prog != last_room_key:
                 last_room_key = prog
                 pre_nav.reset_room()
+                _reset_shop_room_guard()
+                _reset_event_guard()
+            last_stage = _stage_with_room("靠近沙漏/事件交互", last_room_key)
             pre_nav.step(ctx, frame, layout=layout, px_per_norm=door_nav.px_per_norm)
             continue
 
@@ -917,7 +1273,10 @@ def run_hilbert(
                 if is_room_change:
                     need_npc_sidestep = False
                     want_unstuck_escape = False
+                    _reset_shop_room_guard()
+                    _reset_event_guard()
                     door_nav.reset_room()
+            last_stage = _stage_with_room("选门寻路", last_room_key)
 
             # 仅第 1 关速刷模式：第 1 关选完奖励进入选门态后，直接按 Esc 退本结算
             if cfg.play_mode == "floor1_farm" and prog is not None and prog[0] >= 1:
@@ -992,6 +1351,7 @@ def run_hilbert(
             in_run = True
             prog = parse_room_progress(frame.image, ctx.ocr, layout=layout) or (12, 12)
             last_room_key = prog
+            last_stage = "终局退房离店"
             prompt = find_interact_prompt(frame.image, ctx.ocr, layout=layout)
 
             # 若开启住宿激励且终局房尚未领取，先领终局住宿激励
@@ -1084,13 +1444,23 @@ def run_hilbert(
             stage = "局内过场" if in_run else "大厅/界面切换"
             log.info("希尔伯特旅馆：等待界面加载稳定（已等待 %.0fs，阶段：%s）...", now - unknown_since, stage)
         if now >= round_deadline:
-            raise TaskTimeoutError("希尔伯特旅馆单轮运行超时，已安全停止")
+            raise TaskTimeoutError(
+                _format_failure_attribution("希尔伯特旅馆单轮运行超时，已安全停止", last_stage, last_room_key)
+            )
         if ctx.dry_run:
             if unknown_streak >= 20:
-                stats.stop_reason = "连续未识别到希尔伯特旅馆界面"
+                stats.stop_reason = _format_failure_attribution(
+                    "连续未识别到希尔伯特旅馆界面",
+                    last_stage,
+                    last_room_key,
+                )
                 break
         elif unknown_streak >= 30 and (now - unknown_since) >= 30.0:
-            stats.stop_reason = f"连续 {now - unknown_since:.0f}s 未识别到希尔伯特旅馆界面"
+            stats.stop_reason = _format_failure_attribution(
+                f"连续 {now - unknown_since:.0f}s 未识别到希尔伯特旅馆界面",
+                last_stage,
+                last_room_key,
+            )
             break
         ctx.sleep(0.25 if not ctx.dry_run else 0.0)
 

@@ -256,11 +256,13 @@ def find_reward_marker(image: np.ndarray, ocr: OcrEngine) -> tuple[int, int, int
     return best
 
 
-def find_reward_glow(image: np.ndarray) -> tuple[int, int, int, int] | None:
+def find_reward_glow(image: np.ndarray, *, allow_dark: bool = True) -> tuple[int, int, int, int] | None:
     """纯视觉检测战后蓝紫白发光奖励无限环（仅在离战寻光团阶段使用，零 OCR 开销）。
 
-    特征：极亮近白核心（V>=238, S<=75）被显著蓝紫/靛紫柔光晕（H in [116,155]）包裹，
-    轮廓呈横向椭圆/无限环（0.8 <= bw/bh <= 5.0），且外围大框非大片高亮天空（防蓝天白云误检）。
+    特征：极亮近白核心（V>=238, S<=75）被显著蓝紫/靛紫柔光晕（H in [116,155]）包裹、
+    外围不含显著暖黄灯晕，轮廓呈横向椭圆/无限环（0.8 <= bw/bh <= 5.0），
+    且外围大框非大片高亮天空（防蓝天白云与暖光提灯/路灯误检）。
+    ``allow_dark=True`` 时额外启用严格几何+对比度约束的暗场低亮度兜底（如炉心昏暗场景）。
     返回 (est_dist_m, cx, cy, area) 或 None。
     """
     if image is None or image.size == 0:
@@ -280,6 +282,8 @@ def find_reward_glow(image: np.ndarray) -> tuple[int, int, int, int] | None:
     halo = ((hue >= 100) & (hue <= 155) & (sat >= 22) & (val >= 115)).astype(np.uint8)
     # 奖励光团实测带显著蓝紫/靛紫辉光（H in [116,155]），而晴朗蓝天白云为纯青蓝（H≈100~105）
     purple_halo = ((hue >= 116) & (hue <= 155) & (sat >= 22) & (val >= 115)).astype(np.uint8)
+    # 暖黄/橙红提灯、路灯与火把光晕（防提灯位于蓝紫暗背景前时借背景色凑数）
+    warm_halo = (((hue <= 32) | (hue >= 168)) & (sat >= 35) & (val >= 130)).astype(np.uint8)
 
     num, _, stats, centroids = cv2.connectedComponentsWithStats(core, connectivity=8)
     best: tuple[float, int, int, int, int] | None = None
@@ -298,6 +302,9 @@ def find_reward_glow(image: np.ndarray) -> tuple[int, int, int, int] | None:
         halo_score = float(halo[ya:yb, xa:xb].mean())
         purple_score = float(purple_halo[ya:yb, xa:xb].mean())
         if halo_score < 0.22 or purple_score < 0.22:
+            continue
+        warm_score = float(warm_halo[ya:yb, xa:xb].mean())
+        if warm_score >= 0.15 or warm_score > purple_score * 0.6:
             continue
         # 拒绝明亮天空大背景中的白云（真光团是局部发光体，外围大框不会整片高亮）
         ya2, yb2 = max(0, by - 60), min(rh, by + bh + 60)
@@ -319,22 +326,28 @@ def find_reward_glow(image: np.ndarray) -> tuple[int, int, int, int] | None:
         _, est_dist, cx, cy, ref_area = best
         return est_dist, cx, cy, ref_area
 
+    if not allow_dark:
+        return None
+
     # 暗场景自适应分支（如重案回顾「告别与焚毁」坠入炉心等昏暗熔炉场景）：
-    # 整帧偏暗（背景中位亮度<=75）时，奖励无限环在暗背景中呈显著蓝紫/靛紫辉光（H in [112,152], V>=bg+48）
+    # 严格约束为悬空孤立的扁横蓝紫/靛紫无限环（H>=118 且中位>=120、1.45<=ratio<=3.8、
+    # 填充度 0.42~0.88、不贴 ROI 边、局部外环暗对比>=42 且无暖黄灯晕），
+    # 防止夜晚副本中的冷光白墙、角色蓝灰帽子/衣袖与提灯旁装饰被误判。
     bg_v = float(np.median(val))
     if bg_v <= 75.0:
         v_thr = max(98.0, bg_v + 48.0)
         dark_ring = (
-            (hue >= 112)
+            (hue >= 118)
             & (hue <= 152)
             & (sat >= 14)
             & (sat <= 95)
             & (val >= v_thr)
         ).astype(np.uint8)
         dark_ring = cv2.morphologyEx(dark_ring, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-        n2, _, st2, cen2 = cv2.connectedComponentsWithStats(dark_ring, connectivity=8)
+        n2, labels2, st2, cen2 = cv2.connectedComponentsWithStats(dark_ring, connectivity=8)
         best_dark: tuple[float, int, int, int, int] | None = None
         scale = (1920.0 * 1080.0) / max(1.0, float(w * h))
+        warm_dark = ((hue <= 32) | (hue >= 168)) & (sat >= 40) & (val >= 120)
         for i in range(1, n2):
             area = int(st2[i, cv2.CC_STAT_AREA])
             ref_area = int(round(area * scale))
@@ -342,13 +355,34 @@ def find_reward_glow(image: np.ndarray) -> tuple[int, int, int, int] | None:
                 continue
             bx, by = int(st2[i, cv2.CC_STAT_LEFT]), int(st2[i, cv2.CC_STAT_TOP])
             bw, bh = int(st2[i, cv2.CC_STAT_WIDTH]), int(st2[i, cv2.CC_STAT_HEIGHT])
+            # 拒绝紧贴 ROI 边界的截断块（建筑冷光墙面、柱子、角色衣袍与夜空边缘）
+            if bx <= 2 or by <= 2 or (bx + bw) >= (rw - 2) or (by + bh) >= (rh - 2):
+                continue
             ratio = bw / max(1, bh)
-            if not (1.05 <= ratio <= 3.8):
+            if not (1.45 <= ratio <= 3.8):
+                continue
+            extent = area / max(1, bw * bh)
+            if not (0.42 <= extent <= 0.88):
+                continue
+            sub_mask = labels2[by:by + bh, bx:bx + bw] == i
+            sub_h = hue[by:by + bh, bx:bx + bw][sub_mask]
+            sub_v = val[by:by + bh, bx:bx + bw][sub_mask]
+            if float(np.median(sub_h)) < 120.0:
                 continue
             ya2, yb2 = max(0, by - 50), min(rh, by + bh + 50)
             xa2, xb2 = max(0, bx - 60), min(rw, bx + bw + 60)
             outer_bright = float((val[ya2:yb2, xa2:xb2] >= 150).mean())
             if outer_bright >= 0.25:
+                continue
+            rya, ryb = max(0, by - 24), min(rh, by + bh + 24)
+            rxa, rxb = max(0, bx - 28), min(rw, bx + bw + 28)
+            ring_mask = labels2[rya:ryb, rxa:rxb] != i
+            if not np.any(ring_mask):
+                continue
+            ring_v = val[rya:ryb, rxa:rxb][ring_mask]
+            if float(np.median(sub_v)) - float(np.median(ring_v)) < 42.0:
+                continue
+            if float(warm_dark[rya:ryb, rxa:rxb][ring_mask].mean()) >= 0.12:
                 continue
             cx = x0 + int(round(float(cen2[i][0])))
             cy = y0 + int(round(float(cen2[i][1])))
@@ -1154,9 +1188,14 @@ def _walk_to_reward_and_open(ctx: BotContext, *, timeout_s: float = 65.0) -> str
     px_per_norm = 2400.0
     prev_center_dx: float | None = None
     prev_turn_px: int = 0
-    # 远景伪目标熔断：纯视觉前进多次但光团面积几乎不放大时，放弃当前方向转头重扫
+    # 伪目标熔断与两级置信度扫描：
+    # - 首轮 360° 扫描仅采信高置信度目标（OCR 短距标 + 极亮白核蓝紫光团），避免夜晚冷光墙/饰品抢占转向；
+    # - 扫满一圈无果再开启暗场低亮度兜底；纯视觉前进停滞、贴脸无交互或撞障时立刻放弃该方向右转重扫。
+    allow_dark_glow = False
     glow_stagnant_streak = 0
     glow_base_area = 0
+    glow_walk_steps = 0
+    glow_close_steps = 0
 
     def _try_unstuck() -> None:
         nonlocal stuck_count
@@ -1244,7 +1283,7 @@ def _walk_to_reward_and_open(ctx: BotContext, *, timeout_s: float = 65.0) -> str
         if ocr_marker is not None:
             marker = ocr_marker
         else:
-            glow = find_reward_glow(frame.image)
+            glow = find_reward_glow(frame.image, allow_dark=allow_dark_glow)
             if glow is not None:
                 est_dist, gcx, gcy, glow_area = glow
                 marker = (est_dist, gcx, gcy)
@@ -1326,35 +1365,53 @@ def _walk_to_reward_and_open(ctx: BotContext, *, timeout_s: float = 65.0) -> str
                 continue
             stuck_now = _is_frame_stuck(prev_thumb, _frame_thumb(after_frame.image))
             if target_source == "glow":
-                after_glow = find_reward_glow(after_frame.image)
+                after_glow = find_reward_glow(after_frame.image, allow_dark=allow_dark_glow)
                 after_ocr = find_reward_marker(after_frame.image, ctx.ocr)
                 if after_ocr is not None or after_glow is None:
                     glow_stagnant_streak = 0
                     glow_base_area = 0
+                    glow_walk_steps = 0
+                    glow_close_steps = 0
                 else:
                     new_area = after_glow[3]
+                    glow_walk_steps += 1
+                    if dist_m <= 4 or glow_area >= 10000 or new_area >= 10000:
+                        glow_close_steps += 1
+                    else:
+                        glow_close_steps = 0
+
                     if glow_base_area <= 0 or new_area >= int(glow_base_area * 1.25):
                         glow_base_area = max(glow_area, new_area)
                         glow_stagnant_streak = 0
                     else:
                         glow_stagnant_streak += 1
-                        if glow_stagnant_streak >= 3:
-                            scan_step_px = max(1400, min(3200, int(round(px_per_norm * 0.70))))
-                            log.info(
-                                "连续前进 3 次但视觉光团面积停滞（%d -> %d，疑似远景天空/装饰伪目标），放弃该方向右转 %dpx 重扫...",
-                                glow_base_area,
-                                new_area,
-                                scan_step_px,
-                            )
-                            glow_stagnant_streak = 0
-                            glow_base_area = 0
-                            stuck_count = 0
-                            last_dist_m = None
-                            _turn_camera_px(ctx, scan_step_px, cooldown_s=0.18)
-                            continue
+
+                    abandon_reason: str | None = None
+                    if glow_stagnant_streak >= 3:
+                        abandon_reason = f"连续前进 3 次但视觉光团面积停滞（{glow_base_area} -> {new_area}，疑似远景天空/装饰伪目标）"
+                    elif glow_close_steps >= 2:
+                        abandon_reason = f"纯视觉已贴近至近距（面积 {new_area}）连续 {glow_close_steps} 步仍无交互/距离标记（疑似墙面/灯具等装饰伪目标）"
+                    elif stuck_now and max(glow_area, new_area) >= 8000:
+                        abandon_reason = f"纯视觉大面积目标前触发地形卡住（面积 {max(glow_area, new_area)}，疑似反光墙面/障碍伪目标）"
+                    elif glow_walk_steps >= 7:
+                        abandon_reason = f"纯视觉连续前进 {glow_walk_steps} 步始终未出现距离标记或交互提示（疑似场景伪目标）"
+
+                    if abandon_reason is not None:
+                        scan_step_px = max(1400, min(3200, int(round(px_per_norm * 0.70))))
+                        log.info("%s，放弃该方向右转 %dpx 重扫...", abandon_reason, scan_step_px)
+                        glow_stagnant_streak = 0
+                        glow_base_area = 0
+                        glow_walk_steps = 0
+                        glow_close_steps = 0
+                        stuck_count = 0
+                        last_dist_m = None
+                        _turn_camera_px(ctx, scan_step_px, cooldown_s=0.18)
+                        continue
             else:
                 glow_stagnant_streak = 0
                 glow_base_area = 0
+                glow_walk_steps = 0
+                glow_close_steps = 0
 
             if stuck_now:
                 _try_unstuck()
@@ -1368,6 +1425,8 @@ def _walk_to_reward_and_open(ctx: BotContext, *, timeout_s: float = 65.0) -> str
         prev_turn_px = 0
         glow_stagnant_streak = 0
         glow_base_area = 0
+        glow_walk_steps = 0
+        glow_close_steps = 0
         # 近距光团数字/光效偶发遮挡（如 <=10m），边走边看短步接近避免冲过头
         if last_dist_m is not None and last_dist_m <= 10 and blind_pushes < 3:
             blind_pushes += 1
@@ -1393,6 +1452,12 @@ def _walk_to_reward_and_open(ctx: BotContext, *, timeout_s: float = 65.0) -> str
             scan_step_px = max(1000, min(2000, int(round(px_per_norm * 0.45))))
             log.info("暂未发现奖励光团，右转扫描 (%d/8, %dpx)...", scan_turns, scan_step_px)
             _turn_camera_px(ctx, scan_step_px, cooldown_s=0.22)
+        elif not allow_dark_glow:
+            allow_dark_glow = True
+            scan_turns = 0
+            last_dist_m = None
+            blind_pushes = 0
+            log.info("首圈未发现高置信度奖励光团，开启暗场低亮度兜底重扫...")
         else:
             scan_turns = 0
             last_dist_m = None

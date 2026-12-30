@@ -73,6 +73,49 @@ _DOOR_LABEL_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("战斗", ("战斗",)),
 )
 
+# 三选一卡片文本流派关键词表（用于 smart_damage / smart / smart_survival 融合加权）
+_CARD_DAMAGE_KEYWORDS: tuple[str, ...] = (
+    "伤害",
+    "暴击",
+    "爆伤",
+    "暴伤",
+    "攻击",
+    "易伤",
+    "破盾",
+    "破防",
+    "增伤",
+    "穿透",
+    "终结",
+    "处决",
+    "连击",
+    "倍率",
+    "输出",
+    "大招",
+)
+_CARD_SURVIVAL_KEYWORDS: tuple[str, ...] = (
+    "护盾",
+    "生命",
+    "回复",
+    "治疗",
+    "减伤",
+    "化解",
+    "闪避",
+    "防御",
+    "抗性",
+    "格挡",
+    "免伤",
+    "吸血",
+    "护甲",
+    "韧性",
+    "保命",
+)
+_CARD_CORE_KEYWORDS: tuple[str, ...] = (
+    "主控",
+    "适配",
+    "核心",
+    "共鸣",
+)
+
 
 @dataclass(frozen=True)
 class HilbertLayout:
@@ -108,6 +151,11 @@ class HilbertLayout:
     lobby_points_reddot_rect: PixelRect = (110, 372, 175, 420)   # 积分兑换红点区域（实测中心 136,395）
     lobby_weekly_click_pos: tuple[int, int] = (128, 314)         # 大厅「每周报酬」入口点击中心
     lobby_points_click_pos: tuple[int, int] = (114, 418)         # 大厅「Lv.x 积分兑换」入口点击中心
+    lobby_tier_fallback_pos: tuple[tuple[str, tuple[int, int]], ...] = (
+        ("辉煌岁月层级", (1235, 984)),
+        ("窃语与秘辛层级", (1520, 910)),
+        ("摩登时代层级", (1760, 845)),
+    )
 
     # ---------- 每周报酬 & 积分兑换页 ----------
     roi_weekly_title: NormBox = (0.26, 0.27, 0.46, 0.37)         # 每周报酬标题（实测 676, 346）
@@ -160,6 +208,7 @@ class HilbertLayout:
     # ---------- 选卡三选一 & 催化剂重塑 ----------
     card_centers_x: tuple[int, int, int] = (505, 960, 1418)      # 三选一卡片中心 x
     card_click_y: int = 510                                      # 三选一卡片点击 y
+    roi_card_texts: NormBox = (0.14, 0.24, 0.86, 0.74)           # 三选一卡片名称与描述文本扫描区
     roi_card_confirm: NormBox = (0.80, 0.87, 0.98, 0.96)         # 右下「确认」/「[F] 确认」按钮（实测 1717, 988）
     recast_card_pos: tuple[int, int] = (752, 490)                # 催化剂重塑左侧卡片点击兜底
 
@@ -411,6 +460,47 @@ def find_world_beacon(
     return find_text(lines, list(targets), min_confidence=min_confidence)
 
 
+def _adaptive_gold_thresholds(hsv: np.ndarray) -> dict[str, int]:
+    """根据帧内亮度分位数做受控限幅自适应微调，兼顾 Win11 Auto-HDR 抬黑洗白与偏暗画质。"""
+    v_ch = hsv[:, :, 2]
+    v_sample = v_ch[::4, ::4] if (v_ch.shape[0] >= 32 and v_ch.shape[1] >= 32) else v_ch
+    v_p15 = float(np.percentile(v_sample, 15))
+    v_p50 = float(np.percentile(v_sample, 50))
+    v_p90 = float(np.percentile(v_sample, 90))
+
+    # HDR 抬黑/洗白补偿（仅在暗部基线明显高于 32 时启用，严格限幅防止放宽过度）
+    hdr_lift = max(0.0, min(50.0, v_p15 - 32.0))
+    s_drop = int(round(min(22.0, hdr_lift * 0.44)))
+
+    dark_v_max = int(round(85.0 + hdr_lift * 0.92))
+    dark_soft_v_max = int(round(95.0 + hdr_lift * 0.92))
+    if v_p50 > 85.0:
+        dark_v_max = min(dark_v_max, int(round(v_p50 + 25.0)))
+        dark_soft_v_max = min(dark_soft_v_max, int(round(v_p50 + 35.0)))
+    dark_v_max = max(85, min(132, dark_v_max))
+    dark_soft_v_max = max(95, min(142, dark_soft_v_max))
+
+    # 低亮度画质补偿（排除大面积纯暗合成基准图 v_p90 < 60）
+    dim_drop = 0
+    if v_p15 < 35.0 and 60.0 <= v_p90 < 155.0:
+        dim_drop = max(0, min(32, int(round((155.0 - v_p90) * 0.85))))
+
+    return {
+        "blob_s_min": max(34, 55 - s_drop),
+        "blob_v_min": max(142, 175 - dim_drop),
+        "mist_s_min": max(30, 48 - s_drop),
+        "mist_v_min": max(118, 145 - int(round(dim_drop * 0.8))),
+        "rich_s_min": max(58, 85 - s_drop),
+        "rich_v_min": max(128, 155 - int(round(dim_drop * 0.8))),
+        "edge_s_min": max(26, 42 - s_drop),
+        "edge_v_min": max(72, 85 - int(round(dim_drop * 0.4))),
+        "bright_s_min": max(26, 40 - s_drop),
+        "bright_v_min": max(175, 205 - dim_drop),
+        "dark_v_max": dark_v_max,
+        "dark_soft_v_max": dark_soft_v_max,
+    }
+
+
 def find_golden_door_blobs(
     image: np.ndarray,
     *,
@@ -429,13 +519,14 @@ def find_golden_door_blobs(
 
     sub = image[y0:y1, x0:x1]
     hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
-    # 暖金高亮流体门幕特征（同时避免误把角色火焰橙红长发 H<14 认成金门）
+    thr = _adaptive_gold_thresholds(hsv)
+    # 暖金高亮流体门幕特征（严格保持 H>=16 隔绝淡黄棋盘地砖与角色火焰橙红长发 H<14）
     mask = (
         (hsv[:, :, 0] >= 16)
         & (hsv[:, :, 0] <= 34)
-        & (hsv[:, :, 1] >= 55)
+        & (hsv[:, :, 1] >= thr["blob_s_min"])
         & (hsv[:, :, 1] <= 215)
-        & (hsv[:, :, 2] >= 175)
+        & (hsv[:, :, 2] >= thr["blob_v_min"])
     ).astype(np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
     num, _, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
@@ -476,30 +567,31 @@ def detect_near_golden_portal(
         return None
     h, w = image.shape[:2]
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    thr = _adaptive_gold_thresholds(hsv)
     # 实机底部金雾 H≈16..34、高饱和 S≈120..155；淡黄棋盘地砖仅 H≈13..14、S≈66..70，保持 H>=15 彻底隔绝地砖
     mist = (
         (hsv[:, :, 0] >= 15)
         & (hsv[:, :, 0] <= 35)
-        & (hsv[:, :, 1] >= 48)
+        & (hsv[:, :, 1] >= thr["mist_s_min"])
         & (hsv[:, :, 1] <= 210)
-        & (hsv[:, :, 2] >= 145)
+        & (hsv[:, :, 2] >= thr["mist_v_min"])
     ).astype(np.uint8)
     rich_gold_mist = (
         (hsv[:, :, 0] >= 15)
         & (hsv[:, :, 0] <= 35)
-        & (hsv[:, :, 1] >= 85)
+        & (hsv[:, :, 1] >= thr["rich_s_min"])
         & (hsv[:, :, 1] <= 215)
-        & (hsv[:, :, 2] >= 155)
+        & (hsv[:, :, 2] >= thr["rich_v_min"])
     )
     edge_gold = (
-        (hsv[:, :, 0] >= 14)
+        (hsv[:, :, 0] >= 15)
         & (hsv[:, :, 0] <= 36)
-        & (hsv[:, :, 1] >= 42)
+        & (hsv[:, :, 1] >= thr["edge_s_min"])
         & (hsv[:, :, 1] <= 220)
-        & (hsv[:, :, 2] >= 85)
+        & (hsv[:, :, 2] >= thr["edge_v_min"])
     ).astype(np.uint8)
-    dark = (hsv[:, :, 2] <= 85).astype(np.uint8)
-    dark_soft = (hsv[:, :, 2] <= 95).astype(np.uint8)
+    dark = (hsv[:, :, 2] <= thr["dark_v_max"]).astype(np.uint8)
+    dark_soft = (hsv[:, :, 2] <= thr["dark_soft_v_max"]).astype(np.uint8)
 
     y_start = int(round(0.42 * h))
     y_end = int(round(0.98 * h))
@@ -599,23 +691,23 @@ def detect_near_golden_portal(
         return best_giant
 
     # 1.5) 左右屏幕边缘半入镜贴脸金门检测（专治图 2 / 图 5：整扇门在人物左手或右手边缘，向左/右转即可直接进门！）
-    # 要求较高饱和度 S>=48 过滤淡黄棋盘地砖反光，同时用底部门槛高饱和金雾 + 上方暗门腔 + 上缘金弧三锁校验
+    # 严格保持 H>=15 过滤淡黄棋盘地砖反光，同时用底部门槛高饱和金雾 + 上方暗门腔 + 上缘金弧三锁校验
     mist_edge = (
         (hsv[:, :, 0] >= 15)
         & (hsv[:, :, 0] <= 34)
-        & (hsv[:, :, 1] >= 48)
+        & (hsv[:, :, 1] >= thr["mist_s_min"])
         & (hsv[:, :, 1] <= 210)
-        & (hsv[:, :, 2] >= 150)
+        & (hsv[:, :, 2] >= max(122, thr["mist_v_min"] + 5))
     ).astype(np.uint8)
-    dark_edge = (hsv[:, :, 2] <= 95).astype(np.uint8)
+    dark_edge = (hsv[:, :, 2] <= thr["dark_soft_v_max"]).astype(np.uint8)
     ey0, ey1 = int(round(0.52 * h)), int(round(0.91 * h))
 
     # 检查左边缘半入镜金门（x=1%..29%）
     bright_gold = (
         (hsv[:, :, 0] >= 15)
         & (hsv[:, :, 0] <= 34)
-        & (hsv[:, :, 1] >= 40)
-        & (hsv[:, :, 2] >= 205)
+        & (hsv[:, :, 1] >= thr["bright_s_min"])
+        & (hsv[:, :, 2] >= thr["bright_v_min"])
     )
     lx0, lx1 = int(round(0.01 * w)), int(round(0.29 * w))
     sub_l = cv2.morphologyEx(mist_edge[ey0:ey1, lx0:lx1], cv2.MORPH_CLOSE, np.ones((15, 25), np.uint8))
@@ -677,56 +769,154 @@ def detect_near_golden_portal(
     return best_mid
 
 
+def _score_card_ocr_keywords(
+    image: np.ndarray,
+    ocr: OcrEngine,
+    *,
+    strategy: str,
+    layout: HilbertLayout = DEFAULT_LAYOUT,
+) -> list[float]:
+    """读取三选一卡片文本区，按流派策略计算每张卡的关键词加权分。"""
+    n_cards = len(layout.card_centers_x)
+    scores = [0.0] * n_cards
+    lines = ocr.read(image, roi=layout.roi_card_texts)
+    if not lines:
+        return scores
+
+    texts: list[list[str]] = [[] for _ in range(n_cards)]
+    for ln in lines:
+        if ln.confidence < 0.60:
+            continue
+        txt = ln.text.strip()
+        if not txt:
+            continue
+        cx_box = ln.center[0]
+        best_i = min(range(n_cards), key=lambda i: abs(layout.card_centers_x[i] - cx_box))
+        if abs(layout.card_centers_x[best_i] - cx_box) <= 220:
+            texts[best_i].append(txt)
+
+    if strategy == "smart_damage":
+        w_dmg, w_surv, w_core, cap = 0.85, 0.10, 0.45, 3.6
+    elif strategy == "smart_survival":
+        w_dmg, w_surv, w_core, cap = 0.10, 0.85, 0.45, 3.6
+    else:
+        # "smart" 均衡智能：兼顾输出与生存综合权重
+        w_dmg, w_surv, w_core, cap = 0.42, 0.38, 0.40, 2.6
+
+    for idx, chunks in enumerate(texts):
+        if not chunks:
+            continue
+        blob = " ".join(chunks)
+        dmg_hits = sum(1 for kw in _CARD_DAMAGE_KEYWORDS if kw in blob)
+        surv_hits = sum(1 for kw in _CARD_SURVIVAL_KEYWORDS if kw in blob)
+        core_hits = sum(1 for kw in _CARD_CORE_KEYWORDS if kw in blob)
+        raw = dmg_hits * w_dmg + surv_hits * w_surv + core_hits * w_core
+        scores[idx] = min(cap, raw)
+    return scores
+
+
 def choose_best_card_index(
     image: np.ndarray,
     card_kind: str,
     *,
     strategy: str = "smart",
+    ocr: OcrEngine | None = None,
     layout: HilbertLayout = DEFAULT_LAYOUT,
 ) -> int:
     """三选一智能选卡（返回 0/1/2）：
     - ``strategy == "first"`` 时固定选第 1 张（0）；
-    - 催化剂：优先选底部带主控适配横条高亮的卡片；
-    - 礼宾卡：优先选高稀有度（金色 > 紫色 > 蓝色）；
-    - 纪念品：默认第 1 张。
+    - 催化剂：优先选底部带主控适配横条高亮/高局部对比度的卡片；
+    - 礼宾卡：优先选高稀有度（金色 > 紫色 > 蓝色），含 HDR 低饱和相对色差兜底；
+    - 传入 ``ocr`` 且 ``strategy != "first"`` 时，融合三张卡文本区流派关键词分（输出优先/均衡/稳健生存）。
     """
     if strategy == "first" or image is None or image.size == 0 or image.ndim < 3:
         return 0
 
+    n_cards = len(layout.card_centers_x)
+    vis_scores = [0.0] * n_cards
+
     if "催化剂" in card_kind:
-        best_idx = 0
-        best_score = -1.0
         for idx, cx in enumerate(layout.card_centers_x):
             bar = _safe_crop(image, (cx - 130, 690, cx + 130, 760))
             if bar.size == 0:
                 continue
             hsv = cv2.cvtColor(bar, cv2.COLOR_BGR2HSV)
-            # 实测带主控适配图标栏的催化剂底部 dark≈0.28, bright≈0.15，未适配者均 <0.04
-            dark = float(np.mean(hsv[:, :, 2] < 60))
-            bright = float(np.mean(hsv[:, :, 2] > 200))
-            score = dark + bright
-            if score > best_score:
-                best_score = score
-                best_idx = idx
-        return best_idx if best_score >= 0.18 else 0
-
-    if "礼宾卡" in card_kind:
-        best_idx = 0
-        best_rank = -1.0
+            v = hsv[:, :, 2].astype(np.float32)
+            # 原 SDR 判定：带主控适配图标栏的催化剂底部 dark≈0.28, bright≈0.15，未适配者均 <0.04
+            dark = float(np.mean(v < 60.0))
+            bright = float(np.mean(v > 200.0))
+            abs_score = dark + bright
+            # HDR 抬黑/洗白兜底：绝对暗部消失时依靠局部动态范围与对比度识别主控适配图标条
+            v_range = float(np.percentile(v, 95) - np.percentile(v, 5))
+            v_std = float(v.std())
+            rel_score = 0.0
+            if v_range >= 55.0 and v_std >= 18.0:
+                med = float(np.median(v))
+                rel_score = float(np.mean(np.abs(v - med) >= 35.0)) * 0.85
+            raw_bar = max(abs_score, rel_score)
+            if raw_bar >= 0.18:
+                vis_scores[idx] = 2.2 + raw_bar
+    elif "礼宾卡" in card_kind:
         for idx, cx in enumerate(layout.card_centers_x):
             patch = _safe_crop(image, (cx - 120, 320, cx + 120, 420))
             if patch.size == 0:
                 continue
             hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-            gold = float(np.mean((hsv[:, :, 0] >= 14) & (hsv[:, :, 0] <= 35) & (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 120)))
-            purple = float(np.mean((hsv[:, :, 0] >= 120) & (hsv[:, :, 0] <= 160) & (hsv[:, :, 1] >= 40) & (hsv[:, :, 2] >= 60)))
-            rank = (2.0 + gold) if gold >= 0.12 else ((1.0 + purple) if purple >= 0.15 else 0.0)
-            if rank > best_rank:
-                best_rank = rank
-                best_idx = idx
-        return best_idx
+            b = patch[:, :, 0].astype(np.float32)
+            g = patch[:, :, 1].astype(np.float32)
+            r = patch[:, :, 2].astype(np.float32)
 
-    return 0
+            gold_hsv = float(
+                np.mean(
+                    (hsv[:, :, 0] >= 14)
+                    & (hsv[:, :, 0] <= 35)
+                    & (hsv[:, :, 1] >= 70)
+                    & (hsv[:, :, 2] >= 120)
+                )
+            )
+            gold_rel = float(
+                np.mean(
+                    (hsv[:, :, 0] >= 14)
+                    & (hsv[:, :, 0] <= 38)
+                    & (hsv[:, :, 1] >= 36)
+                    & ((r - b) >= 30.0)
+                    & ((g - b) >= 16.0)
+                    & (r >= g * 0.92)
+                    & (r <= g * 1.48)
+                    & (r >= 130.0)
+                )
+            )
+            purple_hsv = float(
+                np.mean(
+                    (hsv[:, :, 0] >= 120)
+                    & (hsv[:, :, 0] <= 160)
+                    & (hsv[:, :, 1] >= 40)
+                    & (hsv[:, :, 2] >= 60)
+                )
+            )
+            purple_rel = float(
+                np.mean(
+                    (hsv[:, :, 0] >= 118)
+                    & (hsv[:, :, 0] <= 165)
+                    & (hsv[:, :, 1] >= 24)
+                    & ((b - g) >= 18.0)
+                    & ((r - g) >= 14.0)
+                    & (np.maximum(r, b) >= 100.0)
+                )
+            )
+            gold = max(gold_hsv, gold_rel * 0.85)
+            purple = max(purple_hsv, purple_rel * 0.85)
+            vis_scores[idx] = (2.0 + gold) if gold >= 0.12 else ((1.0 + purple) if purple >= 0.15 else 0.0)
+
+    ocr_scores = _score_card_ocr_keywords(image, ocr, strategy=strategy, layout=layout) if ocr is not None else [0.0] * n_cards
+    totals = [vis_scores[i] + ocr_scores[i] for i in range(n_cards)]
+    best_idx = 0
+    best_total = totals[0]
+    for idx in range(1, n_cards):
+        if totals[idx] > best_total + 1e-6:
+            best_total = totals[idx]
+            best_idx = idx
+    return best_idx if best_total > 0.0 else 0
 
 
 def choose_best_recommend_row(
@@ -764,7 +954,7 @@ def is_difficulty_locked(
     *,
     layout: HilbertLayout = DEFAULT_LAYOUT,
 ) -> bool:
-    """判断底部指定难度槽位（1..5）是否尚未解锁（暗灰低亮 + 中心锁头特征）。"""
+    """判断底部指定难度槽位（1..5）是否尚未解锁（亮度高亮 + 局部对比度/动态范围联合判锁）。"""
     idx = int(difficulty) - 1
     if image is None or image.size == 0 or not (0 <= idx < len(layout.tier_diff_centers)):
         return True
@@ -773,25 +963,116 @@ def is_difficulty_locked(
     if patch.size == 0:
         return True
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-    # 已解锁难度卡左缘带亮白罗马数字与蓝白高亮文字；未解锁整卡非常暗且低饱和
-    bright_ratio = float(np.mean(hsv[:, :, 2] >= 165))
-    return bright_ratio < 0.03
+    v = hsv[:, :, 2].astype(np.float32)
+
+    p10 = float(np.percentile(v, 10))
+    bg_v = float(np.percentile(v, 25))
+    p99 = float(np.percentile(v, 99))
+    dyn = p99 - p10
+    std_v = float(v.std())
+
+    # 1) 防止 HDR 整体抬亮把平坦未解锁灰卡误判为已解锁：无足够亮度动态范围与对比度必为锁定
+    if dyn < 45.0 or std_v < 14.0:
+        return True
+
+    # 2) 联合相对高亮与绝对高亮：兼容 HDR 洗白抬亮（bg_v 高）与偏暗滤镜画面（bg_v 低）
+    hi_thr = max(115.0, min(225.0, bg_v + 55.0))
+    rel_bright = float(np.mean(v >= hi_thr))
+    abs_bright = float(np.mean(v >= 165.0))
+    if rel_bright >= 0.03 and (p99 - bg_v) >= 45.0:
+        return False
+    if abs_bright >= 0.03 and rel_bright >= 0.025 and dyn >= 50.0:
+        return False
+    return True
+
+
+def choose_best_unlocked_difficulty(
+    image: np.ndarray,
+    target_difficulty: int,
+    *,
+    layout: HilbertLayout = DEFAULT_LAYOUT,
+) -> int | None:
+    """根据当前难度页画面选择最高可用难度（返回 1..5，全不可判返回 None）。
+
+    - ``target_difficulty == 0``：从难度 5 向下扫描至 1，返回最高已解锁难度；
+    - ``1 <= target_difficulty <= 5``：目标已解锁返回自身，未解锁则自动向下寻找最高已解锁难度。
+    """
+    if image is None or image.size == 0 or image.ndim < 3:
+        return None
+    max_diff = len(layout.tier_diff_centers)
+    target = int(target_difficulty)
+    start = max_diff if target <= 0 else max(1, min(max_diff, target))
+    for diff in range(start, 0, -1):
+        if not is_difficulty_locked(image, diff, layout=layout):
+            return diff
+    return None
 
 
 def _has_red_dot(image: np.ndarray, rect: PixelRect) -> bool:
-    """检测指定像素框内是否存在亮红色提示圆点（实测面积 ~140px）。"""
+    """检测指定像素框内是否存在亮红色提示圆点（兼容 SDR 高饱和红点与 HDR 降饱和相对红度兜底）。"""
     if image is None or image.size == 0 or image.ndim < 3:
         return False
     patch = _safe_crop(image, rect)
     if patch.size == 0:
         return False
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-    mask = (
+    mask_hsv = (
         ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 168))
         & (hsv[:, :, 1] >= 130)
         & (hsv[:, :, 2] >= 160)
     )
-    return int(np.count_nonzero(mask)) >= 45
+    if int(np.count_nonzero(mask_hsv)) >= 45:
+        return True
+
+    # HDR 洗白/降饱和兜底：相对通道红度 R - max(G, B) 显著且局部亮度高于邻域背景
+    b = patch[:, :, 0].astype(np.float32)
+    g = patch[:, :, 1].astype(np.float32)
+    r = patch[:, :, 2].astype(np.float32)
+    max_gb = np.maximum(g, b)
+    red_excess = r - max_gb
+    val = hsv[:, :, 2].astype(np.float32)
+    med_red = float(np.median(red_excess))
+    med_val = float(np.median(val))
+    mask_rel = (
+        (red_excess >= 42.0)
+        & (red_excess >= med_red + 26.0)
+        & (r >= 135.0)
+        & (r > max_gb * 1.25)
+        & ((val >= med_val + 10.0) | (r >= 170.0))
+    )
+    rel_px = int(np.count_nonzero(mask_rel))
+    total_px = max(1, int(patch.shape[0] * patch.shape[1]))
+    # 红点是局部圆点，排除整块均匀泛红背景误判
+    return 40 <= rel_px <= int(total_px * 0.45)
+
+
+def _has_green_checkmark(body: np.ndarray) -> bool:
+    """判断奖励格主体区域是否出现绿色已领对勾（含 HDR 低饱和相对绿通道显著度兜底）。"""
+    if body is None or body.size == 0 or body.ndim < 3:
+        return False
+    b_hsv = cv2.cvtColor(body, cv2.COLOR_BGR2HSV)
+    green_hsv = float(
+        np.mean(
+            (b_hsv[:, :, 0] >= 32)
+            & (b_hsv[:, :, 0] <= 65)
+            & (b_hsv[:, :, 1] >= 80)
+            & (b_hsv[:, :, 2] >= 120)
+        )
+    )
+    if green_hsv >= 0.02:
+        return True
+    b = body[:, :, 0].astype(np.float32)
+    g = body[:, :, 1].astype(np.float32)
+    r = body[:, :, 2].astype(np.float32)
+    max_rb = np.maximum(r, b)
+    green_rel = float(
+        np.mean(
+            ((g - max_rb) >= 26.0)
+            & (g >= 110.0)
+            & (g > max_rb * 1.16)
+        )
+    )
+    return green_rel >= 0.02
 
 
 def detect_lobby_reward_red_dots(
@@ -936,9 +1217,7 @@ def find_claimable_weekly_slots(
         body = _safe_crop(image, (x0, by0, x1, by1))
         if hdr.size == 0 or body.size == 0:
             continue
-        b_hsv = cv2.cvtColor(body, cv2.COLOR_BGR2HSV)
-        green = float(np.mean((b_hsv[:, :, 0] >= 32) & (b_hsv[:, :, 0] <= 65) & (b_hsv[:, :, 1] >= 80) & (b_hsv[:, :, 2] >= 120)))
-        if green >= 0.02:
+        if _has_green_checkmark(body):
             continue
 
         if merit is not None:
@@ -1036,9 +1315,7 @@ def find_claimable_points_slots(
         body = _safe_crop(image, (x0, by0, x1, by1))
         if bar.size == 0 or body.size == 0:
             continue
-        b_hsv = cv2.cvtColor(body, cv2.COLOR_BGR2HSV)
-        green = float(np.mean((b_hsv[:, :, 0] >= 32) & (b_hsv[:, :, 0] <= 65) & (b_hsv[:, :, 1] >= 80) & (b_hsv[:, :, 2] >= 120)))
-        if green >= 0.02:
+        if _has_green_checkmark(body):
             continue
 
         if cur_level is not None and slot_levels is not None:

@@ -83,6 +83,13 @@ _HILBERT_DOOR_PRESETS: tuple[tuple[str, str], ...] = (
     ("combat_high", "战斗优先·高收益"),
     ("supply_fast", "补给与事件优先"),
 )
+_HILBERT_CARD_STRATEGIES: tuple[tuple[str, str], ...] = (
+    ("", "跟随旅馆页配置"),
+    ("smart_damage", "输出优先（伤害/暴击/破盾）"),
+    ("smart", "均衡智能（输出/生存综合）"),
+    ("smart_survival", "稳健生存（护盾/回复/减伤）"),
+    ("first", "极速固定选第 1 张"),
+)
 
 
 def _lbl(text: str, role: str = "sans", size: float = 9.2, color: str = T.IVORY, *, bold: bool = False) -> QLabel:
@@ -538,6 +545,14 @@ class PipelineItemRow(QFrame):
                 combo_door.setCurrentIndex(dridx)
             self._form_widgets["door_preset"] = combo_door
 
+            combo_card = _fit_combo(QComboBox(), min_chars=8)
+            for k, lbl in _HILBERT_CARD_STRATEGIES:
+                combo_card.addItem(lbl, k)
+            csidx = combo_card.findData(str(params.get("card_strategy", "")))
+            if csidx >= 0:
+                combo_card.setCurrentIndex(csidx)
+            self._form_widgets["card_strategy"] = combo_card
+
             lay.addWidget(_lbl("参数来源", "sans", 8.6, T.MIST), 0, 0)
             lay.addWidget(combo_mode, 0, 1, 1, 3)
             lay.addWidget(_lbl("爬塔模式", "sans", 8.6, T.MIST), 1, 0)
@@ -549,9 +564,11 @@ class PipelineItemRow(QFrame):
             lay.addWidget(_lbl("连刷轮数", "sans", 8.6, T.MIST), 2, 2)
             lay.addWidget(spin_rounds, 2, 3)
             lay.addWidget(_lbl("选门策略", "sans", 8.6, T.MIST), 3, 0)
-            lay.addWidget(combo_door, 3, 1, 1, 3)
+            lay.addWidget(combo_door, 3, 1)
+            lay.addWidget(_lbl("选卡策略", "sans", 8.6, T.MIST), 3, 2)
+            lay.addWidget(combo_card, 3, 3)
 
-            for w in (combo_mode, combo_play, combo_tier, combo_diff, combo_door):
+            for w in (combo_mode, combo_play, combo_tier, combo_diff, combo_door, combo_card):
                 w.currentIndexChanged.connect(self._emit_form_params)
             spin_rounds.valueChanged.connect(self._emit_form_params)
             self._sync_custom_enable_state(is_custom)
@@ -713,17 +730,18 @@ class PipelineItemRow(QFrame):
                 },
             )
         if self.task_id == "hilbert":
-            return normalize_item_params(
-                "hilbert",
-                {
-                    "mode": "custom",
-                    "play_mode": str(self._form_widgets["play_mode"].currentData()),  # type: ignore[attr-defined]
-                    "tier_name": str(self._form_widgets["tier_name"].currentData()),  # type: ignore[attr-defined]
-                    "difficulty": int(self._form_widgets["difficulty"].currentData()),  # type: ignore[attr-defined]
-                    "max_rounds": int(self._form_widgets["max_rounds"].value()),  # type: ignore[attr-defined]
-                    "door_preset": str(self._form_widgets["door_preset"].currentData()),  # type: ignore[attr-defined]
-                },
-            )
+            payload_h: dict[str, Any] = {
+                "mode": "custom",
+                "play_mode": str(self._form_widgets["play_mode"].currentData()),  # type: ignore[attr-defined]
+                "tier_name": str(self._form_widgets["tier_name"].currentData()),  # type: ignore[attr-defined]
+                "difficulty": int(self._form_widgets["difficulty"].currentData()),  # type: ignore[attr-defined]
+                "max_rounds": int(self._form_widgets["max_rounds"].value()),  # type: ignore[attr-defined]
+                "door_preset": str(self._form_widgets["door_preset"].currentData()),  # type: ignore[attr-defined]
+            }
+            cs_val = str(self._form_widgets["card_strategy"].currentData() or "")  # type: ignore[attr-defined]
+            if cs_val:
+                payload_h["card_strategy"] = cs_val
+            return normalize_item_params("hilbert", payload_h)
         if self.task_id == "redvine":
             return normalize_item_params(
                 "redvine",

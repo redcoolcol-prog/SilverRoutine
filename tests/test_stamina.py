@@ -1644,3 +1644,119 @@ def test_claim_reward_retries_swallowed_confirm_click_before_result_timeout():
     assert cont is False and spent == 30 and remain == 0
     assert inp.confirm_clicks == 2
     assert ocr.stage == "exited"
+
+
+def test_find_reward_glow_rejects_night_cold_wall_hat_and_warm_lantern():
+    """实机回归（行装整顿「滚石的炮火 / 生命伪像」夜场）：冷光白墙、角色蓝灰帽子与暖黄提灯不得误检为奖励光团。"""
+    import cv2
+    from svhp.tasks.stamina import find_reward_glow
+
+    # 1) 夜晚暗场景（bg_v≈56）+ 贴 ROI 顶边/左边的冷光蓝灰建筑墙面（H≈120, S≈46, V≈133）
+    night_wall = np.full((1080, 1920, 3), (56, 52, 48), dtype=np.uint8)
+    cv2.rectangle(night_wall, (120, 100), (420, 340), (133, 109, 109), -1)
+    assert find_reward_glow(night_wall) is None
+
+    # 2) 即使整块冷光墙面完整落入 ROI 中部，规整矩形墙面（extent≈1.0）也必须被拒
+    mid_wall = np.full((1080, 1920, 3), (52, 48, 46), dtype=np.uint8)
+    cv2.rectangle(mid_wall, (700, 360), (920, 460), (133, 109, 109), -1)
+    assert find_reward_glow(mid_wall) is None
+
+    # 3) 角色自身蓝灰贝雷帽高光（H≈114, 近正方形 + 低填充弯条）与衣袖不得误检
+    char_hat = np.full((1080, 1920, 3), (52, 48, 46), dtype=np.uint8)
+    cv2.ellipse(char_hat, (360, 310), (45, 40), 0, 180, 320, (140, 118, 108), 14)
+    assert find_reward_glow(char_hat) is None
+
+    # 4) 暖黄提灯摆在蓝紫暗背景前（有极亮白核但紧邻暖黄灯晕）必须被主分支拒绝
+    warm_lantern = np.full((1080, 1920, 3), (140, 80, 95), dtype=np.uint8)
+    cv2.ellipse(warm_lantern, (960, 460), (62, 46), 0, 0, 360, (60, 190, 245), -1)
+    cv2.ellipse(warm_lantern, (960, 460), (22, 16), 0, 0, 360, (255, 255, 255), -1)
+    assert find_reward_glow(warm_lantern) is None
+
+    # 5) 真正的暗场蓝紫无限环（重案回顾炉心）仅在 allow_dark=True 时命中，allow_dark=False 返回 None
+    dark_arena = np.full((1080, 1920, 3), (30, 36, 52), dtype=np.uint8)
+    cv2.ellipse(dark_arena, (510, 345), (95, 42), 0, 0, 360, (125, 108, 114), -1)
+    assert find_reward_glow(dark_arena, allow_dark=False) is None
+    hit = find_reward_glow(dark_arena, allow_dark=True)
+    assert hit is not None and abs(hit[1] - 510) <= 25 and abs(hit[2] - 345) <= 25
+
+
+def test_walk_to_reward_prefers_high_confidence_scan_before_dark_fallback():
+    """实机回归：首圈扫描仅采信高置信度目标（OCR/亮白核蓝紫光团），整圈无果后再自动开启暗场低亮度兜底。"""
+    import cv2
+
+    dark_arena = np.full((1080, 1920, 3), (30, 36, 52), dtype=np.uint8)
+    cv2.ellipse(dark_arena, (960, 380), (95, 42), 0, 0, 360, (125, 108, 114), -1)
+    sim = {"turns": 0, "near": False}
+
+    class _DarkOnlySource:
+        def grab(self) -> CapturedFrame:
+            img = np.zeros((1080, 1920, 3), dtype=np.uint8) if sim["near"] else dark_arena
+            return CapturedFrame(img, img, CanvasTransform((0, 0), (1920, 1080)), "fake")
+
+    class _Ocr:
+        def read(self, _img, *, roi=None):
+            if sim["near"] and roi == ROI_INTERACT:
+                return [_box("领取奖励", 1102, 564)]
+            return []
+
+    class _Inp(DryRunInput):
+        def move_rel(self, dx: int, dy: int = 0) -> None:
+            super().move_rel(dx, dy)
+            if dx > 0:
+                sim["turns"] += 1
+
+        def key_down(self, key: str) -> None:
+            super().key_down(key)
+            if key.upper() == "W":
+                # 必须先完成首圈扫描确认无高置信度目标后，才切入暗场兜底迈步
+                assert sim["turns"] >= 8
+                sim["near"] = True
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DarkOnlySource(), ocr=_Ocr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    assert _walk_to_reward_and_open(ctx, timeout_s=30.0) == "opened"
+    assert any(a["kind"] == "press" and a["key"] == "F" for a in inp.actions)
+
+
+def test_walk_to_reward_breaks_away_from_close_false_glow_even_when_growing():
+    """实机回归：走近近景反光墙面/灯具等伪目标（面积一路增大至 4m 贴脸）始终无交互时，应快速熔断右转重扫。"""
+    sim = {"step": 0, "turned_away": False, "near": False}
+    # 模拟面积从 9m(5855) -> 10691 -> 4m(12300) -> 4m(13745) 持续放大（绕过面积停滞检查）
+    radii = [(65, 28), (88, 38), (94, 41), (100, 43)]
+    rng = np.random.default_rng(19)
+
+    class _GrowingFakeSource:
+        def grab(self) -> CapturedFrame:
+            if sim["near"]:
+                img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            else:
+                rx, ry = radii[min(sim["step"], len(radii) - 1)]
+                img = _synth_reward_glow_frame(960, 400, rx=rx, ry=ry)
+                img[660:900, 350:1550] = rng.integers(20, 90, size=(240, 1200, 3), dtype=np.uint8)
+            return CapturedFrame(img, img, CanvasTransform((0, 0), (1920, 1080)), "fake")
+
+    class _Ocr:
+        def read(self, _img, *, roi=None):
+            if sim["near"] and roi == ROI_INTERACT:
+                return [_box("领取奖励", 1102, 564)]
+            return []
+
+    class _Inp(DryRunInput):
+        def key_down(self, key: str) -> None:
+            super().key_down(key)
+            if key.upper() == "W":
+                sim["step"] += 1
+
+        def move_rel(self, dx: int, dy: int = 0) -> None:
+            super().move_rel(dx, dy)
+            if dx > 0:
+                sim["turned_away"] = True
+                sim["near"] = True
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_GrowingFakeSource(), ocr=_Ocr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    assert _walk_to_reward_and_open(ctx, timeout_s=25.0) == "opened"
+    assert sim["turned_away"] is True
+    assert sim["step"] <= 4

@@ -229,7 +229,7 @@ def normalize_item_params(task_id: str, raw: object) -> dict[str, Any]:
         door_preset = str(raw.get("door_preset") or "combat_steady").strip()
         if door_preset not in ("combat_steady", "combat_high", "supply_fast"):
             door_preset = "combat_steady"
-        return {
+        out_h: dict[str, Any] = {
             "mode": "custom",
             "play_mode": play_mode,
             "tier_name": tier_name,
@@ -237,6 +237,13 @@ def normalize_item_params(task_id: str, raw: object) -> dict[str, Any]:
             "max_rounds": max_rounds,
             "door_preset": door_preset,
         }
+        if "card_strategy" in raw and raw.get("card_strategy") is not None:
+            cs = str(raw.get("card_strategy") or "").strip()
+            if cs in ("smart_damage", "smart", "smart_survival", "first"):
+                out_h["card_strategy"] = cs
+        if "ensure_simplified_combat" in raw and raw.get("ensure_simplified_combat") is not None:
+            out_h["ensure_simplified_combat"] = bool(raw.get("ensure_simplified_combat"))
+        return out_h
 
     if tid == "redvine":
         if str(raw.get("mode") or "saved").strip() != "custom":
@@ -486,7 +493,15 @@ def format_item_summary(
             diff = int(params.get("difficulty", 0))
             diff_txt = f"难度 {diff}" if diff > 0 else "自动最高难度"
             rounds = int(params.get("max_rounds", 1))
-            return f"独立指定：{pm} · {diff_txt} · {rounds} 轮"
+            cs_map = {
+                "smart_damage": "输出选卡",
+                "smart": "均衡选卡",
+                "smart_survival": "生存选卡",
+                "first": "极速首卡",
+            }
+            cs_key = str(params.get("card_strategy") or "")
+            cs_txt = f" · {cs_map[cs_key]}" if cs_key in cs_map else ""
+            return f"独立指定：{pm} · {diff_txt} · {rounds} 轮{cs_txt}"
         return "跟随「城中玩法 → 希尔伯特旅馆」配置 · 大世界自动寻路"
 
     if tid == "redvine":
@@ -590,6 +605,8 @@ def _run_hilbert_node(ctx: BotContext, params: dict[str, Any], *, data_dir: Path
             difficulty=int(params.get("difficulty", base_cfg.difficulty)),
             max_rounds=int(params.get("max_rounds", base_cfg.max_rounds)),
             door_preset=str(params.get("door_preset", base_cfg.door_preset)),
+            card_strategy=str(params.get("card_strategy", base_cfg.card_strategy)),
+            ensure_simplified_combat=bool(params.get("ensure_simplified_combat", base_cfg.ensure_simplified_combat)),
         )
     else:
         cfg = replace(base_cfg, start_mode="navigate")
