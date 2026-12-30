@@ -449,14 +449,14 @@ def _recognize_rank_rec_only(ocr: OcrEngine, corner_bgr: np.ndarray) -> tuple[in
 
 def _crop_top_left_corner(card_bgr: np.ndarray) -> np.ndarray:
     h, w = card_bgr.shape[:2]
-    # 牌面本身物理尺寸恒定（高宽比 ~1.56）；当手牌 >=9 张叠瓦重叠时可见宽 w 会缩小，
-    # 但左上角点数物理宽度依然固定（约完整牌宽的 36%），因此按推算完整宽来裁以防把 '10'/宽字母截断。
-    eff_h = min(h, 180)
+    # 牌面未选中高 ~173px，选中弹起时会等比放大至 ~199px（高宽比 ~1.56）；
+    # 必须按真实牌高 eff_h（最大 230px）推算放大后的完整宽与角标区，避免截断放大弹起牌的「10/J/8」角标！
+    eff_h = min(h, 230)
     full_w = max(w, int(round(eff_h * 0.64)))
     x0 = max(0, int(round(w * 0.01)))
-    x1 = min(w, max(2, int(round(full_w * 0.36))))
+    x1 = min(w, max(2, int(round(full_w * 0.38))))
     y0 = max(0, int(round(eff_h * 0.01)))
-    y1 = min(h, max(2, int(round(eff_h * 0.22))))
+    y1 = min(h, max(2, int(round(eff_h * 0.24))))
     return card_bgr[y0:y1, x0:x1]
 
 
@@ -487,10 +487,11 @@ def recognize_rank(
     tl_rank, tl_conf = _recognize_rank_rec_only(ocr, _crop_top_left_corner(card_bgr))
     if tl_rank is not None and tl_conf >= 0.80:
         return tl_rank, tl_conf
-    # 多牌叠瓦（>=9 张）时前 N-1 张右下角会被右侧相邻牌遮挡，仅对完整露出的牌启用右下角 180° 交叉校验
+    # 多牌叠瓦（>=9 张）或选中弹起放大（高 ~199px 而槽宽 111px）时，前 N-1 张右下角会被右侧相邻牌遮挡半边
+    # （例如「10」的 1 被挡只剩 0 极易被右下角 OCR 错认成 Q！），仅对高宽比完整露出的牌启用右下角 180° 交叉校验
     ch, cw = card_bgr.shape[:2]
-    eff_h = min(ch, 180)
-    right_edge_exposed = cw >= int(round(eff_h * 0.56))
+    eff_h = min(ch, 230)
+    right_edge_exposed = cw >= int(round(eff_h * 0.60))
     br_rank: int | None = None
     br_conf = 0.0
     if right_edge_exposed:
@@ -820,6 +821,16 @@ def _segment_white_cards(
                     continue
                 run = s_run
         sy0, sy1 = run
+        # 用未经 MORPH_CLOSE 竖向闭运算膨胀的原始 white_mask 收紧顶边与底边，
+        # 彻底剥离弹起牌紧贴 hand_area 上缘时闭运算混入的 ~5px 暗背景黑条（防左上角点数漏识）
+        raw_sub = white_mask[sy0:sy1, ix0:ix1]
+        if raw_sub.size > 0:
+            raw_ys = np.where(np.mean(raw_sub > 0, axis=1) >= 0.35)[0]
+            if raw_ys.size >= min_h:
+                t_sy0 = sy0 + int(raw_ys[0])
+                t_sy1 = sy0 + int(raw_ys[-1]) + 1
+                if t_sy1 - t_sy0 >= min_h:
+                    sy0, sy1 = t_sy0, t_sy1
         rects.append((sx0, sy0, sx1, sy1))
     rects.sort(key=lambda r: r[0])
     return rects

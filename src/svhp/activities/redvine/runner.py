@@ -2367,6 +2367,18 @@ def run_redvine(
                 rank_matcher=rank_matcher,
                 expected_count=expected_cnt,
             )
+            # 选牌核验失败重试兜底：若上一轮有残留弹起牌，先点一次「重置」落平手牌再重认并决策，
+            # 绝不拿半弹起残帧重算触发“改口推荐 -> 重置 -> 反复点击”循环！
+            if (
+                not one_shot
+                and not ctx.dry_run
+                and select_verify_retries > 0
+                and "reset" in page_res.buttons
+                and any(hc.selected for hc in hand_cards)
+            ):
+                log.info("[红藤] 选牌重试前检测到残留弹起牌，先点击「重置」落平全部手牌再重新识别")
+                ctx.click_match(page_res.buttons["reset"], frame, cooldown_s=0.45)
+                continue
             # 实机发牌动画缓冲保护：
             # 刚弃牌/出牌后新牌从牌库飞入需要 ~1.5~2.2s 落定；一旦缺少任意 1 张手牌（或漏读 N/M 且识别 <5 张）
             # 绝不急着拿半成品手牌（尤其是弃牌刚归 0 时）强行出牌，最多等待 4 帧让手牌完整落稳。

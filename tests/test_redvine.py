@@ -4597,6 +4597,39 @@ def test_shingled_10cards_selection_verify_ignores_right_neighbor_bleed(monkeypa
     assert len(click_events) == 4
 
 
+def test_raised_enlarged_card_disables_occluded_br_and_tightens_top_edge(monkeypatch):
+    """还原弹起放大牌 ✿10 误识为 ✿Q：选中放大至 111x199 时禁用被右牌遮挡的右下角 br 校验，且收紧顶边剥离闭运算黑条。"""
+    from svhp.activities.redvine import vision as rv_vis
+
+    # 1) 构造 111x199 弹起放大卡片：左上角识别为 10(0.72)，若误走右下角会返回被遮挡残缺的 Q(0.99)
+    enlarged_card = np.full((199, 111, 3), 245, dtype=np.uint8)
+    calls: list[tuple[int, int]] = []
+
+    def _fake_rec(_ocr, patch):
+        calls.append(patch.shape[:2])
+        if len(calls) == 1:
+            return 10, 0.72
+        return 12, 0.99  # 如果错误触发了右下角校验就会把 10 篡改成 Q
+
+    monkeypatch.setattr(rv_vis, "_recognize_rank_rec_only", _fake_rec)
+    rk, conf = rv_vis.recognize_rank(enlarged_card, ocr=object())
+    assert rk == 10 and conf == pytest.approx(0.72)
+    assert len(calls) == 1, "弹起放大且槽宽不足完整高宽比时绝不能走右下角交叉校验！"
+
+    # 2) 验证 _segment_white_cards 收紧顶边：当弹起牌紧贴 hand_area 顶缘 y=5 时，不被 MORPH_CLOSE 膨胀成 y=0
+    canvas = np.zeros((262, 1076, 3), dtype=np.uint8)
+    for i in range(8):
+        x0 = 104 + i * 111
+        y0 = 5 if 1 <= i <= 5 else 72
+        y1 = 204 if 1 <= i <= 5 else 245
+        canvas[y0:y1, x0 : x0 + 110] = 248
+    rects = rv_vis._segment_white_cards(canvas, expected_count=8)
+    assert len(rects) == 8
+    for i in range(1, 6):
+        assert rects[i][1] >= 4, f"弹起牌 slot {i+1} 顶边不应被闭运算拉回 y=0 混入上方黑边，实际 ly0={rects[i][1]}"
+
+
+
 
 
 
