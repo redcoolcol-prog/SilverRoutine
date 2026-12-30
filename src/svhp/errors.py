@@ -251,7 +251,11 @@ def classify_error(
 
     low = raw_text.lower()
     task_low = str(task_id or "").strip().lower()
+    if task_low.startswith("pipeline_"):
+        task_low = task_low[len("pipeline_") :]
     step_low = str(step_id or "").strip().lower()
+    if step_low.startswith("pipeline_"):
+        step_low = step_low[len("pipeline_") :]
 
     # 2. 精确关键词优先归类（跨模块通用故障）
     if any(w in raw_text for w in ("急停", "主动取消", "已请求停止")):
@@ -281,7 +285,13 @@ def classify_error(
     if any(w in raw_text for w in ("抓帧", "wgc", "windows_capture", "printwindow", "截屏")):
         return ERROR_CATALOG["SR-3001"]
 
-    # 3. 业务模块细化关键词
+    # 3. 业务模块细化关键词（明确指向希尔伯特旅馆/独立城中玩法时优先于「精力/领奖」等通用词）
+    if (
+        task_low == "hilbert"
+        or step_low == "hilbert"
+        or any(w in raw_text for w in ("希尔伯特", "旅馆", "礼宾卡", "催化剂", "退房离店"))
+    ):
+        return ERROR_CATALOG["SR-5005"]
     if any(w in raw_text for w in ("0:00", "深夜", "时间流逝", "调整时间", "游戏时间")):
         return ERROR_CATALOG["SR-4003"]
     if any(w in raw_text for w in ("Esc 菜单", "大世界主界面或 Esc", "无法打开菜单", "导航")):
@@ -302,8 +312,6 @@ def classify_error(
         return ERROR_CATALOG["SR-5003"]
     if any(w in raw_text for w in ("进度文件", "导入进度", "导出进度")):
         return ERROR_CATALOG["SR-5004"]
-    if any(w in raw_text for w in ("希尔伯特", "旅馆", "礼宾卡", "催化剂", "退房离店")):
-        return ERROR_CATALOG["SR-5005"]
 
     # 4. 上下文兜底（step_id / task_id）
     ctx_key = step_low or task_low

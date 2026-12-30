@@ -142,6 +142,12 @@ def test_normalize_item_params_and_summary_formatting():
     assert "多本排班" in summary_global and "狼王的狩猎×2" in summary_global
 
     assert normalize_item_params("hilbert", {"mode": "saved"}) == {}
+    p_hb_legacy = normalize_item_params("hilbert", {"mode": "custom", "play_mode": "full_run", "difficulty": 2, "max_rounds": 3})
+    assert p_hb_legacy["difficulty"] == 2 and "card_strategy" not in p_hb_legacy
+    p_hb_new = normalize_item_params("hilbert", {"mode": "custom", "card_strategy": "smart_survival", "ensure_simplified_combat": False})
+    assert p_hb_new["card_strategy"] == "smart_survival"
+    assert p_hb_new["ensure_simplified_combat"] is False
+    assert "生存选卡" in format_item_summary(PipelineItem("h_new", "hilbert", True, p_hb_new))
     assert normalize_item_params("estate", {"mode": "custom"}) == {}
 
 
@@ -285,8 +291,20 @@ def test_run_pipeline_executes_mixed_daily_and_activities_with_overrides(tmp_pat
 
 
 def test_run_pipeline_retry_and_hard_stop_boundaries(tmp_path: Path, monkeypatch):
-    """验证偶发超时可复位重试一次；F8 急停与买体力硬拦截绝不重试。"""
+    """验证偶发超时可复位重试一次；F8 急停与买体力硬拦截绝不重试，且诊断快照隔离到 tmp_path 并正确归类 SR-5005。"""
+    import json
+    import svhp.diagnostics as diag_mod
     import svhp.pipeline as pl
+
+    diag_dir = tmp_path / "diagnostics"
+    orig_save_snap = diag_mod.save_failure_snapshot
+    monkeypatch.setattr(
+        pl,
+        "save_failure_snapshot",
+        lambda task_id, exc, frame, **kw: orig_save_snap(
+            task_id, exc, frame, diagnostics_dir=diag_dir, **kw
+        ),
+    )
 
     attempts = {"coffee": 0, "hilbert": 0}
     monkeypatch.setattr(pl, "_safe_return_to_hud", lambda ctx, max_esc=8: None)
@@ -308,7 +326,7 @@ def test_run_pipeline_retry_and_hard_stop_boundaries(tmp_path: Path, monkeypatch
     assert attempts["coffee"] == 2
     assert "重试后成功" in res
 
-    # 安全红线（补充精力硬拦截）绝不重试
+    # 安全红线（补充精力硬拦截）绝不重试，且在 pipeline_hilbert 下正确归类为 SR-5005（不得误归 SR-4002）
     def _refill_hilbert(ctx, params, data_dir):
         attempts["hilbert"] += 1
         raise RuntimeError("检测到补充精力/购买提示，已硬拦截并安全停止")
@@ -322,6 +340,12 @@ def test_run_pipeline_retry_and_hard_stop_boundaries(tmp_path: Path, monkeypatch
             data_dir=tmp_path,
         )
     assert attempts["hilbert"] == 1
+
+    snaps = sorted(p for p in diag_dir.iterdir() if p.is_dir())
+    assert len(snaps) == 1
+    report = json.loads((snaps[0] / "report.json").read_text(encoding="utf-8"))
+    assert report["task"] == "pipeline_hilbert"
+    assert report["error_code"] == "SR-5005"
 
     # F8 急停绝不重试
     attempts["coffee"] = 0

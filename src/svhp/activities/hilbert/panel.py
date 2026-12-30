@@ -135,7 +135,7 @@ class HilbertPanel(QWidget):
         form.addRow(_make_label("选门优先级", 9.2), self.cmb_door_preset)
 
         self.cmb_card_strategy = QComboBox()
-        self.cmb_card_strategy.setMaximumWidth(420)
+        self.cmb_card_strategy.setMaximumWidth(480)
         for key, label in CARD_STRATEGY_OPTIONS:
             self.cmb_card_strategy.addItem(label, key)
         self.cmb_card_strategy.setCurrentIndex(max(0, self.cmb_card_strategy.findData(cfg.card_strategy)))
@@ -163,6 +163,10 @@ class HilbertPanel(QWidget):
         self.chk_auto_defend = QCheckBox("战斗中自动响应子弹时间（红光 Shift 闪避 / 黄光右键化解）")
         self.chk_auto_defend.setChecked(cfg.auto_defend)
         form.addRow(_make_label("战斗应对", 9.2), self.chk_auto_defend)
+
+        self.chk_ensure_simplified = QCheckBox("大世界/菜单起步时自动核验开启游戏内「简化战斗」设置（每轮最多检一次）")
+        self.chk_ensure_simplified.setChecked(cfg.ensure_simplified_combat)
+        form.addRow(_make_label("简化护航", 9.2), self.chk_ensure_simplified)
 
         cl.addLayout(form)
 
@@ -201,7 +205,13 @@ class HilbertPanel(QWidget):
         ):
             combo.currentIndexChanged.connect(lambda _i: self.save_config())
         self.spn_rounds.valueChanged.connect(lambda _v: self.save_config())
-        for chk in (self.chk_supply_heal, self.chk_supply_buy, self.chk_auto_claim, self.chk_auto_defend):
+        for chk in (
+            self.chk_supply_heal,
+            self.chk_supply_buy,
+            self.chk_auto_claim,
+            self.chk_auto_defend,
+            self.chk_ensure_simplified,
+        ):
             chk.toggled.connect(lambda _c: self.save_config())
 
         self._sync_buttons()
@@ -220,6 +230,7 @@ class HilbertPanel(QWidget):
             incentive_mode=str(self.cmb_incentive.currentData() or "skip"),
             auto_claim_rewards=bool(self.chk_auto_claim.isChecked()),
             auto_defend=bool(self.chk_auto_defend.isChecked()),
+            ensure_simplified_combat=bool(self.chk_ensure_simplified.isChecked()),
         )
 
     def save_config(self) -> HilbertConfig:

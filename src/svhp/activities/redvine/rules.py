@@ -339,9 +339,9 @@ class InformantEffect:
             return False
         if self.face_only and not card.is_face:
             return False
-        if self.parity == "odd" and (card.rank % 2 == 0 or card.rank == 14):
+        if self.parity == "odd" and card.rank not in (3, 5, 7, 9, 14):
             return False
-        if self.parity == "even" and (card.rank % 2 != 0 or card.rank >= 11):
+        if self.parity == "even" and card.rank not in (2, 4, 6, 8, 10):
             return False
         return True
 
@@ -679,46 +679,65 @@ def score_hand(
     *,
     informants: Sequence[InformantEffect] | None = None,
 ) -> ScoreBreakdown:
-    """按「传闻 × 可信度」计算精确保底得分。"""
+    """按「传闻 × 可信度」计算精确保底得分。
+
+    严格还原游戏结算顺序（类 Balatro 两阶段结算）：
+    1. **计分牌阶段**：按基础可信度依次结算每张计分牌的传闻、单牌加成/乘算与 ``per_card`` 知情者
+       （例如「加冕」每张计分 K/Q ×2 可信度是在此阶段乘算，绝不把后续知情者阶段的 +可信度提前乘进去）；
+    2. **知情者整手阶段**：依次结算 ``hand`` 级知情者的传闻/可信度加算，最后乘以 ``hand`` 级独立乘算。
+    """
     ev = classify_hand(cards)
     st = state or TableState()
     base_rumor, base_cred = st.hand_base(ev.hand_type)
 
-    card_rumor = 0
-    card_cred = 0.0
-    mult_factor = 1.0
-    for c in ev.scoring_cards:
-        card_rumor += c.chip_value
-        card_cred += float(c.bonus_mult)
-        if c.mult_factor > 0:
-            mult_factor *= float(c.mult_factor)
-
     inf_list = informants if informants is not None else st.informants
+    active_infs = [
+        eff
+        for eff in inf_list
+        if not eff.conditional_uncertain and eff.matches_hand(ev.hand_type, cards)
+    ]
+    per_card_infs = [eff for eff in active_infs if eff.trigger_scope == "per_card"]
+    hand_infs = [eff for eff in active_infs if eff.trigger_scope != "per_card"]
+
+    # 阶段 1：计分牌结算（单牌传闻/加成/乘算 + per_card 知情者按当前可信度即时乘算）
+    card_rumor = 0
     inf_rumor = 0
     inf_cred = 0.0
-    for eff in inf_list:
-        if eff.conditional_uncertain:
-            continue
-        if not eff.matches_hand(ev.hand_type, cards):
-            continue
-        if eff.trigger_scope == "per_card":
-            for c in ev.scoring_cards:
-                if eff.matches_card(c):
-                    inf_rumor += eff.add_rumor
+    mult_factor = 1.0
+    running_cred = float(base_cred)
+    for c in ev.scoring_cards:
+        card_rumor += c.chip_value
+        if c.bonus_mult:
+            running_cred += float(c.bonus_mult)
+        if c.mult_factor > 0 and c.mult_factor != 1.0:
+            running_cred *= float(c.mult_factor)
+            mult_factor *= float(c.mult_factor)
+        for eff in per_card_infs:
+            if eff.matches_card(c):
+                inf_rumor += eff.add_rumor
+                if eff.add_cred:
                     inf_cred += eff.add_cred
-                    if eff.mult_cred > 0:
-                        mult_factor *= eff.mult_cred
-        else:
-            if eff.required_suit or eff.required_ranks or eff.face_only or eff.parity:
-                if not any(eff.matches_card(c) for c in ev.scoring_cards):
-                    continue
-            inf_rumor += eff.add_rumor
+                    running_cred += eff.add_cred
+                if eff.mult_cred > 0 and eff.mult_cred != 1.0:
+                    running_cred *= eff.mult_cred
+                    mult_factor *= eff.mult_cred
+
+    # 阶段 2：知情者整手结算（先加算后独立乘算）
+    hand_mult = 1.0
+    for eff in hand_infs:
+        if eff.required_suit or eff.required_ranks or eff.face_only or eff.parity:
+            if not any(eff.matches_card(c) for c in ev.scoring_cards):
+                continue
+        inf_rumor += eff.add_rumor
+        if eff.add_cred:
             inf_cred += eff.add_cred
-            if eff.mult_cred > 0:
-                mult_factor *= eff.mult_cred
+            running_cred += eff.add_cred
+        if eff.mult_cred > 0 and eff.mult_cred != 1.0:
+            hand_mult *= eff.mult_cred
+            mult_factor *= eff.mult_cred
 
     total_rumor = max(0, int(base_rumor) + int(card_rumor) + int(inf_rumor))
-    total_cred = max(1.0, float(base_cred) + float(card_cred) + float(inf_cred)) * float(mult_factor)
+    total_cred = max(1.0, running_cred) * float(hand_mult)
     raw_score = float(total_rumor) * float(total_cred)
     # 若存在实机出牌得分自校准系数（优先按该牌型实测校准，其次全局校准），应用校准以贴合真实对局输出
     cal_scale = float(st.score_scale_by_hand.get(ev.hand_type, st.global_score_scale))
@@ -760,12 +779,14 @@ class ScoreCalibrator:
     def __init__(self) -> None:
         self.hand_scales: dict[str, float] = {}
         self.hand_real_samples: dict[str, list[int]] = {}
+        self.recent_real_scores: list[int] = []
         self.global_scale: float = 1.0
         self._sample_count: int = 0
 
     def reset(self) -> None:
         self.hand_scales.clear()
         self.hand_real_samples.clear()
+        self.recent_real_scores.clear()
         self.global_scale = 1.0
         self._sample_count = 0
 
@@ -779,7 +800,8 @@ class ScoreCalibrator:
         """记录一次实机出牌的理论原分与真实增量，返回该牌型最新校准系数。"""
         if predicted_raw <= 0 or actual_delta <= 0:
             return None
-        ratio = max(0.08, min(20.0, float(actual_delta) / float(predicted_raw)))
+        # 单牌型校准比值夹紧至 [0.08, 6.0]，避免单张强化牌/局部爆发把弱牌型吹到 10x+ 引发倒挂与假斩杀
+        ratio = max(0.08, min(6.0, float(actual_delta) / float(predicted_raw)))
         prev = self.hand_scales.get(hand_type)
         # 指数滑动更新：对骤降（如虚高 7 倍）或骤升（如刚买了 ×3 乘算卡）快速收敛
         updated = ratio if prev is None else (prev * 0.35 + ratio * 0.65)
@@ -788,6 +810,9 @@ class ScoreCalibrator:
         samples.append(int(actual_delta))
         if len(samples) > 8:
             del samples[:-8]
+        self.recent_real_scores.append(int(actual_delta))
+        if len(self.recent_real_scores) > 8:
+            del self.recent_real_scores[:-8]
         self._sample_count += 1
 
         # 全局系数防单牌型外溢：
@@ -805,8 +830,31 @@ class ScoreCalibrator:
         return self.hand_scales[hand_type]
 
     def apply_to_state(self, state: TableState) -> None:
-        state.score_scale_by_hand = dict(self.hand_scales)
+        scales = dict(self.hand_scales)
+        # 防低阶牌型倒挂高阶超集牌型：若成对实测显著高于理论（说明存在通用/人物/强化加成），
+        # 两对/三条/葫芦/四条等包含对子的超集牌型若无更高值，自动保底继承 0.90x 防止「成对算2万 > 两对算3千」倒挂！
+        pair_sc = float(scales.get("one_pair", 0.0) or 0.0)
+        if pair_sc > 1.25:
+            floor_sc = round(min(6.0, pair_sc * 0.90), 4)
+            for sup in ("two_pair", "three_of_a_kind", "full_house", "four_of_a_kind", "five_of_a_kind"):
+                if float(scales.get(sup, 0.0) or 0.0) < floor_sc:
+                    scales[sup] = floor_sc
+        for sub in ("two_pair", "three_of_a_kind"):
+            sub_sc = float(scales.get(sub, 0.0) or 0.0)
+            if sub_sc > 1.25:
+                fh_floor = round(min(6.0, sub_sc * 0.90), 4)
+                if float(scales.get("full_house", 0.0) or 0.0) < fh_floor:
+                    scales["full_house"] = fh_floor
+        state.score_scale_by_hand = scales
         state.global_score_scale = float(self.global_scale)
+
+    def typical_observed_play_score(self) -> int:
+        """返回近期实测出牌得分的稳健常态值（中位数），防止单手强化爆发把战力估算虚抬导致漏触发危急刷新。"""
+        if self.recent_real_scores:
+            vals = sorted(self.recent_real_scores)
+            mid = len(vals) // 2
+            return int(vals[mid]) if len(vals) % 2 == 1 else int(round((vals[mid - 1] + vals[mid]) / 2.0))
+        return self.max_observed_play_score()
 
     def summary_text(self) -> str:
         if not self.hand_real_samples:
@@ -1166,25 +1214,66 @@ def parse_drink_upgrade(name: str, text: str) -> tuple[str | None, int, float]:
     return htype, eff.add_rumor, eff.add_cred
 
 
+_WAX_EXACT_NAMES: frozenset[str] = frozenset(
+    {
+        "熄迹", "赋权", "献礼", "取悦", "升格", "威慑", "生息", "趋光",
+        "振翅", "炼金", "衰变", "嬗变", "机遇", "溢流", "矫饰", "裂变",
+    }
+)
+
+
 def classify_shop_offer_kind(name: str, text: str) -> str:
-    """根据商品名称与描述文字粗分品类：知情者 / 饮品(拉格汽水) / 火漆印章。"""
-    combo = f"{name} {text}"
+    """根据商品名称与描述文字精准区分品类：知情者 / 饮品(拉格汽水) / 火漆印章。
+
+    关键防误判原则：高阶知情者（如「刺客」「互斥集」「镜中之冠」「加冕」）常附带
+    「恐惧：+60传闻」「愉悦：×1.5可信度」「狡猾：+10可信度」「宿命」「摧毁相邻知情者」等附魔或效果词条，
+    绝不能因命中这些附魔关键词就误判为火漆印章（wax）导致满槽绕过拦截去盲买！
+    """
+    clean_name = str(name or "").strip()
+    clean_text = str(text or "").strip()
+    combo = f"{clean_name} {clean_text}"
+
+    # 1) 饮品（拉格汽水/特调升级牌型）
     if any(kw in combo for kw in ("拉格", "汽水", "饮品", "鸡尾酒", "咖啡", "红茶", "特调")):
         if any(kw in combo for kw, _ in _HAND_KEYWORDS) or any(tok in combo for tok in ("等级", "提升", "升级", "传闻")):
             return "drink"
-    if any(
-        kw in combo
-        for kw in (
-            "火漆", "印章", "选定传闻", "选定牌", "转换为", "线索数量加倍", "线索加倍",
-            "重啸", "劫夺", "形变", "献身", "蛰伏", "挟持", "契机", "恐惧", "狡猾", "愉悦", "取悦",
-            "炼金", "衰变", "摧毁", "复制1张", "复制一张",
-        )
-    ):
-        if not any(tok in combo for tok in ("回合开始", "牌组中", "这名知情者", "每使用", "每摧毁", "每打出", "每成功", "每向", "计分时")):
-            return "wax"
     if any(kw in combo for kw in ("等级", "提升", "升级")) and any(kw in combo for kw, _ in _HAND_KEYWORDS):
-        if not any(tok in combo for tok in ("概率", "每打出", "这名知情者", "等级总和")):
+        if not any(tok in combo for tok in ("概率", "每打出", "这名知情者", "等级总和", "宿命")):
             return "drink"
-    if any(kw in combo for kw in ("知情者", "传闻", "可信度", "倍率", "×", "触发", "回合", "出牌", "弃牌", "线索", "花色", "牌组", "+")):
+
+    # 2) 强知情者主体信号（绝不会出现在火漆说明中，防止带附魔/摧毁词条的知情者被错判成火漆）
+    has_strong_informant_cue = (
+        clean_name.endswith("之冠")
+        or any(
+            tok in combo
+            for tok in (
+                "这名知情者", "知情者", "宿命", "无法卖出",
+                "回合开始", "回合结束", "牌组中", "打出的传闻", "打出包含",
+                "剩余出牌", "剩余弃牌", "每次打出", "每回合",
+                "每使用", "每摧毁", "每打出", "每弃", "每成功", "每向",
+                "当前可信度", "当前传闻", "相邻", "左侧", "右侧",
+            )
+        )
+    )
+
+    # 3) 火漆印章（一次性消耗品：必须含明确选牌施法/改花色/线索翻倍/火漆名，绝不凭附魔词「恐惧/愉悦/狡猾」误判）
+    if not has_strong_informant_cue:
+        has_wax_action = any(
+            kw in combo
+            for kw in (
+                "火漆", "印章", "选定传闻", "选定牌", "选中的牌",
+                "转换为", "线索数量加倍", "线索加倍", "线索翻倍",
+                "赋予", "添加", "将最多", "选择最多", "摧毁最多",
+                "复制1张", "复制一张", "为1张", "为2张", "为3张",
+            )
+        )
+        if has_wax_action or clean_name in _WAX_EXACT_NAMES:
+            return "wax"
+
+    # 4) 知情者（含常规增益、附魔、成长、规则破壁与摧毁/复制类知情者）
+    if has_strong_informant_cue or any(
+        kw in combo
+        for kw in ("知情者", "传闻", "可信度", "倍率", "×", "x", "触发", "回合", "出牌", "弃牌", "线索", "花色", "牌组", "+", "摧毁", "复制")
+    ):
         return "informant"
     return "unknown"

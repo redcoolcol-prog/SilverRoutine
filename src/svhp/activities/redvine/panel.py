@@ -59,7 +59,9 @@ class RedvinePanel(QWidget):
         self._cfg: RedvineConfig = load_redvine_config(self._prefs_path)
         self._advisor: RedvineAdvisorSession | None = None
         self._overlay = None
+        self._overlay_hwnd: int = 0
         self._auto_running = False
+        self._closing = False
         self._busy_external = bool(host.is_busy())
 
         self._snapshot_sig.connect(self._apply_overlay_snapshot)
@@ -343,6 +345,33 @@ class RedvinePanel(QWidget):
         self.btn_auto_start.setEnabled(not self._auto_running and not self._busy_external)
         self.btn_auto_stop.setEnabled(self._auto_running)
 
+    def _refresh_overlay_hwnd(self) -> int:
+        """仅在 GUI 主线程读取并缓存浮窗原生句柄，避免后台线程跨线程调用 QWidget.winId() 导致 Qt 死锁。"""
+        if self._overlay is None:
+            self._overlay_hwnd = 0
+            return 0
+        try:
+            self._overlay_hwnd = int(self._overlay.winId())
+        except Exception:
+            self._overlay_hwnd = 0
+        return self._overlay_hwnd
+
+    def _emit_snapshot_safe(self, snap: AdvisorSnapshot, geom: object) -> None:
+        if self._closing:
+            return
+        try:
+            self._snapshot_sig.emit(snap, geom)
+        except RuntimeError:
+            pass
+
+    def _emit_status_safe(self, text: str) -> None:
+        if self._closing:
+            return
+        try:
+            self._status_sig.emit(text)
+        except RuntimeError:
+            pass
+
     def _toggle_advisor(self) -> None:
         if self._advisor is not None and self._advisor.running:
             self._stop_advisor()
@@ -361,12 +390,14 @@ class RedvinePanel(QWidget):
         else:
             self._overlay.set_display_mode(self._cfg.advisor_display)
             self._overlay.set_rel_pos(self._cfg.advisor_rel_pos)
+        self._refresh_overlay_hwnd()
         self._advisor = RedvineAdvisorSession(
-            on_snapshot=lambda snap, geom: self._snapshot_sig.emit(snap, geom),
-            on_status=lambda text: self._status_sig.emit(text),
+            on_snapshot=self._emit_snapshot_safe,
+            on_status=self._emit_status_safe,
             keep_interest=self._cfg.keep_interest,
             display_mode=self._cfg.advisor_display,
-            overlay_hwnd_getter=lambda: int(self._overlay.winId()) if self._overlay is not None else 0,
+            character_index=self._cfg.character_index,
+            overlay_hwnd_getter=lambda: self._overlay_hwnd,
         )
         self._advisor.start()
         self.lbl_advisor_status.setStyleSheet(f"color: {T.JADE}; background: transparent;")
@@ -388,6 +419,8 @@ class RedvinePanel(QWidget):
             return
         g = geom if isinstance(geom, tuple) and len(geom) == 4 else None
         self._overlay.apply_snapshot(snap, g)
+        if self._overlay.isVisible() or not self._overlay_hwnd:
+            self._refresh_overlay_hwnd()
 
     def _on_advisor_status(self, text: str) -> None:
         self.lbl_advisor_status.setText(f"浮窗状态：{text}")
@@ -423,6 +456,7 @@ class RedvinePanel(QWidget):
 
     def shutdown(self) -> None:
         """主窗口关闭时安全停止浮窗线程并释放资源。"""
+        self._closing = True
         self._stop_advisor()
         if self._overlay is not None:
             try:
@@ -431,6 +465,7 @@ class RedvinePanel(QWidget):
             except Exception:
                 pass
             self._overlay = None
+        self._overlay_hwnd = 0
         if self._auto_running:
             self._host.request_stop()
             self._auto_running = False

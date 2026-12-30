@@ -1169,6 +1169,456 @@ def test_coffee_active_round_over_120s_does_not_timeout():
     assert "1 轮" in summary
 
 
+def test_fast_clear_early_exit_heat_qte_and_fixed_stage_retry():
+    """回归视频+群友速刷策略：
+    1) Step 3 布粉（火候控制）识别为 heat_qte，速刷轻按 Space 瞬过，不误入牛奶打发控条卡死；
+    2) 完整出杯满 fast_clear_cups 后回到 Step 1 立刻按 Esc -> 暂停左下「退出经营」-> 弹窗「确认」提前结算；
+    3) 结算页兼容「跳过并退出 / 重新挑战 / 领取奖励」；指定第 5 关「大胆的新尝试」连刷时直接点「重新挑战」不回选关页。
+    """
+    ocr = _ScriptedOcr()
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    order = ["bean_fruity", "cup_medium", "base_milk"]
+    f_s1 = _make_shelf_frame(1, orders=[order])
+    f_s2 = _make_shelf_frame(2, orders=[order])
+
+    heat_entries = [
+        ("Step3 布粉", (60, 860, 260, 910), 0.99),
+        ("火候控制", (1660, 890, 1820, 935), 0.99),
+        ("精确火候", (1180, 440, 1340, 480), 0.98),
+    ]
+    pause_entries = [
+        ("暂停中", (40, 70, 200, 120), 0.99),
+        ("继续制作", (80, 820, 220, 860), 0.99),
+        ("退出经营", (80, 895, 220, 935), 0.99),
+    ]
+    confirm_entries = [
+        ("结束经营", (880, 420, 1040, 460), 0.99),
+        ("是否结束当前的日常营业关卡？", (760, 500, 1160, 540), 0.98),
+        ("取消", (760, 585, 880, 625), 0.99),
+        ("确认", (1040, 585, 1160, 625), 0.99),
+    ]
+    claim_entries = [
+        ("营业完成", (860, 210, 1060, 260), 0.99),
+        ("255/300", (1700, 45, 1840, 85), 0.99),
+        ("消耗：20", (1150, 820, 1320, 860), 0.99),
+        ("跳过并退出", (560, 885, 760, 930), 0.99),
+        ("重新挑战", (860, 885, 1060, 930), 0.99),
+        ("领取奖励", (1150, 885, 1350, 930), 0.99),
+    ]
+    post_entries = [
+        ("退出", (560, 885, 760, 930), 0.99),
+        ("重新挑战", (860, 885, 1060, 930), 0.99),
+    ]
+
+    # 先验证各新增页面识别准确
+    assert detect_coffee_page(blank, _ScriptedOcr(heat_entries), fast_making=True).page == "heat_qte"
+    assert detect_coffee_page(blank, _ScriptedOcr(pause_entries)).page == "paused"
+    assert detect_coffee_page(blank, _ScriptedOcr(confirm_entries)).page == "exit_confirm"
+    assert detect_coffee_page(blank, _ScriptedOcr(claim_entries)).page == "claim_result"
+
+    # 模拟 1 轮极速清票（设 fast_clear_cups=2 方便单测验证完整 2 杯 + 回到 Step 1 才早退）：
+    # 第 1 杯: Step1 -> Step2 -> heat_qte
+    # 第 2 杯: Step1 -> Step2 -> heat_qte
+    # 第 2 杯完成后回到 Step1 -> 触发 Esc -> paused(点退出经营) -> exit_confirm(点确认) -> claim_result(领奖) -> post_result(退出)
+    frames = [
+        (f_s1, _step_label_ocr(1)),
+        (f_s2, _step_label_ocr(2)),
+        (blank, heat_entries),
+        (f_s1, _step_label_ocr(1)),
+        (f_s2, _step_label_ocr(2)),
+        (blank, heat_entries),
+        (f_s1, _step_label_ocr(1)),  # 确认 2 杯均已出杯，按 Esc 早退
+        (blank, pause_entries),
+        (blank, confirm_entries),
+        (blank, claim_entries),
+        (blank, post_entries),
+    ]
+    source = _StickySource(frames, ocr)
+
+    class _FastClearInput(DryRunInput):
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if key.upper() in ("SPACE", "ESC"):
+                source.advance()
+
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            # 点「退出经营」(150, 915) /「确认」(1100, 605) /「领取奖励」(1250, 908) 时推进帧
+            if (x, y) in ((150, 915), (1100, 605), (1250, 908)):
+                source.advance()
+
+    backend = _FastClearInput()
+    ctx = BotContext(
+        source,
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=False,
+        stop_check=lambda: False,
+        **_fast_time_kwargs(),
+    )
+    cfg = CoffeeConfig(
+        start_mode="in_game",
+        tab="日常营业",
+        stage_name="大胆的新尝试",
+        auto_advance_stage=False,
+        fast_clear=True,
+        fast_clear_cups=2,
+        skip_heat_qte=True,
+        claim_reward=True,
+        max_rounds=1,
+    )
+    summary = run_coffee(ctx, cfg)
+    assert "出杯 2 杯" in summary
+    assert "领奖 1 次" in summary
+    assert "早退结算 1 次" in summary
+
+    presses = [a["key"] for a in backend.actions if a["kind"] == "press"]
+    # 2 杯各 3 次 SPACE（Step1 + Step2 + heat_qte 瞬过），满 2 杯后按 1 次 ESC 退出经营
+    assert presses == ["SPACE", "SPACE", "SPACE", "SPACE", "SPACE", "SPACE", "ESC"]
+    clicks = [(a["x"], a["y"]) for a in backend.actions if a["kind"] == "click"]
+    assert (150, 915) in clicks   # 暂停左下「退出经营」
+    assert (1100, 605) in clicks  # 弹窗「确认」
+    assert (1250, 908) in clicks  # 「领取奖励」
+
+    # 额外验证：指定固定关卡「大胆的新尝试」连刷 2 轮时，即便 auto_advance_stage=True，
+    # 结果页也必须直接点「重新挑战」(960, 908) 而不是点「退出」(660, 908) 绕回选关页！
+    b_retry = DryRunInput()
+    src_retry = _SequenceSource([(blank, post_entries), (blank, post_entries)], ocr)
+    ctx_retry = BotContext(src_retry, ocr=ocr, input_backend=b_retry, dry_run=False, stop_check=lambda: False, **_fast_time_kwargs())
+    run_coffee(
+        ctx_retry,
+        CoffeeConfig(tab="日常营业", stage_name="大胆的新尝试", auto_advance_stage=True, max_rounds=2),
+    )
+    retry_clicks = [(a["x"], a["y"]) for a in b_retry.actions if a["kind"] == "click"]
+    assert retry_clicks == [(960, 908), (660, 908)]
+
+
+def test_skip_and_exit_low_tickets_stops_at_stage_select_without_restarting():
+    """回归：结算页票券不足点击「跳过并退出」直返选关页后，必须立即硬停，绝不再次点「开始制作」。"""
+    ocr = _ScriptedOcr()
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    claim_low = [
+        ("营业完成", (860, 210, 1060, 260), 0.99),
+        ("10/300", (1700, 45, 1840, 85), 0.99),
+        ("消耗：20", (1150, 820, 1320, 860), 0.99),
+        ("跳过并退出", (560, 885, 760, 930), 0.99),
+        ("领取奖励", (1150, 885, 1350, 930), 0.99),
+    ]
+    stage_entries = [
+        ("日常营业", (120, 70, 260, 110), 0.99),
+        ("峰值营业", (320, 70, 460, 110), 0.99),
+        ("开始制作", (1520, 920, 1740, 980), 0.99),
+    ]
+    src = _SequenceSource([(blank, claim_low), (blank, stage_entries)], ocr)
+    backend = DryRunInput()
+    ctx = BotContext(src, ocr=ocr, input_backend=backend, dry_run=False, stop_check=lambda: False, **_fast_time_kwargs())
+    summary = run_coffee(ctx, CoffeeConfig(start_mode="in_game", claim_reward=True, max_rounds=5))
+    assert "跳过 1 次" in summary
+    assert "空闲行程不足" in summary
+    clicks = [(a["x"], a["y"]) for a in backend.actions if a["kind"] == "click"]
+    # 只点了「跳过并退出」，返回选关页后绝不再点「开始制作」
+    assert clicks == [(660, 908)]
+
+
+def test_coffee_panel_stage_selector_and_fast_clear_controls():
+    """验证咖啡工坊面板的日常关卡快捷选择（第 5 关群友推荐 / 第 7 关视频推荐）与极速清票配置持久化。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    with tempfile.TemporaryDirectory() as td:
+        host = ActivityHost(data_dir=Path(td))
+        panel = CoffeePanel(host)
+        try:
+            idx_5 = panel.cmb_stage.findData("大胆的新尝试")
+            idx_7 = panel.cmb_stage.findData("理论与实践")
+            assert idx_5 > 0 and idx_7 > 0
+            # 日常关卡文案不含“群友 / 视频”等非正式字样
+            all_stage_texts = [panel.cmb_stage.itemText(i) for i in range(panel.cmb_stage.count())]
+            assert all(("群友" not in t and "视频" not in t) for t in all_stage_texts)
+
+            # 选中第 5 关「大胆的新尝试」+ 极速清票 5 杯：隐藏连刷轮数与普通出发按钮，显示「清完余下空闲行程」
+            panel.cmb_stage.setCurrentIndex(idx_5)
+            panel.chk_fast_clear.setChecked(True)
+            panel.spn_fast_cups.setValue(5)
+            # 选中固定关卡时推关策略应自动禁用
+            assert panel.chk_auto_advance.isEnabled() is False
+            assert panel.chk_auto_advance.isChecked() is False
+            assert panel.spn_rounds.isHidden() is True
+            assert panel.btn_start.isHidden() is True
+            assert panel.btn_clear_all.isHidden() is False
+
+            cfg = panel.save_config()
+            assert cfg.stage_name == "大胆的新尝试"
+            assert cfg.fast_clear is True
+            assert cfg.clear_all_tickets is True
+            assert cfg.fast_clear_cups == 5
+            assert cfg.auto_advance_stage is False
+            assert load_coffee_config(host.prefs_path("coffee")) == cfg
+
+            # 关闭极速清票时恢复显示连刷轮数与出发执行按钮
+            panel.chk_fast_clear.setChecked(False)
+            assert panel.spn_rounds.isHidden() is False
+            assert panel.btn_start.isHidden() is False
+            assert panel.current_config().clear_all_tickets is False
+            panel.chk_fast_clear.setChecked(True)
+
+            # 切换至峰值营业时自动禁用关卡选择与极速清票、恢复连刷轮数，切回日常营业后恢复
+            panel.cmb_tab.setCurrentIndex(1)
+            assert panel.cmb_stage.isEnabled() is False
+            assert panel.chk_fast_clear.isEnabled() is False
+            assert panel.chk_fast_clear.isChecked() is False
+            assert panel.spn_fast_cups.isEnabled() is False
+            assert panel.spn_rounds.isHidden() is False
+            assert panel.btn_start.isHidden() is False
+            assert panel.current_config().fast_clear is False
+
+            panel.cmb_tab.setCurrentIndex(0)
+            assert panel.cmb_stage.isEnabled() is True
+            assert panel.chk_fast_clear.isEnabled() is True
+            assert panel.chk_fast_clear.isChecked() is True
+            assert panel.spn_fast_cups.isEnabled() is True
+            assert panel.spn_rounds.isHidden() is True
+        finally:
+            panel.shutdown()
+            panel.close()
+            app.processEvents()
+
+
+def test_completed_porcelain_cup_filtering_and_revenue_streak_guard():
+    """回归实机第七关早退挑战失败 Bug：
+    1) 已完成点赞卡槽位 0 的纯白瓷盘成品杯，即使未跑 OCR（check_completed=False）也必须立刻被过滤，绝不误认成果香豆；
+    2) 花体英文错拼 "This is elciious!" 也能被识别为已完成过渡卡跳过；
+    3) parse_revenue 准确解析右上角营收（自动忽略 x/300 票券），若某杯出杯后营收未涨（错单断连击），
+       必须将连续成功杯数归零并继续补做，绝不带着断连击早退导致挑战失败！
+    """
+    from svhp.activities.coffee import parse_revenue
+    from svhp.activities.coffee.vision import is_order_card_completed
+
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    assert parse_revenue(blank, _ScriptedOcr([("EOD 378", (1750, 40, 1880, 85), 0.98)])) == 378
+    assert parse_revenue(blank, _ScriptedOcr([("255/300", (1700, 40, 1860, 85), 0.99)])) is None
+
+    # 1) 卡片 0 为白瓷高光咖啡杯（模拟 This is delicious! 成品杯），卡片 1 为真实酒香豆 + 大杯
+    f_trans = _make_shelf_frame(1, orders=["completed", ["bean_wine", "cup_large"]])
+    s0_x0, s0_y0, s0_x1, s0_y1 = DEFAULT_LAYOUT.order_slot_rects(0)[0]
+    # 在槽位 0 画纯白高光瓷盘与咖啡杯（高 V 低 S）
+    cv2.ellipse(f_trans, ((s0_x0 + s0_x1) // 2, (s0_y0 + s0_y1) // 2 + 8), (34, 24), 0, 0, 360, (242, 242, 245), -1)
+    cv2.circle(f_trans, ((s0_x0 + s0_x1) // 2, (s0_y0 + s0_y1) // 2 - 2), 18, (35, 90, 165), -1)
+
+    # 即使 check_completed=False 且无 OCR，也必须自动跳过卡片 0（白瓷杯）直接定位卡片 1
+    active = extract_active_order_slots(f_trans, None, check_completed=False)
+    assert active is not None and active.card_index == 1
+
+    # 花体错拼 "This is elciious!" OCR 拦截
+    c0_rect = DEFAULT_LAYOUT.order_card_rects[0]
+    ocr_typo = _ScriptedOcr([("This is elciious!", (c0_rect[0] + 150, c0_rect[1] + 55, c0_rect[2] - 40, c0_rect[1] + 95), 0.88)])
+    plain_card = np.full((160, 620, 3), (45, 42, 40), dtype=np.uint8)
+    assert is_order_card_completed(plain_card, ocr_typo, card_roi=(0.01, 0.18, 0.35, 0.34), full_image=blank) is True
+
+    # 2) 营收验真防断连击：fast_clear_cups=2，第 1 杯成功(0->60)，第 2 杯错单未涨分(仍 60 -> 连击归零)，
+    #    必须继续补做第 3 杯(60->180, 连击=1) 和第 4 杯(180->378, 连击=2) 后才按 Esc 早退！
+    ocr = _ScriptedOcr()
+    order = ["bean_fruity", "cup_medium", "base_milk"]
+    f_s1 = _make_shelf_frame(1, orders=[order])
+    f_s2 = _make_shelf_frame(2, orders=[order])
+
+    def _s1_with_rev(rev: int):
+        return _step_label_ocr(1) + [(str(rev), (1780, 45, 1880, 85), 0.99)]
+
+    pause_entries = [("退出经营", (80, 895, 220, 935), 0.99)]
+    confirm_entries = [
+        ("结束经营", (880, 420, 1040, 460), 0.99),
+        ("确认", (1040, 585, 1160, 625), 0.99),
+    ]
+    post_entries = [("退出", (560, 885, 760, 930), 0.99), ("重新挑战", (860, 885, 1060, 930), 0.99)]
+
+    frames = [
+        (f_s1, _s1_with_rev(0)),    # 第 1 杯开始 (rev=0)
+        (f_s2, _step_label_ocr(2)),
+        (f_s1, _s1_with_rev(60)),   # 第 1 杯成功 (rev=60, streak=1) -> 开始第 2 杯
+        (f_s2, _step_label_ocr(2)),
+        (f_s1, _s1_with_rev(60)),   # 第 2 杯错单未涨分 (rev=60 -> streak 归零！绝不早退) -> 补做第 3 杯
+        (f_s2, _step_label_ocr(2)),
+        (f_s1, _s1_with_rev(180)),  # 第 3 杯成功 (rev=180, streak=1) -> 补做第 4 杯
+        (f_s2, _step_label_ocr(2)),
+        (f_s1, _s1_with_rev(378)),  # 第 4 杯成功 (rev=378, streak=2 >= 2) -> 此时才按 Esc 早退！
+        (blank, pause_entries),
+        (blank, confirm_entries),
+        (blank, post_entries),
+    ]
+    source = _StickySource(frames, ocr)
+
+    class _StreakInput(DryRunInput):
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if key.upper() in ("SPACE", "ESC"):
+                source.advance()
+
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if (x, y) in ((150, 915), (1100, 605)):
+                source.advance()
+
+    backend = _StreakInput()
+    ctx = BotContext(source, ocr=ocr, input_backend=backend, dry_run=False, stop_check=lambda: False, **_fast_time_kwargs())
+    summary = run_coffee(
+        ctx,
+        CoffeeConfig(start_mode="in_game", tab="日常营业", stage_name="理论与实践", fast_clear=True, fast_clear_cups=2, max_rounds=1),
+    )
+    assert "出杯 4 杯" in summary
+    assert "早退结算 1 次" in summary
+    presses = [a["key"] for a in backend.actions if a["kind"] == "press"]
+    # 必须完整做了 4 杯（8 次 SPACE）拿满连续 2 次涨分，最后才按 1 次 ESC
+    assert presses == ["SPACE"] * 8 + ["ESC"]
+
+
+def test_overflow_tickets_above_300_claim_and_clear_all_tickets_mode():
+    """回归评论区反馈：
+    1) 补充空闲行程后溢出上限（如 420/300、1200/300）必须准确识别并正常领奖，绝不返回 None 误触发跳过；
+    2) clear_all_tickets=True 无视 max_rounds=1，持续连刷直到余下票券 < 单次消耗后自动退出收尾；
+    3) 选关页余量为 0/300 时，clear_all_tickets 直接安全结束绝不白开局；
+    4) 第 7 关「理论与实践」中途断过连击但营收达到 >= 1000 时，立即满足目标 1 提前结算。
+    """
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    assert parse_ticket_count(blank, _ScriptedOcr([("420/300", (1660, 45, 1840, 85), 0.99)])) == (420, 300)
+    assert parse_ticket_count(blank, _ScriptedOcr([("1200/300", (1660, 45, 1860, 85), 0.99)])) == (1200, 300)
+
+    # 1) 溢出 420/300 正常领奖（不跳过）
+    ocr = _ScriptedOcr()
+    claim_420 = [
+        ("营业完成", (860, 210, 1060, 260), 0.99),
+        ("420/300", (1680, 45, 1840, 85), 0.99),
+        ("消耗：20", (1150, 820, 1320, 860), 0.99),
+        ("跳过并退出", (560, 886, 760, 930), 0.99),
+        ("重新挑战", (860, 886, 1060, 930), 0.99),
+        ("领取奖励", (1150, 886, 1350, 930), 0.99),
+    ]
+    post_400 = [
+        ("400/300", (1680, 45, 1840, 85), 0.99),
+        ("退出", (560, 886, 760, 930), 0.99),
+        ("重新挑战", (860, 886, 1060, 930), 0.99),
+    ]
+    b1 = DryRunInput()
+    ctx1 = BotContext(_SequenceSource([(blank, claim_420), (blank, post_400)], ocr), ocr=ocr, input_backend=b1, dry_run=False, stop_check=lambda: False, **_fast_time_kwargs())
+    s1 = run_coffee(ctx1, CoffeeConfig(start_mode="in_game", claim_reward=True, max_rounds=1))
+    assert "领奖 1 次" in s1 and "跳过 0 次" in s1
+    assert [(a["x"], a["y"]) for a in b1.actions if a["kind"] == "click"] == [(1250, 908), (660, 908)]
+
+    # 2) clear_all_tickets=True（哪怕 max_rounds=1）：初始 45/300 消耗 20 -> 连刷 2 轮领奖 2 次，剩 5 < 20 自动点退出！
+    claim_45 = [e if e[0] != "420/300" else ("45/300", e[1], e[2]) for e in claim_420]
+    post_25 = [e if e[0] != "400/300" else ("25/300", e[1], e[2]) for e in post_400]
+    claim_25 = [e if e[0] != "420/300" else ("25/300", e[1], e[2]) for e in claim_420]
+    post_5 = [e if e[0] != "400/300" else ("5/300", e[1], e[2]) for e in post_400]
+    b2 = DryRunInput()
+    ctx2 = BotContext(
+        _SequenceSource([(blank, claim_45), (blank, post_25), (blank, claim_25), (blank, post_5)], ocr),
+        ocr=ocr,
+        input_backend=b2,
+        dry_run=False,
+        stop_check=lambda: False,
+        **_fast_time_kwargs(),
+    )
+    s2 = run_coffee(
+        ctx2,
+        CoffeeConfig(start_mode="in_game", tab="日常营业", stage_name="理论与实践", clear_all_tickets=True, max_rounds=1),
+    )
+    assert "2 轮" in s2 and "领奖 2 次" in s2 and "余下空闲行程已清理完毕" in s2
+    assert [(a["x"], a["y"]) for a in b2.actions if a["kind"] == "click"] == [
+        (1250, 908),  # 第 1 轮领奖 (45 -> 25)
+        (960, 908),   # 重新挑战
+        (1250, 908),  # 第 2 轮领奖 (25 -> 5)
+        (660, 908),   # 剩 5 < 20，点退出收尾
+    ]
+
+    # 3) 选关页余量 0/300：clear_all_tickets 立即安全退出，绝不点开始制作
+    stage_0 = [
+        ("日常营业", (120, 70, 260, 110), 0.99),
+        ("峰值营业", (320, 70, 460, 110), 0.99),
+        ("0/300", (1680, 45, 1840, 85), 0.99),
+        ("开始制作", (1520, 920, 1740, 980), 0.99),
+    ]
+    b3 = DryRunInput()
+    ctx3 = BotContext(_SequenceSource([(blank, stage_0), (blank, stage_0)], ocr), ocr=ocr, input_backend=b3, dry_run=False, stop_check=lambda: False, **_fast_time_kwargs())
+    s3 = run_coffee(ctx3, CoffeeConfig(start_mode="in_game", clear_all_tickets=True))
+    assert "余下空闲行程已清理完毕" in s3
+    assert b3.actions == []
+
+    # 4) 第 7 关中途断过连击（连击仅 1 < 5）但累计营收达到 1026 >= 1000 时，立即满足目标 1 提前结算！
+    order = ["bean_fruity", "cup_medium", "base_milk"]
+    f_s1 = _make_shelf_frame(1, orders=[order])
+    f_s2 = _make_shelf_frame(2, orders=[order])
+    pause_entries = [("退出经营", (80, 895, 220, 935), 0.99)]
+    confirm_entries = [("结束经营", (880, 420, 1040, 460), 0.99), ("确认", (1040, 585, 1160, 625), 0.99)]
+    frames_rev = [
+        (f_s1, _step_label_ocr(1) + [("786", (1780, 45, 1880, 85), 0.99)]),
+        (f_s2, _step_label_ocr(2)),
+        (f_s1, _step_label_ocr(1) + [("1026", (1780, 45, 1880, 85), 0.99)]),  # 连击=1 < 5，但营收 1026 >= 1000 -> 立刻早退！
+        (blank, pause_entries),
+        (blank, confirm_entries),
+        (blank, post_5),
+    ]
+    src_rev = _StickySource(frames_rev, ocr)
+
+    class _RevInput(DryRunInput):
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if key.upper() in ("SPACE", "ESC"):
+                src_rev.advance()
+
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if (x, y) in ((150, 915), (1100, 605)):
+                src_rev.advance()
+
+    b4 = _RevInput()
+    ctx4 = BotContext(src_rev, ocr=ocr, input_backend=b4, dry_run=False, stop_check=lambda: False, **_fast_time_kwargs())
+    s4 = run_coffee(
+        ctx4,
+        CoffeeConfig(start_mode="in_game", tab="日常营业", stage_name="理论与实践", fast_clear=True, fast_clear_cups=5, max_rounds=1),
+    )
+    assert "早退结算 1 次" in s4
+    assert [a["key"] for a in b4.actions if a["kind"] == "press"] == ["SPACE", "SPACE", "ESC"]
+
+
+def test_order_slot_contiguous_cutoff_and_delayed_calibration_after_fade_in():
+    """回归实机突然识别不了杯型 + 乱点牛奶 Bug：
+    1) 订单槽位严格自左向右连续截断：slot 0/1 有图标、slot 2/3 为空暗底、slot 4 为卡片右端亮背景光斑时，
+       必须在 slot 2 截断，绝不越界读取 slot 4 误认成牛奶；
+    2) 开局入场淡入帧尚无订单时，绝不提前锁定 Step 1 货架模板，待真实订单与清晰货架出现后才校准并精准识别杯型！
+    """
+    # 1) 连续截断测试：构造只有 2 个图标（果香豆 + 中杯）的订单，并在 slot 4 放入亮白牛奶状光斑
+    f_card = _make_shelf_frame(1, orders=[["bean_fruity", "cup_medium"]])
+    s4 = DEFAULT_LAYOUT.order_slot_rects(0)[4]
+    _paste_icon(f_card, s4, _draw_item_icon(s4[2] - s4[0], "base_milk"))
+    active = extract_active_order_slots(f_card, None, check_completed=False)
+    assert active is not None
+    assert [idx for idx, _ in active.slot_patches] == [0, 1]
+
+    # 2) 开局淡入过渡帧（右侧货架半黑模糊且左侧无订单）不得锁死校准；下一帧真实订单与清晰货架出现后必须精准点出豆子+中杯
+    f_fade = (_make_shelf_frame(1, orders=[]) * 0.25).astype(np.uint8)
+    f_real = _make_shelf_frame(1, orders=[["bean_fruity", "cup_medium"]])
+    ocr = _ScriptedOcr()
+    src = _SequenceSource(
+        [
+            (f_fade, _step_label_ocr(1)),
+            (f_real, _step_label_ocr(1)),
+            (f_real, _step_label_ocr(1)),  # 首次校准 0.25s 落稳重抓帧
+            (f_real, _step_label_ocr(1)),
+        ],
+        ocr,
+    )
+    backend = DryRunInput()
+    ctx = BotContext(src, ocr=ocr, input_backend=backend, dry_run=False, stop_check=lambda: False, **_fast_time_kwargs())
+    run_coffee(ctx, CoffeeConfig(start_mode="in_game"), max_loops=2)
+    clicks = [(a["x"], a["y"]) for a in backend.actions if a["kind"] == "click"]
+    assert clicks[:2] == [_slot_center("bean_fruity"), _slot_center("cup_medium")]
+
+
+
+
+
+
 
 
 

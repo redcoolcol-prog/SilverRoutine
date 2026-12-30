@@ -507,6 +507,7 @@ class RedvineAdvisorSession:
         on_status: Callable[[str], None] | None = None,
         keep_interest: bool = False,
         display_mode: str = "both",
+        character_index: int = 0,
         overlay_hwnd_getter: Callable[[], int] | None = None,
         poll_s: float = 0.65,
     ) -> None:
@@ -514,11 +515,12 @@ class RedvineAdvisorSession:
         self._on_status = on_status
         self.keep_interest = bool(keep_interest)
         self.display_mode = display_mode if display_mode in ADVISOR_DISPLAY_MODES else "both"
+        self._character_index = max(0, min(CHARACTER_COUNT, int(character_index)))
         self._overlay_hwnd_getter = overlay_hwnd_getter
         self.poll_s = max(0.25, float(poll_s))
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
-        self._tracker = DeckTracker()
+        self._tracker = DeckTracker(character_index=self._character_index)
         self._last_round = 0
         self._last_slot_state: tuple[int, int, int, int] | None = None
         self._last_frame_sig: Any = None
@@ -685,6 +687,7 @@ class RedvineAdvisorSession:
                 action_lines=page_res.action_lines,
                 read_speed=False,
             )
+            state.character_index = self._character_index
             self._last_slot_state = (
                 state.informants_used,
                 state.informants_cap,
@@ -1330,7 +1333,12 @@ def _scan_and_prune_informants(
             last_frame = pop_frame
         except BlackFrameError:
             break
-        name, rarity, desc, _sell_btn = parse_informant_popup(pop_frame.image, ctx.ocr, in_shop=in_shop)
+        name, rarity, desc, _sell_btn = parse_informant_popup(
+            pop_frame.image,
+            ctx.ocr,
+            in_shop=in_shop,
+            slot_y=pt[1] if in_shop else None,
+        )
         if not name and not desc:
             log.info("[红藤] 扫描知情者 %d/%d：弹窗未检出文字，跳过该槽", slot_idx + 1, count)
             continue
@@ -1381,7 +1389,12 @@ def _scan_and_prune_informants(
             except BlackFrameError:
                 sell_frame = None
             if sell_frame is not None:
-                _, _, _, sell_btn = parse_informant_popup(sell_frame.image, ctx.ocr, in_shop=in_shop)
+                _, _, _, sell_btn = parse_informant_popup(
+                    sell_frame.image,
+                    ctx.ocr,
+                    in_shop=in_shop,
+                    slot_y=slot_points[w_idx][1] if in_shop else None,
+                )
                 if sell_btn is not None:
                     log.info(
                         "[红藤] 知情者满槽 (%d/%d)，出售低效%s知情者「%s」(评分 %.1f) 腾位",
@@ -1431,7 +1444,12 @@ def _try_swap_weak_informant_in_shop(
             pop_frame = ctx.grab()
         except BlackFrameError:
             break
-        name, rarity, desc, sell_btn = parse_informant_popup(pop_frame.image, ctx.ocr, in_shop=True)
+        name, rarity, desc, sell_btn = parse_informant_popup(
+            pop_frame.image,
+            ctx.ocr,
+            in_shop=True,
+            slot_y=slot_points[slot_idx][1],
+        )
         if not name and not desc:
             continue
         eff = parse_informant_effect(name, desc)
@@ -1452,7 +1470,12 @@ def _try_swap_weak_informant_in_shop(
         sell_frame = ctx.grab()
     except BlackFrameError:
         return [item[1] for item in scanned], False
-    _, _, _, sell_btn = parse_informant_popup(sell_frame.image, ctx.ocr, in_shop=True)
+    _, _, _, sell_btn = parse_informant_popup(
+        sell_frame.image,
+        ctx.ocr,
+        in_shop=True,
+        slot_y=slot_points[w_idx][1],
+    )
     if sell_btn is None:
         ctx.click_norm(0.50, 0.20, cooldown_s=0.22)
         return [item[1] for item in scanned], False
@@ -1531,7 +1554,8 @@ def run_redvine(
     round_max_plays = 4
     last_slot_state: tuple[int, int, int, int] | None = None
     wax_attempts_round = -1
-    wax_attempts_count = 0
+    wax_play_attempts_count = 0
+    wax_discard_attempts_count = 0
     wax_select_stuck = 0
     pending_wax_inst: WaxInstruction | None = None
     round_protected_play_keys: set[tuple[int, str]] = set()
@@ -1562,7 +1586,7 @@ def run_redvine(
         nonlocal shop_rerolled_round, shop_rerolls_in_round, shop_swaps_in_round, informant_synced_once
         nonlocal informant_order_dirty, last_sorted_informant_count
         nonlocal last_round, last_total_rounds, last_target_score, round_max_plays, last_slot_state
-        nonlocal wax_attempts_round, wax_attempts_count, wax_select_stuck, pending_wax_inst
+        nonlocal wax_attempts_round, wax_play_attempts_count, wax_discard_attempts_count, wax_select_stuck, pending_wax_inst
         nonlocal informant_prune_last_round, select_verify_retries, speed_bumped, pending_score_check
         tracker.reset_run(character_index=active_character_index)
         calibrator.reset()
@@ -1586,7 +1610,8 @@ def run_redvine(
         round_max_plays = 4
         last_slot_state = None
         wax_attempts_round = -1
-        wax_attempts_count = 0
+        wax_play_attempts_count = 0
+        wax_discard_attempts_count = 0
         wax_select_stuck = 0
         informant_prune_last_round = -99
         select_verify_retries = 0
@@ -1821,10 +1846,32 @@ def run_redvine(
                 read_speed=(cfg.auto_speed_up and not speed_bumped),
             )
             state.character_index = active_character_index
-            # 跨局回退守卫：若回合号倒退（例如外部/重开进入新局），立刻清空上一局遗留的知情者与饮品状态
+            # 跨局回退守卫：必须同时确认回退至 R1、当前 0 分且目标分为低分新局（<=600 且明显低于上局目标），
+            # 彻底杜绝 R9->商店结算过渡帧漏读回合号误把整局知情者/饮品/校准全清零！
             if last_round > 1 and 1 <= state.round_index < last_round:
-                log.info("[红藤] 检测到回合从 R%d 回退至 R%d，自动重置单局知情者与饮品追踪状态", last_round, state.round_index)
-                _reset_run_state()
+                is_genuine_new_run = (
+                    state.round_index == 1
+                    and state.my_score == 0
+                    and 0 < state.target_score <= 600
+                    and (last_target_score <= 0 or state.target_score < last_target_score)
+                )
+                if is_genuine_new_run:
+                    log.info(
+                        "[红藤] 检测到新局从 R%d 回退至 R%d（目标 %d），自动重置单局知情者与饮品追踪状态",
+                        last_round,
+                        state.round_index,
+                        state.target_score,
+                    )
+                    _reset_run_state()
+                else:
+                    log.debug(
+                        "[红藤] 忽略疑似过渡帧回合号回退（R%d -> R%d，分 %d/%d），保留当前对局状态",
+                        last_round,
+                        state.round_index,
+                        state.my_score,
+                        state.target_score,
+                    )
+                    state.round_index = last_round
             # 知情者槽位一致性守卫：防止幽灵知情者或未购成卡污染算牌得分
             if state.informants_used == 0 and run_owned_informants:
                 log.info("[红藤] 牌桌在场知情者为 0，清空残留追踪列表 (%d 张)", len(run_owned_informants))
@@ -1965,18 +2012,29 @@ def run_redvine(
                 hold_keys=round_hold_keys,
             )
 
-            # 实机：先算清当前手牌决策，再结合火漆真实效果择机使用（每回合最多检查 3 次防死循环）
+            # 实机火漆择机使用：弃牌阶段最多检查 1 次（专供摧毁/复制类火漆，不消耗出牌期预算），
+            # 确保真正出牌阶段 (action=="play") 100% 享有 3 次火漆触发机会，「献礼/取悦」绝不再因前 3 次弃牌耗光预算而憋死！
             if state.round_index != wax_attempts_round:
                 wax_attempts_round = state.round_index
-                wax_attempts_count = 0
-            if not one_shot and not ctx.dry_run and state.wax_used > 0 and wax_attempts_count < 3 and hand_cards:
-                wax_attempts_count += 1
-                used_inst = _try_use_wax_seals(ctx, state, hand_cards=hand_cards, rec=rec)
-                if used_inst is not None:
-                    pending_wax_inst = used_inst
-                    actions_taken += 1
-                    ctx.sleep(0.55)
-                    continue
+                wax_play_attempts_count = 0
+                wax_discard_attempts_count = 0
+            if not one_shot and not ctx.dry_run and state.wax_used > 0 and hand_cards:
+                if rec.action == "discard" and wax_discard_attempts_count < 1:
+                    wax_discard_attempts_count += 1
+                    used_inst = _try_use_wax_seals(ctx, state, hand_cards=hand_cards, rec=rec)
+                    if used_inst is not None:
+                        pending_wax_inst = used_inst
+                        actions_taken += 1
+                        ctx.sleep(0.55)
+                        continue
+                elif rec.action == "play" and wax_play_attempts_count < 3:
+                    wax_play_attempts_count += 1
+                    used_inst = _try_use_wax_seals(ctx, state, hand_cards=hand_cards, rec=rec)
+                    if used_inst is not None:
+                        pending_wax_inst = used_inst
+                        actions_taken += 1
+                        ctx.sleep(0.55)
+                        continue
 
             cards_str = " ".join(c.label for c in cards) if cards else "无"
             cal_tag = f" | {calibrator.summary_text()}" if calibrator.summary_text() else ""
@@ -2177,7 +2235,7 @@ def run_redvine(
             # 战力缺口预测（中后期生死局检测）：
             # 拿本局实测最高单手均分 × 单回合出牌数，对比下一关预期目标分 (last_target_score * 1.45)；
             # 若战力明显不够且还缺独立乘算/有空槽，开启「危急破息连刷」死找救命乘算知情者，绝不揣着 25 线索死在 R12~R16！
-            max_play_sc = calibrator.max_observed_play_score()
+            max_play_sc = calibrator.typical_observed_play_score()
             est_round_power = max_play_sc * max(1, round_max_plays)
             next_est_target = int(round(max(300, last_target_score) * 1.45))
             owned_xmult_cnt = sum(1 for e in run_owned_informants if informant_order_priority(e)[0] >= 2)

@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from svhp.activities import ActivitySpec, register_activity
 
-from .config import CoffeeConfig, load_coffee_config, save_coffee_config
+from .config import (
+    DAILY_STAGES,
+    DEFAULT_FAST_CLEAR_CUPS,
+    CoffeeConfig,
+    load_coffee_config,
+    save_coffee_config,
+)
 from .runner import CoffeeStats, run_coffee, run_coffee_task
 from .vision import (
     DEFAULT_LAYOUT,
@@ -16,6 +22,7 @@ from .vision import (
     match_order_slots,
     parse_claim_cost,
     parse_order,
+    parse_revenue,
     parse_ticket_count,
 )
 
@@ -50,6 +57,8 @@ __all__ = [
     "CoffeeLayout",
     "CoffeePanel",
     "CoffeeStats",
+    "DAILY_STAGES",
+    "DEFAULT_FAST_CLEAR_CUPS",
     "DEFAULT_LAYOUT",
     "ShelfLibrary",
     "create_coffee_panel",
@@ -60,6 +69,7 @@ __all__ = [
     "match_order_slots",
     "parse_claim_cost",
     "parse_order",
+    "parse_revenue",
     "parse_ticket_count",
     "run_coffee",
     "run_coffee_task",

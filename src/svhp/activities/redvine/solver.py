@@ -813,10 +813,10 @@ def _score_single_offer(
         if state.informants_used >= save_slot_threshold and not is_tier0_or_1 and eff.add_cred < 8.0:
             score = min(score, 4.0)
             reasons.append("留槽等T0乘算")
-        elif in_early_save and not is_tier0_or_1 and (state.informants_used >= 1 or effective_clues < 12):
+        elif offer.price > 0 and in_early_save and not is_tier0_or_1 and (state.informants_used >= 1 or effective_clues < 12):
             score = min(score, 4.0)
             reasons.append("前期R1-R2存钱滚利息")
-        elif state.round_index <= 4 and state.informants_used >= 2 and not is_tier0_or_1 and eff.add_cred < 6.0 and eff.add_rumor < 50:
+        elif offer.price > 0 and state.round_index <= 4 and state.informants_used >= 2 and not is_tier0_or_1 and eff.add_cred < 6.0 and eff.add_rumor < 50:
             score = min(score, 4.2)
             reasons.append("已有起步战力，前期省钱冲满息")
         elif state.informants_used == 0 and (is_tier0_or_1 or eff.add_cred >= 3.0 or eff.add_rumor >= 25):
@@ -904,10 +904,10 @@ def _score_single_offer(
         #    把微薄本金留给常驻知情者与攒 5/10/15/20/25 利息！
         # 2) 存款 < 20 或 R1~R5 时，跳过价格 >= 5 的非 T1 普通火漆。
         low_clue_wax_floor = 15 if keep_interest else 10
-        if not is_clue_double and effective_clues < low_clue_wax_floor and state.informants_used < state.informants_cap:
+        if offer.price > 0 and not is_clue_double and effective_clues < low_clue_wax_floor and state.informants_used < state.informants_cap:
             score = min(score, 3.8)
             reasons.append("低存款省钱不买火漆")
-        elif not is_clue_double and score < 13.5 and (state.round_index <= 5 or effective_clues < 20) and offer.price >= 5:
+        elif offer.price > 0 and not is_clue_double and score < 13.5 and (state.round_index <= 5 or effective_clues < 20) and offer.price >= 5:
             score = min(score, 4.0)
             reasons.append("前期/低存款省钱跳过高价火漆")
     else:
@@ -996,11 +996,11 @@ def recommend_shop(
 
     for item in ranked:
         off = item.offer
-        if off.sold_out or off.price <= 0 or off.price > rem_clues:
+        if off.sold_out or off.price < 0 or off.price > rem_clues:
             continue
         # 危急求生期 (urgent_power_gap)：宁缺毋滥！绝不把救命线索浪费在低效白板或普通消耗品上，
-        # 只买真正能扭转战局的高分核心知情者/强力主攻饮品/T1倍率火漆，其余留钱直接刷新找乘算神卡！
-        min_buy_score = 10.0 if urgent_power_gap else 4.5
+        # 只买真正能扭转战局的高分核心知情者/强力主攻饮品/T1倍率火漆（免费 0 线索商品放宽，白拿不亏本）！
+        min_buy_score = 4.5 if off.price == 0 else (10.0 if urgent_power_gap else 4.5)
         if item.score < min_buy_score:
             continue
         kind = off.kind if off.kind != "unknown" else classify_shop_offer_kind(off.name, off.text)
@@ -1008,7 +1008,7 @@ def recommend_shop(
             continue
         if kind == "wax" and wax_used >= st.wax_cap:
             continue
-        if urgent_power_gap and kind == "wax" and item.score < 13.5:
+        if urgent_power_gap and off.price > 0 and kind == "wax" and item.score < 13.5:
             continue
 
         after_clues = rem_clues - off.price
@@ -1158,7 +1158,7 @@ def find_shop_swap_upgrade(
 
     best: tuple[ShopOffer, float] | None = None
     for off in offers:
-        if off.sold_out or off.price <= 0:
+        if off.sold_out or off.price < 0:
             continue
         kind = off.kind if off.kind != "unknown" else classify_shop_offer_kind(off.name, off.text)
         if kind != "informant":

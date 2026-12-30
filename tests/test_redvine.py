@@ -2477,6 +2477,87 @@ def test_redvine_default_world_and_table_mode_menu_guard():
     assert "大世界/Esc菜单界面" in msg
 
 
+def test_score_hand_two_stage_settlement_no_per_card_inflation():
+    """两阶段结算：per_card 乘算（如加冕 K/Q ×2）先在计分牌阶段生效，绝不提前放大后续 hand 级 +可信度。"""
+    from svhp.activities.redvine.rules import InformantEffect
+
+    cards = [Card(12, "star"), Card(12, "moon")]  # QQ 成对：基础 10 传闻 × 2 可信度 + 20 牌传闻 = 30 传闻
+    coronation = InformantEffect(
+        name="加冕",
+        raw_text="每张计分K或Q可信度×2",
+        mult_cred=2.0,
+        required_ranks=(12, 13),
+        trigger_scope="per_card",
+    )
+    flat_plus = InformantEffect(
+        name="旁证",
+        raw_text="可信度+12",
+        add_cred=12.0,
+        trigger_scope="hand",
+    )
+    bd = score_hand(cards, TableState(), informants=[coronation, flat_plus])
+    # 正确两阶段：基础 30 + 牌面 20 = 50 传闻，可信度 (2 * 2 * 2) + 12 = 20 -> 50 * 20 = 1000；
+    # 错误旧公式会算成 (2 + 12) * 4 = 56 -> 2800
+    assert bd.total_rumor == 50
+    assert bd.total_cred == pytest.approx(20.0)
+    assert bd.total_score == 1000
+
+
+def test_score_calibrator_clamp_superset_floor_and_typical():
+    """ScoreCalibrator 夹紧 6.0x、向超集牌型保底传导 0.90x 防成对倒挂两对，且 typical_observed_play_score 抗单次爆发。"""
+    from svhp.activities.redvine.rules import ScoreCalibrator
+
+    cal = ScoreCalibrator()
+    assert cal.record("one_pair", 100, 1500) == pytest.approx(6.0)
+    st = TableState()
+    cal.apply_to_state(st)
+    assert st.score_scale_by_hand["one_pair"] == pytest.approx(6.0)
+    assert st.score_scale_by_hand["two_pair"] == pytest.approx(5.4)
+    assert st.score_scale_by_hand["full_house"] == pytest.approx(5.4)
+
+    cal.record("two_pair", 500, 800)
+    cal.record("two_pair", 500, 900)
+    # 近期真实得分 [1500, 800, 900] -> 中位数 900，而非最高 1500
+    assert cal.typical_observed_play_score() == 900
+
+
+def test_shop_kind_free_offer_sold_out_and_clue_speed_filter():
+    """带附魔高阶知情者不误判火漆；商店空槽「暂无道具」标售罄、免费商品 price=0、2.0x 倍速不误读为线索。"""
+    from svhp.activities.redvine.rules import classify_shop_offer_kind
+    from svhp.activities.redvine.vision import SHOP_CARD_ROIS, parse_informant_popup, parse_shop_offers
+
+    assert classify_shop_offer_kind("镜中之冠", "愉悦：×1.5可信度，打出的传闻均触发") == "informant"
+    assert classify_shop_offer_kind("献礼", "为2张选定牌赋予强化") == "wax"
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    ocr = _FakeOcr({
+        REDVINE_ROIS["shop_clues"]: [
+            _ocr_box("2.0x", 160, 80),
+            _ocr_box("18", 350, 80),
+        ],
+        SHOP_CARD_ROIS[0]: [_ocr_box("暂无道具", 520, 500)],
+        SHOP_CARD_ROIS[1]: [
+            _ocr_box("旁证", 760, 420),
+            _ocr_box("可信度+15", 760, 520),
+            _ocr_box("免费", 760, 740),
+        ],
+    })
+    offers, clues = parse_shop_offers(img, ocr)
+    assert clues == 18
+    assert offers[0].sold_out is True
+    assert offers[1].price == 0
+    srec = recommend_shop(offers, 0, TableState(clues=0))
+    assert any(o.name == "旁证" for o in srec.buy_order)
+
+    # 商店背景防串扰：弹窗未弹开时「桌边服务」绝不被误存为知情者
+    ocr_bg = _FakeOcr({
+        REDVINE_ROIS["shop_informant_popup"]: [_ocr_box("桌边服务", 520, 300)],
+    })
+    nm, rar, desc, btn = parse_informant_popup(img, ocr_bg, in_shop=True)
+    assert nm == "" and desc == "" and btn is None
+
+
+
 
 
 

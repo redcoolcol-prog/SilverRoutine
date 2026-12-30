@@ -17,6 +17,7 @@ from svhp.activities.hilbert import (
     HilbertPanel,
     choose_best_card_index,
     choose_best_recommend_row,
+    choose_best_unlocked_difficulty,
     detect_hilbert_page,
     detect_lobby_reward_red_dots,
     detect_near_golden_portal,
@@ -34,9 +35,9 @@ from svhp.activities.hilbert import (
     run_hilbert,
     save_hilbert_config,
 )
-from svhp.capture import CapturedFrame
+from svhp.capture import CapturedFrame, CaptureError
 from svhp.coords import CanvasTransform, norm_to_pixel_rect
-from svhp.engine import BotContext, StopRequested, get_task
+from svhp.engine import BotContext, StopRequested, TaskTimeoutError, get_task
 from svhp.errors import classify_error
 from svhp.input import DryRunInput
 from svhp.vision import OcrBox
@@ -1166,8 +1167,12 @@ def test_hilbert_panel_prefs_and_callbacks():
         try:
             assert panel.current_config().tier_name == "辉煌岁月层级"
             assert panel.current_config().incentive_mode == "skip"
+            assert panel.current_config().ensure_simplified_combat is True
+            assert panel.cmb_card_strategy.count() == 4
             panel.spn_rounds.setValue(3)
             panel.cmb_play_mode.setCurrentIndex(panel.cmb_play_mode.findData("floor1_farm"))
+            panel.cmb_card_strategy.setCurrentIndex(panel.cmb_card_strategy.findData("smart_damage"))
+            panel.chk_ensure_simplified.setChecked(False)
             panel.btn_start.click()
             assert started == ["hilbert:希尔伯特旅馆"]
             assert "已完成：测试完成" in panel.lbl_status.text()
@@ -1187,6 +1192,8 @@ def test_hilbert_panel_prefs_and_callbacks():
         saved = load_hilbert_config(host.prefs_path("hilbert"))
         assert saved.max_rounds == 3
         assert saved.play_mode == "floor1_farm"
+        assert saved.card_strategy == "smart_damage"
+        assert saved.ensure_simplified_combat is False
 
     # 验证希尔伯特旅馆专属图标「拱门与黄铜钥匙」可正常渲染且与通用齿轮图标明显不同
     from PySide6.QtCore import QRectF
@@ -1204,3 +1211,414 @@ def test_hilbert_panel_prefs_and_callbacks():
     hilbert_bytes = _render_icon("hilbert")
     assert any(b != 0 for b in hilbert_bytes)
     assert hilbert_bytes != _render_icon("auto")
+
+
+# ---------- 5. 抗 HDR/滤镜偏色加固、4 档选卡策略、防串层/降级/防死循环与精准归因 ----------
+
+
+def test_hdr_and_filter_robustness_for_reddot_lock_portal_checkmark_and_cards():
+    """验证 Win11 Auto-HDR 洗白/抬亮/低饱和与偏暗滤镜下的纯视觉检测稳健性。"""
+    # 1) 红点检测：HDR 洗白抬亮底色 (82,82,86)，红点降饱和为 BGR (110, 115, 196)（HSV S≈112 < 130）仍须检出
+    img_hdr_rd = np.full((1080, 1920, 3), (82, 82, 86), dtype=np.uint8)
+    cv2.circle(img_hdr_rd, (180, 291), 8, (110, 115, 196), -1)  # 每周报酬红点
+    cv2.circle(img_hdr_rd, (136, 395), 8, (112, 116, 194), -1)  # 积分兑换红点
+    assert detect_lobby_reward_red_dots(img_hdr_rd) == (True, True)
+    # 中性灰/泛黄背景不应误报红点
+    img_hdr_no_rd = np.full((1080, 1920, 3), (120, 145, 152), dtype=np.uint8)
+    assert detect_lobby_reward_red_dots(img_hdr_no_rd) == (False, False)
+
+    # 2) 难度判锁 + choose_best_unlocked_difficulty：
+    #    - 槽 1..3：HDR 抬亮已解锁（底 V=145 + 高亮字 V=242）
+    #    - 槽 4：HDR 整体抬亮未解锁灰卡（底 V=176 + 灰锁 V=192，平坦低对比 -> 必须判为锁定！）
+    #    - 槽 5：暗底未解锁
+    img_hdr_diff = np.full((1080, 1920, 3), (145, 145, 145), dtype=np.uint8)
+    for d in (1, 2, 3):
+        dx, dy = DEFAULT_LAYOUT.tier_diff_centers[d - 1]
+        img_hdr_diff[dy - 18:dy + 18, dx - 48:dx + 48] = (242, 242, 242)
+    d4x, d4y = DEFAULT_LAYOUT.tier_diff_centers[3]
+    img_hdr_diff[d4y - 35:d4y + 35, d4x - 95:d4x + 95] = (176, 176, 176)
+    img_hdr_diff[d4y - 12:d4y + 12, d4x - 20:d4x + 20] = (192, 192, 192)
+    d5x, d5y = DEFAULT_LAYOUT.tier_diff_centers[4]
+    img_hdr_diff[d5y - 35:d5y + 35, d5x - 95:d5x + 95] = (40, 40, 40)
+
+    assert is_difficulty_locked(img_hdr_diff, 3) is False
+    assert is_difficulty_locked(img_hdr_diff, 4) is True
+    assert is_difficulty_locked(img_hdr_diff, 5) is True
+    assert choose_best_unlocked_difficulty(img_hdr_diff, 0) == 3
+    assert choose_best_unlocked_difficulty(img_hdr_diff, 4) == 3
+    assert choose_best_unlocked_difficulty(img_hdr_diff, 2) == 2
+
+    # 偏暗滤镜下已解锁卡（底 V=14，字 V=136 < 165）仍须判为未锁
+    img_dark_diff = np.full((1080, 1920, 3), (14, 14, 14), dtype=np.uint8)
+    d2x, d2y = DEFAULT_LAYOUT.tier_diff_centers[1]
+    img_dark_diff[d2y - 16:d2y + 16, d2x - 40:d2x + 40] = (136, 136, 136)
+    assert is_difficulty_locked(img_dark_diff, 2) is False
+    assert is_difficulty_locked(img_dark_diff, 3) is True
+    assert choose_best_unlocked_difficulty(_blank_frame(), 0) is None
+
+    # 3) 金光门洞：HDR 抬黑洗白帧下远距与贴脸巨门均能检出，且 H=13 淡黄棋盘地砖严格隔绝
+    img_hdr_far = np.full((1080, 1920, 3), (78, 78, 82), dtype=np.uint8)
+    # 模拟 HDR 洗白金光门幕（H=21, S≈72, V=215 -> BGR (154, 196, 215)）
+    cv2.rectangle(img_hdr_far, (1120, 380), (1185, 510), (154, 196, 215), -1)
+    blobs_hdr = find_golden_door_blobs(img_hdr_far)
+    assert blobs_hdr and 1110 <= blobs_hdr[0][1] <= 1195
+
+    img_hdr_portal = np.full((1080, 1920, 3), (74, 74, 78), dtype=np.uint8)
+    # 底部洗白金雾（H≈22, S≈102, V≈218 -> BGR (131, 190, 218)），两侧洗白金框，门洞上腔抬黑 V=78
+    cv2.rectangle(img_hdr_portal, (940, 760), (1580, 980), (131, 190, 218), -1)
+    cv2.rectangle(img_hdr_portal, (940, 220), (990, 760), (125, 175, 200), -1)
+    cv2.rectangle(img_hdr_portal, (1530, 220), (1580, 760), (125, 175, 200), -1)
+    portal_hdr = detect_near_golden_portal(img_hdr_portal)
+    assert portal_hdr is not None and portal_hdr.is_close_giant is True
+
+    # 淡黄棋盘地砖（HSV H=13 < 15 -> BGR (120, 152, 195)）绝不误判成金门
+    img_tile = np.full((1080, 1920, 3), (74, 74, 78), dtype=np.uint8)
+    cv2.rectangle(img_tile, (940, 760), (1580, 980), (120, 152, 195), -1)
+    cv2.rectangle(img_tile, (940, 220), (990, 760), (115, 145, 185), -1)
+    cv2.rectangle(img_tile, (1530, 220), (1580, 760), (115, 145, 185), -1)
+    assert detect_near_golden_portal(img_tile) is None
+
+    # 4) 领奖绿勾：HDR 低饱和绿勾（BGR (145, 202, 148), S≈72 < 80）仍识别为已领不重复点
+    img_wk_hdr = _blank_frame()
+    wx0 = DEFAULT_LAYOUT.weekly_col_x0
+    img_wk_hdr[380:408, wx0:wx0 + 135] = (50, 185, 220)
+    img_wk_hdr[430:500, wx0 + 20:wx0 + 110] = (145, 202, 148)
+    assert find_claimable_weekly_slots(img_wk_hdr) == []
+
+    img_pt_hdr = _blank_frame()
+    px0 = DEFAULT_LAYOUT.points_slot_x0
+    img_pt_hdr[913:941, px0:px0 + 149] = (50, 185, 220)
+    img_pt_hdr[770:880, px0 + 20:px0 + 120] = (145, 202, 148)
+    assert find_claimable_points_slots(img_pt_hdr) == []
+
+    # 5) 选卡视觉判据 HDR 抗洗白：催化剂适配条抬黑到 V=80..190（无 <60 也无 >200）仍靠对比度选中；
+    #    礼宾卡低饱和暖金（S≈54 < 70）仍靠相对色差选出金卡
+    img_cat_hdr = np.full((1080, 1920, 3), (138, 138, 138), dtype=np.uint8)
+    cx2 = DEFAULT_LAYOUT.card_centers_x[2]
+    img_cat_hdr[690:760, cx2 - 120:cx2] = (82, 82, 82)
+    img_cat_hdr[690:760, cx2:cx2 + 120] = (192, 192, 192)
+    assert choose_best_card_index(img_cat_hdr, "催化剂选择", strategy="smart") == 2
+
+    img_cc_hdr = np.full((1080, 1920, 3), (130, 130, 132), dtype=np.uint8)
+    cx1 = DEFAULT_LAYOUT.card_centers_x[1]
+    # 低饱和暖金 BGR (156, 188, 204): H=20, S=60 < 70, R-B=48, G-B=32
+    img_cc_hdr[320:420, cx1 - 110:cx1 + 110] = (156, 188, 204)
+    assert choose_best_card_index(img_cc_hdr, "礼宾卡选择", strategy="smart") == 1
+
+
+def test_card_strategy_4_tiers_fusion_and_legacy_config_compat():
+    """验证 4 档选卡策略（smart_damage / smart / smart_survival / first）关键词+视觉融合与旧配置兼容。"""
+    img = np.full((1080, 1920, 3), (110, 100, 90), dtype=np.uint8)
+    c0, c1, c2 = DEFAULT_LAYOUT.card_centers_x
+    ocr_cards = _ScriptedOcr([
+        ("普通补给", _box(c0, 500), 0.99),
+        ("暴击伤害与易伤破盾提升", _box(c1, 500), 0.99),
+        ("全队护盾与生命回复减伤", _box(c2, 500), 0.99),
+    ])
+
+    assert choose_best_card_index(img, "礼宾卡选择", strategy="smart_damage", ocr=ocr_cards) == 1
+    assert choose_best_card_index(img, "礼宾卡选择", strategy="smart_survival", ocr=ocr_cards) == 2
+    assert choose_best_card_index(img, "礼宾卡选择", strategy="first", ocr=ocr_cards) == 0
+
+    # smart（均衡智能）结合稀有度视觉：若卡 0 为金色礼宾卡，视觉稀有度仍主导选卡 0
+    img_gold0 = img.copy()
+    img_gold0[320:420, c0 - 110:c0 + 110] = (40, 190, 230)
+    assert choose_best_card_index(img_gold0, "礼宾卡选择", strategy="smart", ocr=ocr_cards) == 0
+
+    # 旧 JSON 配置（缺少 ensure_simplified_combat 字段，使用旧 card_strategy）平滑加载
+    legacy_cfg = HilbertConfig.from_dict({"card_strategy": "smart", "tier_name": "摩登时代层级"})
+    assert legacy_cfg.card_strategy == "smart"
+    assert legacy_cfg.ensure_simplified_combat is True
+    for s in ("smart_damage", "smart", "smart_survival", "first"):
+        assert HilbertConfig(card_strategy=s).card_strategy == s
+
+
+def test_lobby_tier_no_cross_tier_misclick_and_difficulty_auto_downgrade(caplog):
+    """验证大厅选「窃语与秘辛/摩登时代」绝不串层误点「辉煌岁月」，且难度自动选最高/未解锁降级。"""
+    import logging
+
+    img_clean = _blank_frame()
+    ocr = _ScriptedOcr()
+
+    # 1) 选「窃语与秘辛层级」且 OCR 仅出短名「窃语与秘辛」同时存在「辉煌岁月层级」-> 必点「窃语与秘辛」
+    backend1 = DryRunInput()
+    steps1 = [
+        (
+            img_clean,
+            [
+                ("辉煌岁月层级", _box(1235, 984), 0.99),
+                ("窃语与秘辛", _box(1520, 910), 0.98),
+            ],
+        ),
+        (img_clean, [("补充精力", _box(960, 480), 0.99)]),
+    ]
+    ctx1 = BotContext(_SequenceSource(steps1, ocr), ocr=ocr, input_backend=backend1, dry_run=True, **_fast_time_kwargs())
+    run_hilbert(ctx1, HilbertConfig(start_mode="in_game", tier_name="窃语与秘辛层级"), max_loops=4)
+    clicks1 = [(a["x"], a["y"]) for a in backend1.actions if a["kind"] == "click"]
+    assert (1520, 910) in clicks1
+    assert (1235, 984) not in clicks1
+
+    # 2) 选「摩登时代层级」但大厅仅 OCR 出「辉煌岁月层级」-> 前 2 拍重试绝不误点辉煌岁月，第 3 拍用摩登时代专属兜底
+    backend2 = DryRunInput()
+    lobby_only_glory = [("辉煌岁月层级", _box(1235, 984), 0.99)]
+    steps2 = [
+        (img_clean, lobby_only_glory),
+        (img_clean, lobby_only_glory),
+        (img_clean, lobby_only_glory),
+        (img_clean, [("补充精力", _box(960, 480), 0.99)]),
+    ]
+    ctx2 = BotContext(_SequenceSource(steps2, ocr), ocr=ocr, input_backend=backend2, dry_run=True, **_fast_time_kwargs())
+    run_hilbert(ctx2, HilbertConfig(start_mode="in_game", tier_name="摩登时代层级"), max_loops=6)
+    clicks2 = [(a["x"], a["y"]) for a in backend2.actions if a["kind"] == "click"]
+    assert (1235, 984) not in clicks2
+    assert dict(DEFAULT_LAYOUT.lobby_tier_fallback_pos)["摩登时代层级"] in clicks2
+
+    # 3) 层级难度真降级：仅难度 1..3 已解锁，设 difficulty=4 -> 自动降级并点击难度 3，日志明确播报
+    img_diff3 = _blank_frame()
+    for d in (1, 2, 3):
+        dx, dy = DEFAULT_LAYOUT.tier_diff_centers[d - 1]
+        img_diff3[dy - 20:dy + 20, dx - 50:dx + 50] = (230, 230, 230)
+    tier_ocr = [
+        ("辉煌岁月层级", _box(1515, 116), 0.99),
+        ("推荐队伍等级", _box(1505, 198), 0.99),
+        ("登记入住", _box(1640, 988), 0.99),
+    ]
+    backend3 = DryRunInput()
+    ctx3 = BotContext(
+        _SequenceSource([(img_diff3, tier_ocr)], ocr),
+        ocr=ocr,
+        input_backend=backend3,
+        dry_run=True,
+        **_fast_time_kwargs(),
+    )
+    with caplog.at_level(logging.WARNING, logger="svhp"):
+        run_hilbert(ctx3, HilbertConfig(start_mode="in_game", difficulty=4), max_loops=4)
+    clicks3 = [(a["x"], a["y"]) for a in backend3.actions if a["kind"] == "click"]
+    assert DEFAULT_LAYOUT.tier_diff_centers[2] in clicks3
+    assert DEFAULT_LAYOUT.tier_diff_centers[3] not in clicks3
+    assert any("目标难度 4 未解锁，已自动降级为难度 3" in r.message for r in caplog.records)
+
+    # 4) difficulty=0 自动选择最高已解锁难度 3
+    backend4 = DryRunInput()
+    ctx4 = BotContext(
+        _SequenceSource([(img_diff3, tier_ocr)], ocr),
+        ocr=ocr,
+        input_backend=backend4,
+        dry_run=True,
+        **_fast_time_kwargs(),
+    )
+    run_hilbert(ctx4, HilbertConfig(start_mode="in_game", difficulty=0), max_loops=4)
+    clicks4 = [(a["x"], a["y"]) for a in backend4.actions if a["kind"] == "click"]
+    assert DEFAULT_LAYOUT.tier_diff_centers[2] in clicks4
+
+
+def test_capture_error_transient_recovery_and_exceed_limit():
+    """验证瞬时 CaptureError 连续 1~2 次自动恢复，连续超上限（第 4 次）才向上抛出。"""
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+
+    class _FlakySource:
+        def __init__(self, fail_times: int) -> None:
+            self.fail_times = fail_times
+            self.calls = 0
+
+        def grab(self) -> CapturedFrame:
+            self.calls += 1
+            if self.calls <= self.fail_times:
+                raise CaptureError(f"瞬时抓帧抖动 #{self.calls}")
+            ocr.entries = [("补充精力", _box(960, 480), 0.99)]
+            return CapturedFrame(
+                image=img,
+                client_image=img,
+                transform=CanvasTransform.identity(1920, 1080),
+                source="test",
+            )
+
+        def close(self) -> None:
+            pass
+
+    # 1) 连续 2 次瞬时 CaptureError 后恢复，正常走到硬拦截安全结束
+    src_ok = _FlakySource(fail_times=2)
+    ctx_ok = BotContext(src_ok, ocr=ocr, input_backend=DryRunInput(), dry_run=True, **_fast_time_kwargs())
+    res = run_hilbert(ctx_ok, HilbertConfig(start_mode="in_game"), max_loops=6)
+    assert "硬拦截" in res
+    assert src_ok.calls == 3
+
+    # 2) 连续 4 次 CaptureError（超过上限 3 次）向上抛出 CaptureError
+    src_fail = _FlakySource(fail_times=5)
+    ctx_fail = BotContext(src_fail, ocr=ocr, input_backend=DryRunInput(), dry_run=True, **_fast_time_kwargs())
+    with pytest.raises(CaptureError, match="瞬时抓帧抖动"):
+        run_hilbert(ctx_fail, HilbertConfig(start_mode="in_game"), max_loops=8)
+    assert src_fail.calls == 4
+
+    # 3) 战斗循环内偶发 1 次 CaptureError 自动恢复继续完成演练战斗
+    class _CombatFlakySource:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def grab(self) -> CapturedFrame:
+            self.calls += 1
+            if self.calls == 2:
+                raise CaptureError("战斗中瞬时抓帧抖动")
+            ocr.entries = [
+                ("击败所有敌人：0/4", _box(162, 271), 0.99),
+                ("简化模式", _box(1860, 508), 0.99),
+            ]
+            return CapturedFrame(
+                image=img,
+                client_image=img,
+                transform=CanvasTransform.identity(1920, 1080),
+                source="test",
+            )
+
+        def close(self) -> None:
+            pass
+
+    src_c = _CombatFlakySource()
+    ctx_c = BotContext(src_c, ocr=ocr, input_backend=DryRunInput(), dry_run=True, **_fast_time_kwargs())
+    res_c = run_hilbert(ctx_c, HilbertConfig(start_mode="in_game"), max_loops=4)
+    assert "演练战斗完成" in res_c
+    assert src_c.calls == 3
+
+
+def test_shop_slot_guard_card_confirm_retry_and_event_choice_fallback():
+    """验证商店单格购买无反应防死循环、选卡确认防吞击补点、随机事件同选项卡住自动切下一选项。"""
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+
+    # 1) 商店单格防死循环：两格催化剂价格均 180，余额一直 200 不扣减 -> 第 1 格最多试 2 次后自动跳过转买第 2 格，第 2 格试 2 次后按 ESC 退出
+    shop_stuck = [
+        ("商店", _box(135, 64), 0.99),
+        ("200", _box(1682, 60), 0.99),
+        ("180", _box(122, 384), 0.99),
+        ("180", _box(296, 384), 0.99),
+        ("购买", _box(1663, 988), 0.99),
+    ]
+    backend_shop = DryRunInput()
+    steps_shop = [(img, shop_stuck) for _ in range(5)] + [(img, [("补充精力", _box(960, 480), 0.99)])]
+    ctx_shop = BotContext(_SequenceSource(steps_shop, ocr), ocr=ocr, input_backend=backend_shop, dry_run=True, **_fast_time_kwargs())
+    run_hilbert(ctx_shop, HilbertConfig(start_mode="in_game", supply_buy=True), max_loops=8)
+    clicks_shop = [(a["x"], a["y"]) for a in backend_shop.actions if a["kind"] == "click"]
+    presses_shop = [a.get("key") for a in backend_shop.actions if a["kind"] == "press"]
+    assert clicks_shop.count((122, 270)) == 2
+    assert clicks_shop.count((296, 270)) == 2
+    assert "ESC" in presses_shop
+
+    # 2) 随机事件同选项卡住：同一组选项连续点击 3 次 choices[0] 无进展 -> 第 4 拍自动顺延点击 choices[1]
+    evt_stuck = [
+        ("进度", _box(77, 131), 0.99),
+        ("5/12", _box(82, 165), 0.99),
+        ("躲在窗帘后", _box(1440, 500), 0.99),
+        ("钻进床底", _box(1440, 600), 0.99),
+    ]
+    backend_evt = DryRunInput()
+    steps_evt = [(img, evt_stuck) for _ in range(4)] + [(img, [("补充精力", _box(960, 480), 0.99)])]
+    ctx_evt = BotContext(_SequenceSource(steps_evt, ocr), ocr=ocr, input_backend=backend_evt, dry_run=True, **_fast_time_kwargs())
+    run_hilbert(ctx_evt, HilbertConfig(start_mode="in_game"), max_loops=8)
+    clicks_evt = [(a["x"], a["y"]) for a in backend_evt.actions if a["kind"] == "click"]
+    assert clicks_evt[:4] == [(1440, 500), (1440, 500), (1440, 500), (1440, 600)]
+
+    # 3) 选卡确认防吞击：连续 3 帧停留在「礼宾卡选择」-> 第 1 帧正常选卡确认，第 2~3 帧补点确认 + 按 F，不虚增 cards_picked
+    card_frame = [("礼宾卡选择", _box(171, 64), 0.99), ("确认", _box(1717, 987), 0.99)]
+    backend_card = DryRunInput()
+    steps_card = [
+        (img, card_frame),
+        (img, card_frame),
+        (img, card_frame),
+        (img, [("补充精力", _box(960, 480), 0.99)]),
+    ]
+    ctx_card = BotContext(_SequenceSource(steps_card, ocr), ocr=ocr, input_backend=backend_card, dry_run=True, **_fast_time_kwargs())
+    summary_card = run_hilbert(ctx_card, HilbertConfig(start_mode="in_game"), max_loops=8)
+    presses_card = [a.get("key") for a in backend_card.actions if a["kind"] == "press"]
+    assert presses_card.count("F") == 2
+    assert "选卡 1 次" in summary_card
+
+
+def test_subpage_generalized_start_simplified_guard_and_failure_attribution(monkeypatch):
+    """验证任意子页面安全退回起步、简化战斗护航单轮仅检一次、精准失败归因与 pipeline_hilbert 错误码归类。"""
+    import svhp.activities.hilbert.runner as runner_mod
+
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+
+    # 1) 从任意非旅馆子页面（如城市地产）起步 -> 安全按 ESC 退回大世界 HUD 后走导航；不误伤风险弹窗
+    backend_sub = DryRunInput()
+    steps_sub = [
+        (img, [("城市地产", _box(150, 60), 0.99)]),  # 非旅馆非 HUD 子页面 -> 安全按 ESC
+        (img, [("功能轮盘", _box(1800, 900), 0.99), ("冲刺", _box(1800, 940), 0.99), ("跳跃", _box(1800, 980), 0.99)]),
+    ]
+    ctx_sub = BotContext(_SequenceSource(steps_sub, ocr), ocr=ocr, input_backend=backend_sub, dry_run=True, **_fast_time_kwargs())
+    res_sub = run_hilbert(ctx_sub, HilbertConfig(start_mode="navigate"), max_loops=5)
+    assert "自动导航" in res_sub
+    assert [a.get("key") for a in backend_sub.actions if a["kind"] == "press"][0] == "ESC"
+
+    # 2) 大世界冷启动（非 dry_run）核验简化战斗：超时不阻塞，安全回 HUD 后继续进本
+    guard_calls = {"check": 0, "back": 0, "nav": 0}
+    monkeypatch.setattr(
+        runner_mod,
+        "ensure_simplified_combat_settings",
+        lambda _ctx: (guard_calls.__setitem__("check", guard_calls["check"] + 1), (_ for _ in ()).throw(TaskTimeoutError("设置页超时")))[1],
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "back_to_hud",
+        lambda _ctx, max_esc=4: guard_calls.__setitem__("back", guard_calls["back"] + 1),
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "_navigate_from_world",
+        lambda *_a, **_kw: guard_calls.__setitem__("nav", guard_calls["nav"] + 1),
+    )
+    steps_guard = [
+        (img, [("功能轮盘", _box(1800, 900), 0.99), ("冲刺", _box(1800, 940), 0.99), ("跳跃", _box(1800, 980), 0.99)]),
+        (img, [("补充精力", _box(960, 480), 0.99)]),
+    ]
+    ctx_guard = BotContext(
+        _SequenceSource(steps_guard, ocr),
+        ocr=ocr,
+        input_backend=DryRunInput(),
+        dry_run=False,
+        stop_check=lambda: False,
+        **_fast_time_kwargs(),
+    )
+    run_hilbert(ctx_guard, HilbertConfig(start_mode="navigate", ensure_simplified_combat=True), max_loops=5)
+    assert guard_calls == {"check": 1, "back": 1, "nav": 1}
+
+    # 3) 精准失败归因：超时与连续 unknown 均包含具体卡住阶段、房间进度与排查提示
+    hud_room5 = [
+        ("进度", _box(77, 131), 0.99),
+        ("5/12", _box(82, 165), 0.99),
+        ("选择一扇门进入下一房间", _box(182, 304), 0.99),
+        ("战斗", _box(885, 270), 0.99),
+    ]
+    steps_unk = [(img, hud_room5)] + [(img, []) for _ in range(25)]
+    ctx_unk = BotContext(_SequenceSource(steps_unk, ocr), ocr=ocr, input_backend=DryRunInput(), dry_run=True, **_fast_time_kwargs())
+    summary_unk = run_hilbert(ctx_unk, HilbertConfig(start_mode="in_game"), max_loops=30)
+    assert "房间 5/12 选门寻路" in summary_unk
+    assert "房间进度：5/12" in summary_unk
+    assert "排查提示：" in summary_unk
+
+    t_to = [0.0]
+
+    def _clock_to() -> float:
+        t_to[0] += 120.0
+        return t_to[0]
+
+    ctx_to = BotContext(
+        _SequenceSource([(img, hud_room5), (img, []), (img, [])], ocr),
+        ocr=ocr,
+        input_backend=DryRunInput(),
+        dry_run=False,
+        stop_check=lambda: False,
+        sleep_fn=lambda _dt: None,
+        clock_fn=_clock_to,
+    )
+    with pytest.raises(TaskTimeoutError) as exc_info:
+        run_hilbert(ctx_to, HilbertConfig(start_mode="in_game", round_timeout_s=60.0), max_loops=5)
+    assert "房间 5/12 选门寻路" in str(exc_info.value)
+    assert "房间进度：5/12" in str(exc_info.value)
+
+    # 4) 错误码归类：pipeline_hilbert 触发「补充精力」硬拦截必归类为 SR-5005，不得误归为 SR-4002
+    assert classify_error("检测到补充精力/购买提示，已硬拦截并安全停止", task_id="pipeline_hilbert").code == "SR-5005"
+    assert classify_error("希尔伯特旅馆：补充精力硬拦截", task_id="daily").code == "SR-5005"
+    assert classify_error("检测到补充精力/购买提示", task_id="pipeline_stamina").code == "SR-4002"
