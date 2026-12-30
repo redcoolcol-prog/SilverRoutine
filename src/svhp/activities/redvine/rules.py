@@ -499,21 +499,27 @@ def parse_informant_effect(name: str, text: str) -> InformantEffect:
             "比完整牌组少",
         )
     )
-    has_uncertain_cond = any(
+    # 标注已识别的状态前置条件标签（供有效乘算统计与角色标签精准区分「末手/零弃牌限定乘算」），
+    # 同时保留 conditional_uncertain=True（未启用 AI 词条编译时纯本地保守不虚高，启用 AI 后自动编译解锁）
+    is_last_play_cond = any(kw in norm for kw in ("最后一次出牌", "最后1次出牌", "最后一次", "最后1次", "剩余出牌为1", "仅剩1次出牌"))
+    is_zero_disc_cond = any(
+        kw in norm
+        for kw in ("剩余弃牌为0", "剩余弃牌次数为0", "弃牌次数为0", "没有弃牌", "无剩余弃牌", "没有剩余弃牌")
+    )
+    condition_tag = ""
+    if is_last_play_cond:
+        condition_tag = "last_play"
+    elif is_zero_disc_cond:
+        condition_tag = "zero_discards"
+
+    has_uncertain_cond = is_last_play_cond or is_zero_disc_cond or any(
         kw in norm
         for kw in (
             "概率",
             "几率",
             "随机",
-            "最后一次",
-            "最后1次",
             "首次打出",
             "第一次打出",
-            "剩余弃牌为0",
-            "剩余弃牌次数为0",
-            "弃牌次数为0",
-            "没有弃牌",
-            "无剩余弃牌",
             "未弃牌",
             "全部花色",
             "四种花色",
@@ -590,6 +596,7 @@ def parse_informant_effect(name: str, text: str) -> InformantEffect:
         trigger_scope="per_card" if per_card else "hand",
         max_cards=max_cards,
         conditional_uncertain=conditional_uncertain,
+        condition_tag=condition_tag,
     )
 
 
@@ -884,22 +891,27 @@ class ScoreCalibrator:
 
     def apply_to_state(self, state: TableState) -> None:
         scales = dict(self.hand_scales)
-        # 防低阶牌型倒挂高阶超集牌型：若成对实测显著高于理论（说明存在通用/人物/强化加成），
-        # 两对/三条/葫芦/四条等包含对子的超集牌型若无更高值，自动保底继承 0.90x 防止「成对算2万 > 两对算3千」倒挂！
+        # 防低阶牌型倒挂高阶超集牌型：仅向「尚未有实测样本」的超集牌型保底传导 0.90x，
+        # 绝不拿三条/成对的偶发高比值覆盖已经实测收敛过的三二互补/两对真实校准系数！
         pair_sc = float(scales.get("one_pair", 0.0) or 0.0)
         if pair_sc > 1.25:
             floor_sc = round(min(6.0, pair_sc * 0.90), 4)
             for sup in ("two_pair", "three_of_a_kind", "full_house", "four_of_a_kind", "five_of_a_kind"):
-                if float(scales.get(sup, 0.0) or 0.0) < floor_sc:
+                if not self.hand_real_samples.get(sup) and float(scales.get(sup, 0.0) or 0.0) < floor_sc:
                     scales[sup] = floor_sc
         for sub in ("two_pair", "three_of_a_kind"):
             sub_sc = float(scales.get(sub, 0.0) or 0.0)
             if sub_sc > 1.25:
                 fh_floor = round(min(6.0, sub_sc * 0.90), 4)
-                if float(scales.get("full_house", 0.0) or 0.0) < fh_floor:
+                if not self.hand_real_samples.get("full_house") and float(scales.get("full_house", 0.0) or 0.0) < fh_floor:
                     scales["full_house"] = fh_floor
         state.score_scale_by_hand = scales
         state.global_score_scale = float(self.global_scale)
+
+    def max_real_sample(self, hand_type: str) -> int:
+        """返回指定牌型历史最高单手实测得分（无样本时返回 0）。"""
+        vals = self.hand_real_samples.get(hand_type)
+        return int(max(vals)) if vals else 0
 
     def summary_text(self) -> str:
         if not self.hand_real_samples:
@@ -1247,6 +1259,42 @@ def _plan_lis_moves(cur: list[Any], target: list[Any]) -> list[tuple[int, int]]:
             moves.append((f_idx, t_idx))
         fixed_items.add(item)
     return moves
+
+
+def effective_xmult_score(informants: Sequence[InformantEffect]) -> float:
+    """计算在场知情者的「有效独立乘算数」：常驻/成长乘算记 1.0，苛刻条件限定乘算（如仅末手/零弃牌触发）记 0.5。
+
+    避免「博爱 + 最后一战（前 3 手不生效）」被误算成 2 张满额常驻乘算而过早关闭危急破息刷新。
+    """
+    total = 0.0
+    for eff in informants:
+        if informant_order_priority(eff)[0] < 2:
+            continue
+        norm = _normalize_effect_text(f"{eff.name} {eff.raw_text}")
+        is_conditional_only = eff.condition_tag in ("last_play", "zero_discards") or any(
+            kw in norm for kw in ("最后一次", "最后1次", "剩余弃牌为0", "弃牌次数为0", "无剩余弃牌")
+        )
+        total += 0.5 if is_conditional_only else 1.0
+    return round(total, 2)
+
+
+def informant_role_tag(eff: InformantEffect) -> str:
+    """返回面向大模型商店参谋的极简角色标签，杜绝关思考模式下把普通白板幻觉成乘算核或误卖成长乘算核。"""
+    tier = informant_order_priority(eff)[0]
+    norm = _normalize_effect_text(f"{eff.name} {eff.raw_text}")
+    if tier >= 2:
+        if eff.condition_tag == "last_play" or any(kw in norm for kw in ("最后一次", "最后1次")):
+            return "末手乘算"
+        if eff.condition_tag == "zero_discards" or any(kw in norm for kw in ("剩余弃牌为0", "弃牌次数为0")):
+            return "零弃乘算"
+        if any(kw in norm for kw in ("每使用", "每回合", "每次打出", "每弃", "每摧毁", "每饮用", "每跳过", "永久", "成长")):
+            return "成长乘算"
+        return "乘算核"
+    if any(kw in norm for kw in ("每回合结束", "获得线索", "产线索", "利息", "免费")):
+        return "经济"
+    if eff.add_cred >= 8.0 or eff.add_rumor >= 60:
+        return "强加算"
+    return "白板"
 
 
 def plan_informant_reorder_moves(

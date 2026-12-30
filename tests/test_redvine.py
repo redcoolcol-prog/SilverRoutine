@@ -4391,6 +4391,213 @@ def test_two_stage_scoring_diverse_play_options_and_no_sell_informant_for_wax():
     assert plan.should_reroll is True, "买完火漆余7线索(>=5+2)在后期缺乘算时应允许刷新"
 
 
+def test_shop_slot1_popup_with_background_title_keeps_sell_button():
+    """还原 19:35 场槽位 1 卖不掉 Bug：商店弹窗顶行混入背景「桌边服务」时绝不丢弃真实卡名与出售按钮。"""
+    from svhp.activities.redvine.vision import compute_informant_slot_points, parse_informant_popup
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    slot1_y = compute_informant_slot_points(5, in_shop=True)[0][1]
+    dyn_roi = (
+        0.212,
+        round(max(0.236, float(slot1_y) - 0.025), 4),
+        0.376,
+        round(min(0.760, float(slot1_y) + 0.225), 4),
+    )
+    ocr = _FakeOcr({
+        dyn_roi: [
+            _ocr_box("桌边服务", 470, 240),
+            _ocr_box("守财奴", 470, 275),
+            _ocr_box("出售", 514, 277),
+            _ocr_box("罕见", 470, 305),
+            _ocr_box("每回合结束额外获得4线索", 510, 345),
+        ]
+    })
+    name, rarity, desc, sell_btn = parse_informant_popup(img, ocr, in_shop=True, slot_y=slot1_y)
+    assert sell_btn is not None, "绝不能因混入「桌边服务」背景标题就丢弃真实「出售」按钮！"
+    assert name == "守财奴"
+    assert rarity == "罕见"
+    assert "4线索" in desc
+
+
+def test_calibrator_superset_floor_never_overwrites_observed_full_house():
+    """还原 19:35 场 13634 分假斩杀 Bug：三条 4.33x 绝不能覆盖已经实测稳定在 1.16x 的三二互补！"""
+    from svhp.activities.redvine.rules import ScoreCalibrator
+
+    cal = ScoreCalibrator()
+    # 三二互补实测稳定 1.16x
+    cal.record("full_house", 3000, 3480)
+    cal.record("full_house", 3000, 3480)
+    # 三条偶发 4.33x
+    cal.record("three_of_a_kind", 444, 1924)
+
+    st = TableState()
+    cal.apply_to_state(st)
+    assert st.score_scale_by_hand["full_house"] == pytest.approx(1.16, abs=0.02)
+    assert cal.max_real_sample("full_house") == 3480
+
+    # 未实测过的四条仍可从 one_pair 高倍率获得保底传导防倒挂
+    cal2 = ScoreCalibrator()
+    cal2.record("one_pair", 200, 800)  # 4.0x
+    st2 = TableState()
+    cal2.apply_to_state(st2)
+    assert st2.score_scale_by_hand["two_pair"] == pytest.approx(3.6, abs=0.02)
+
+
+def test_parse_last_play_and_effective_xmult_score():
+    """还原「最后一战」条件标记与有效乘算误判：纯本地保守不虚高，编译解锁后仅 plays_left==1 生效 ×3，有效乘算折算 0.5 张。"""
+    from dataclasses import replace
+
+    from svhp.activities.redvine.rules import effective_xmult_score, parse_informant_effect
+
+    last_stand = parse_informant_effect("最后一战", "本回合最后一次出牌时，可信度×3")
+    assert last_stand.condition_tag == "last_play"
+    assert last_stand.conditional_uncertain is True
+    assert last_stand.mult_cred == pytest.approx(3.0)
+
+    # AI 编译解锁后：前 3 手不生效，仅最后 1 手触发 ×3
+    compiled_last = replace(last_stand, conditional_uncertain=False)
+    cards = [Card(12, "star"), Card(12, "moon")]
+    bd_mid = score_hand(cards, TableState(plays_left=3), informants=[compiled_last])
+    bd_end = score_hand(cards, TableState(plays_left=1), informants=[compiled_last])
+    assert bd_end.total_score == bd_mid.total_score * 3
+
+    boai = parse_informant_effect("博爱", "打出包含两对或三二互补时，×2可信度")
+    assert effective_xmult_score([boai, compiled_last]) == pytest.approx(1.5)
+
+
+def test_validate_shop_plan_blocks_selling_xmult_for_plain_card_and_forces_urgent_reroll():
+    """还原 20:03 场 R7 卖火漆收藏家换霜雪之冠的自杀决策，以及 R10 揣 41 线索不刷新的问题。"""
+    import json
+
+    from svhp.activities.redvine.ai_advisor import AISettings, OpenAICompatClient, plan_shop_with_ai
+
+    def _mock_suicide_swap(_url, _headers, payload, _timeout):
+        # 确认 Prompt 中已显式给火漆收藏家标上成长乘算、霜雪之冠标上白板
+        user_msg = payload["messages"][1]["content"]
+        assert "成长乘算" in user_msg
+        assert "白板" in user_msg
+        return 200, json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"sell_owned_slots":[0],"buy_slots":[0],"should_reroll":false,'
+                                '"strategy":{"archetype":"两对"},"reason":"免费霜雪之冠换掉火漆收藏家"}'
+                            )
+                        }
+                    }
+                ]
+            }
+        )
+
+    cfg = AISettings(
+        enabled=True,
+        base_url="http://127.0.0.1:11434/v1",
+        model="deepseek-v4-1-flash",
+        allow_auto_sell=True,
+        reasoning_effort="none",
+    )
+    wax_collector = parse_informant_effect("火漆收藏家", "每使用一张火漆印章，获得×0.15可信度，当前×1.45可信度")
+    snow_offer = ShopOffer(0, "霜雪之冠", "星辰牌计分时+30传闻", price=0, kind="informant")
+    shop_st = TableState(round_index=10, total_rounds=14, clues=41, informants_used=5, informants_cap=5, wax_used=0, wax_cap=2)
+    plan = plan_shop_with_ai(
+        cfg,
+        offers=[snow_offer],
+        clues=41,
+        state=shop_st,
+        owned_informants=[wax_collector],
+        urgent_power_gap=True,
+        reroll_cost=5,
+        rerolls_used=0,
+        max_rerolls=3,
+        client=OpenAICompatClient(cfg, transport=_mock_suicide_swap, sleep_fn=lambda _s: None),
+    )
+    assert plan is not None
+    assert plan.sell_owned_slots == (), "绝不能允许卖掉成长乘算核「火漆收藏家」去换普通白板「霜雪之冠」！"
+    assert plan.buy_slots == ()
+    assert plan.should_reroll is True, "战力危急且手握 41 线索未买到乘算核时必须强制刷新！"
+
+
+def test_openai_client_retries_transient_503_within_budget():
+    """还原 20:03 场 R10 商店连续 503 billing_service_error：瞬态 503 短退避重试后自动恢复成功。"""
+    import json
+
+    from svhp.activities.redvine.ai_advisor import AISettings, OpenAICompatClient
+
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def _flaky_transport(_url, _headers, _payload, _timeout):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            return 503, '{"error":{"message":"Billing service temporarily unavailable","type":"billing_service_error"}}'
+        return 200, json.dumps({"choices": [{"message": {"content": '{"action":"play","indices":[0,1]}'}}]})
+
+    cfg = AISettings(
+        enabled=True,
+        base_url="http://127.0.0.1:11434/v1",
+        model="deepseek-v4-1-flash",
+        timeout_s=10.0,
+        reasoning_effort="none",
+    )
+    cli = OpenAICompatClient(cfg, transport=_flaky_transport, sleep_fn=sleeps.append)
+    data, _ms = cli.chat_json(system_prompt="test", user_payload={"k": 1})
+    assert data["action"] == "play"
+    assert calls["n"] == 3
+    assert sleeps == [0.6, 1.2]
+
+
+def test_shingled_10cards_selection_verify_ignores_right_neighbor_bleed(monkeypatch):
+    """还原 19:35 场 10 张叠瓦选 [0,1,2,3] 误检槽位 4 弹起：绝不再反手点击取消槽位 5 把它点弹起。"""
+    from svhp.activities.redvine import runner as rv_runner
+    from svhp.activities.redvine.rules import HandCard
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    cards = [
+        HandCard(
+            card=Card(14 - (i % 10), "star"),
+            slot_index=i,
+            rect=(520 + i * 88, 820, 608 + i * 88, 960),
+            center=(564 + i * 88, 890),
+            selected=False,
+        )
+        for i in range(10)
+    ]
+
+    # 模拟点完 0,1,2,3 后，核验帧因左牌光晕把紧邻的槽位 4 也误检为 selected=True
+    fake_slots = [
+        ((520 + i * 88, 760 if i <= 4 else 820, 608 + i * 88, 900 if i <= 4 else 960), "star", 0.9, i <= 4)
+        for i in range(10)
+    ]
+    monkeypatch.setattr(rv_runner, "detect_card_slots", lambda *_a, **_kw: fake_slots)
+
+    inp = DryRunInput()
+    ctx = BotContext(
+        _StaticSource(img),
+        ocr=_FakeOcr({}),
+        input_backend=inp,
+        dry_run=False,
+        stop_check=lambda: False,
+        sleep_fn=lambda _dt: None,
+    )
+    frame = ctx.grab()
+    ok = rv_runner._select_and_verify_cards(
+        ctx,
+        frame,
+        cards,
+        (0, 1, 2, 3),
+        {},
+        hand_roi=REDVINE_ROIS["hand_area"],
+        expected_count=10,
+    )
+    assert ok is True
+    # 仅应点击目标 4 张牌，绝不应出现第 5 次点击去误触槽位 5！
+    click_events = [a for a in inp.actions if a["kind"] == "click"]
+    assert len(click_events) == 4
+
+
+
 
 
 

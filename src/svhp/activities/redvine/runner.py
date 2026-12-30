@@ -45,6 +45,7 @@ from svhp.activities.redvine.rules import (
     TableState,
     WaxInstruction,
     classify_hand,
+    effective_xmult_score,
     informant_order_priority,
     parse_drink_upgrade,
     parse_informant_effect,
@@ -1150,12 +1151,28 @@ def _select_and_verify_cards(
     if actual_selected == target_slots:
         return True
 
+    # 9+ 张高密度叠瓦防反手点错守卫：若所有目标牌均已确认弹起，仅多检出紧邻已选目标右侧的未点过牌，
+    # 极大概率是左牌弹起白边/光晕侵入右牌导致的视觉误检——严禁对其执行「纠偏取消」把未弹起的牌反而点弹起！
+    extra = actual_selected - target_slots
+    missing = target_slots - actual_selected
+    if (
+        len(slots) >= 9
+        and not missing
+        and extra
+        and all((e_idx - 1) in target_slots for e_idx in extra)
+    ):
+        log.debug(
+            "[红藤] 叠瓦选牌核验：目标 %s 已全部弹起，忽略右侧紧邻槽位 %s 的疑似投影误检",
+            sorted(target_slots),
+            sorted(extra),
+        )
+        return True
+
     # 精细纠偏 1 次：
     # - 仅多选 1 张时只点取消那 1 张，绝不暴力点击「重置」把已经选好的 4~5 张大牌全部放下！
     # - 仅在真正误选 >= 2 张非目标牌时才使用「重置」清盘重选；
     # - 发现漏选时直接补点漏掉的槽位。
     log.info("[红藤] 选牌核验发现偏差（期望槽位 %s，实际弹起 %s），执行精确纠偏", sorted(target_slots), sorted(actual_selected))
-    extra = actual_selected - target_slots
     if len(extra) >= 2 and "reset" in buttons:
         ctx.click_match(buttons["reset"], chk_frame, cooldown_s=0.35)
         actual_selected = set()
@@ -1739,15 +1756,43 @@ def _sell_owned_informants_in_shop(
             in_shop=True,
             slot_y=pts[slot_idx][1],
         )
-        if sell_btn is None or "宿命" in desc or "无法卖出" in desc:
-            log.info("[红藤·AI] 安全跳过出售槽位 %d（%s）：无出售按钮或含宿命词条", slot_idx + 1, name or "未知")
+        # 若动态小框偶发未框到「出售」且未见宿命，补用完整 shop_informant_popup 复检一次（防槽位 1 漏判）
+        if sell_btn is None and "宿命" not in desc and "无法卖出" not in desc:
+            n2, r2, d2, sb2 = parse_informant_popup(
+                pop_frame.image,
+                ctx.ocr,
+                in_shop=True,
+                slot_y=None,
+            )
+            if sb2 is not None:
+                sell_btn = sb2
+                if not name:
+                    name = n2
+                if not rarity:
+                    rarity = r2
+                if not desc:
+                    desc = d2
+
+        known_eff = cur_list[slot_idx] if slot_idx < len(cur_list) else None
+        known_fate = known_eff is not None and ("宿命" in known_eff.raw_text or "无法卖出" in known_eff.raw_text)
+        display_name = name
+        if (
+            not display_name
+            or display_name.startswith(("+", "＋", "×", "x", "X"))
+            or len(display_name) <= 2
+            and any(ch.isdigit() for ch in display_name)
+        ):
+            display_name = (known_eff.name if known_eff is not None and known_eff.name else "") or display_name or "未知"
+
+        if sell_btn is None or known_fate or "宿命" in desc or "无法卖出" in desc:
+            log.info("[红藤·AI] 安全跳过出售槽位 %d（%s）：无出售按钮或含宿命词条", slot_idx + 1, display_name)
             ctx.click_norm(0.50, 0.20, cooldown_s=0.22)
             continue
         log.info(
             "[红藤·AI] 商店卖卡换购：出售槽位 %d 的%s知情者「%s」",
             slot_idx + 1,
             rarity or "普通",
-            name or "未知",
+            display_name,
         )
         ctx.click_match(sell_btn, pop_frame, cooldown_s=0.60)
         sold_cnt += 1
@@ -2392,16 +2437,28 @@ def run_redvine(
                     continue
 
             # 牌桌 AI 决策（支持「常规出牌全程 AI」与「仅生死局复核」；可靠一击斩杀直接本地秒出，
-            # 若斩杀仅靠高校准放大(>1.8x)勉强过线(<1.35倍差额)，仍交由 AI 结合实测均分复核防假斩杀）
+            # 若斩杀仅靠高校准放大(>1.8x)勉强过线(<1.35倍差额)，或该牌型历史实测最高分远低于当前差额，
+            # 仍交由 AI 结合实测均分复核彻底杜绝假斩杀！）
             rec_scale = float(state.score_scale_by_hand.get(rec.hand_type, state.global_score_scale)) if rec.hand_type else 1.0
             late_pair_edge_kill = (
                 rec.hand_type == "one_pair"
                 and state.round_index >= 8
                 and rec.estimated_score < int(state.score_gap * 1.25)
             )
+            obs_max_ht = calibrator.max_real_sample(rec.hand_type) if rec.hand_type else 0
+            has_last_play_boost = (
+                state.plays_left == 1
+                and any(e.condition_tag == "last_play" and e.mult_cred > 1.0 for e in run_owned_informants)
+            )
+            unproven_vs_observed = (
+                obs_max_ht > 0
+                and not has_last_play_boost
+                and int(round(obs_max_ht * 1.30)) < state.score_gap
+            )
             reliable_win_now = bool(
                 rec.win_now
                 and not late_pair_edge_kill
+                and not unproven_vs_observed
                 and (rec_scale <= 1.8 or rec.estimated_score >= int(state.score_gap * 1.35))
             )
             want_table_ai = False
@@ -2785,19 +2842,31 @@ def run_redvine(
                 elif b_lvl > 0:
                     st.apply_drink_upgrade(ht, levels=b_lvl)
             # 战力缺口预测（中后期生死局检测）：
-            # 使用最近实测稳态单手均分（防单手天胡爆发虚高 2 倍）× 单回合出牌数，对比下一关预期目标分；
-            # 若战力不足且还缺独立乘算/有空槽，开启「危急破息连刷」死找救命乘算知情者，绝不揣着 45 线索死在 R10~R14！
+            # 使用最近实测稳态单手均分 × 单回合出牌数，对比下一关预期目标分；
+            # 有效乘算数把仅末手/零弃牌触发的条件乘算折算为 0.5 张，且只要战力不足并存在空槽/缺乘算/可卖白板/高存款(>=25)，
+            # 一律开启「危急破息连刷」找乘算核或主攻饮品，绝不揣着 41 线索死在 R10~R14！
             typical_play_sc = calibrator.typical_observed_play_score()
             max_play_sc = calibrator.max_observed_play_score()
             steady_play_sc = min(max_play_sc, typical_play_sc) if (max_play_sc > 0 and typical_play_sc > 0) else (typical_play_sc or max_play_sc)
             est_round_power = steady_play_sc * max(1, round_max_plays)
             next_est_target = int(round(max(300, last_target_score) * 1.45))
-            owned_xmult_cnt = sum(1 for e in run_owned_informants if informant_order_priority(e)[0] >= 2)
+            owned_xmult_eff = effective_xmult_score(run_owned_informants)
+            has_sellable_non_xmult = any(
+                informant_order_priority(e)[0] < 2
+                and "宿命" not in e.raw_text
+                and "无法卖出" not in e.raw_text
+                for e in run_owned_informants
+            )
             urgent_power_gap = (
                 last_round >= max(6, last_total_rounds // 2)
                 and est_round_power > 0
-                and est_round_power < int(next_est_target * 1.20)
-                and (inf_used < inf_cap or owned_xmult_cnt < 2)
+                and est_round_power < int(next_est_target * 1.25)
+                and (
+                    inf_used < inf_cap
+                    or owned_xmult_eff < 2.0
+                    or has_sellable_non_xmult
+                    or (clues or 0) >= 25
+                )
             )
             if shop_rerolled_round != last_round:
                 shop_rerolled_round = last_round
@@ -2831,7 +2900,7 @@ def run_redvine(
                 if parsed_rc is not None and 1 <= parsed_rc <= 50:
                     live_reroll_cost = parsed_rc
 
-            late_lack_xmult = last_round >= max(8, int(round(last_total_rounds * 0.55))) and owned_xmult_cnt < 2
+            late_lack_xmult = last_round >= max(7, int(round(last_total_rounds * 0.50))) and owned_xmult_eff < 2.0
             max_rerolls = 3 if (urgent_power_gap or late_lack_xmult) else (2 if ai_live_allowed else 1)
 
             # 优先尝试 AI 商店战略大脑（含战局记忆 Top-3 检索与本地合法性校验）；失败或未开启时无缝回退本地引擎

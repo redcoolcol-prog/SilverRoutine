@@ -22,6 +22,8 @@ from svhp.activities.redvine.rules import (
     TableState,
     _HAND_KEYWORDS,
     classify_shop_offer_kind,
+    effective_xmult_score,
+    informant_order_priority,
     parse_informant_effect,
     rank_label,
     score_hand,
@@ -1187,26 +1189,32 @@ def recommend_shop(
     )
 
     expected_interest = 0 if no_interest else _interest_for_clues(rem_clues)
-    owned_xmult_cnt = sum(1 for e in st.informants if e.mult_cred > 1.0)
+    owned_xmult_eff = effective_xmult_score(st.informants)
     bought_core_inf = any(
+        (o.kind if o.kind != "unknown" else classify_shop_offer_kind(o.name, o.text)) == "informant"
+        and informant_order_priority(parse_informant_effect(o.name, o.text))[0] >= 2
+        for o in buy_order
+    )
+    bought_any_inf = any(
         (o.kind if o.kind != "unknown" else classify_shop_offer_kind(o.name, o.text)) == "informant"
         for o in buy_order
     )
     # 智能刷新找核心知情者：
-    # - 危急求生期 (urgent_power_gap=True)：只要本页没买到核心知情者、还有空槽或乘算不足 2 张、且余钱够刷新+买卡，立刻刷新！
+    # - 危急求生期 (urgent_power_gap=True)：只要本页没买到独立乘算核，且余钱够刷新+买卡，
+    #   只要还有空槽、有效乘算<2.0、或余钱充裕(>=25+刷新费)，一律刷新找救命乘算/主攻饮品，绝不揣着 41 线索进生死关！
     # - 04 边沁无利息期 (no_interest=True)：无利息可吃，余额够刷新+买卡 (>= reroll_cost + 8) 且未买到知情者时直接刷新找核心卡！
     # - 常规保息期：绝不在低存款时乱刷新把钱刷干；仅当 >=25 满息 + 刷新费 + 买卡余钱且有空槽时才刷新。
     if urgent_power_gap:
         should_reroll = (
             not bought_core_inf
             and rem_clues >= reroll_cost + 6
-            and (inf_used < st.informants_cap or owned_xmult_cnt < 2)
+            and (inf_used < st.informants_cap or owned_xmult_eff < 2.0 or rem_clues >= 25 + reroll_cost)
         )
     elif no_interest:
         should_reroll = (
-            not bought_core_inf
+            not bought_any_inf
             and rem_clues >= reroll_cost + 8
-            and (inf_used < st.informants_cap or owned_xmult_cnt < 2)
+            and (inf_used < st.informants_cap or owned_xmult_eff < 2.0)
         )
     elif effective_keep_interest:
         should_reroll = (
@@ -1218,7 +1226,7 @@ def recommend_shop(
         should_reroll = (
             not buy_order
             and rem_clues >= 18 + reroll_cost
-            and (inf_used < st.informants_cap or owned_xmult_cnt < 2)
+            and (inf_used < st.informants_cap or owned_xmult_eff < 2.0)
         )
 
     if buy_order:

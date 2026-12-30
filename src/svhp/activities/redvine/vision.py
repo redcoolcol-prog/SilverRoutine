@@ -67,8 +67,8 @@ REDVINE_ROIS: dict[str, NormBox] = {
     "wax_select_footer": (0.26, 0.87, 0.74, 0.96),
     # 牌桌点击左侧知情者后弹出的说明与「出售」区域（下界 0.70 完整覆盖 02 阿芙第 6 槽弹窗）
     "informant_popup": (0.20, 0.14, 0.42, 0.70),
-    # 商店内点击左侧知情者弹出的浮层（下界扩展至 0.72 完整覆盖第 4~6 槽弹窗与「出售」按钮）
-    "shop_informant_popup": (0.212, 0.240, 0.352, 0.720),
+    # 商店内点击左侧知情者弹出的浮层（上界 0.236 避开「桌边服务」标题、右界 0.376 完整保留卡名与「出售」按钮）
+    "shop_informant_popup": (0.212, 0.236, 0.376, 0.750),
     # 商店「桌边服务」标题、底部按钮、线索余额与左右槽位（已按实机商店截图精确校准）
     "shop_title": (0.20, 0.18, 0.36, 0.265),
     "shop_footer": (0.24, 0.85, 0.76, 0.95),
@@ -800,15 +800,17 @@ def _segment_white_cards(
         right_pad = pad
         if shingled_mode and idx > 0 and seg_w < nominal_w * 0.94:
             overlap = max(0, int(round(nominal_w - seg_w)))
-            left_pad = max(pad, min(int(round(seg_w * 0.48)), overlap + 4))
+            # 10 张叠瓦时左侧弹出牌右缘+投影可伸入右侧槽位 overlap+12px，仅采样右半纯净区彻底杜绝传染误判
+            left_pad = max(pad, min(int(round(seg_w * 0.56)), overlap + 12))
             right_pad = min(pad, max(4, int(round(seg_w * 0.10))))
         ix0 = sx0 + left_pad if (sx1 - right_pad) - (sx0 + left_pad) >= 12 else sx0
         ix1 = sx1 - right_pad if (sx1 - right_pad) - (sx0 + left_pad) >= 12 else sx1
         sub = closed[:, ix0:ix1]
         run = _card_vertical_span(np.mean(sub > 0, axis=1) >= 0.35)
         if run is None or (run[1] - run[0]) < min_h:
-            # 回退到整宽白牌统计（兼容局部较暗的特殊特效牌）
-            run = _card_vertical_span(np.mean(closed[:, sx0:sx1] > 0, axis=1) >= 0.28)
+            # 叠瓦模式下回退依然严禁包含左侧重叠带 sx0:ix0，避免左牌弹起白边把右牌顶边拉高造成假弹起
+            fb_x0 = ix0 if (shingled_mode and idx > 0 and seg_w < nominal_w * 0.94) else sx0
+            run = _card_vertical_span(np.mean(closed[:, fb_x0:sx1] > 0, axis=1) >= 0.22)
             if run is None or (run[1] - run[0]) < min_h:
                 # 回退到银灰大理石流纹牌掩码（精准定位混沌牌上下边与选中弹起态）
                 s_run = _card_vertical_span(np.mean(stone_closed[:, ix0:ix1] > 0, axis=1) >= 0.45)
@@ -1454,12 +1456,13 @@ def parse_informant_popup(
     """解析点击左侧知情者后弹出的浮层：(名称, 稀有度, 说明全文, 出售按钮)。"""
     lines: list[OcrBox] = []
     if in_shop and slot_y is not None:
-        # 按当前点击槽位纵坐标动态贴合黑框弹窗，右界收紧至 0.352 彻底躲开右侧商店商品/「桌边服务」标题串扰
+        # 精确贴合当前槽位高度（实测「出售」中心 y == slot_y）：上界收紧至 slot_y-0.025 且 >=0.236，
+        # 彻底避开上方「桌边服务」标题与上一行商品卡文字；右界 0.376 完整保留 4 字卡名与「出售」按钮
         dyn_roi: NormBox = (
             0.212,
-            round(max(0.220, float(slot_y) - 0.045), 4),
-            0.352,
-            round(min(0.760, float(slot_y) + 0.235), 4),
+            round(max(0.236, float(slot_y) - 0.025), 4),
+            0.376,
+            round(min(0.760, float(slot_y) + 0.225), 4),
         )
         lines = ocr.read(image, roi=dyn_roi, use_cache=False)
     if not lines:
@@ -1467,18 +1470,27 @@ def parse_informant_popup(
         lines = ocr.read(image, roi=REDVINE_ROIS[roi_key], use_cache=False)
     if not lines:
         return "", "", "", None
+
     sell_btn = find_text(lines, ["出售"], min_confidence=0.65)
-    body = [
-        b.text.strip()
-        for b in lines
-        if b.text
-        and b.text.strip()
-        and "出售" not in b.text
-        and not re.fullmatch(r"\d+", b.text.strip())
-        and not re.fullmatch(r"[A-Za-z0-9\s]{4,}", b.text.strip())
-    ]
+    _shop_bg_exact = frozenset({"桌边服务", "卓边服务", "商店", "下一回合", "更换", "刷新", "购买", "免费", "已售罄", "暂无道具", "暂无商品"})
+
+    body: list[str] = []
+    for b in lines:
+        txt = str(b.text or "").strip()
+        if not txt or "出售" in txt:
+            continue
+        if re.fullmatch(r"\d+", txt) or re.fullmatch(r"[A-Za-z0-9\s]{4,}", txt):
+            continue
+        if in_shop:
+            compact = re.sub(r"\s+", "", txt)
+            if compact in _shop_bg_exact:
+                continue
+        body.append(txt)
+
     if not body:
+        # 若商店内确实识别到了「出售」按钮，绝不因背景词过滤而把真实出售按钮丢弃
         return "", "", "", sell_btn
+
     name = body[0]
     rarity = ""
     desc_parts: list[str] = []
@@ -1488,17 +1500,18 @@ def parse_informant_popup(
         else:
             desc_parts.append(t)
     desc = " ".join(desc_parts)
+
     if in_shop:
-        # 商店背景防串扰守卫：弹窗未真正弹开时，绝不把背景「桌边服务」标题、饮品名或括号附魔碎片误存为知情者
         clean_nm = re.sub(r"\s+", "", name)
         full_txt = f"{clean_nm}{desc}"
         bg_noise = (
-            clean_nm in ("桌边服务", "卓边服务", "商店", "下一回合", "更换", "刷新")
+            clean_nm in _shop_bg_exact
             or clean_nm.startswith(("(", "（", "[", "【"))
             or any(clean_nm.endswith(sfx) for sfx in ("拉格", "汽水", "啤酒", "鸡尾酒", "红酒"))
         )
         if bg_noise:
-            return "", "", "", None
+            # 若存在「出售」按钮，仍保留按钮但清空污染名称，绝不误判为无出售按钮导致槽位永远卖不掉
+            return ("", "", desc, sell_btn) if sell_btn is not None else ("", "", "", None)
         has_fate = ("宿命" in full_txt) or ("无法卖出" in full_txt)
         has_effect_kw = any(
             kw in full_txt

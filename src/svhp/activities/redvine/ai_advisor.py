@@ -39,10 +39,13 @@ from svhp.activities.redvine.rules import (
     StrategyDirective,
     TableState,
     classify_shop_offer_kind,
+    effective_xmult_score,
     informant_order_priority,
+    informant_role_tag,
     parse_informant_effect,
     rank_label,
     score_hand,
+    score_owned_informant,
 )
 from svhp.config import DATA_DIR
 
@@ -512,6 +515,25 @@ def fetch_available_models(
 
         if status in (401, 403):
             return False, [], f"API Key 验证失败（HTTP {status}），请检查 Key 是否正确或已开通权限。"
+        # 对中转站瞬态服务端错误（HTTP 429/502/503/504，如 billing_service_error）在总超时预算内短退避重试最多 2 次
+        transient_delays = (0.6, 1.2)
+        for delay_s in transient_delays:
+            if status not in (429, 502, 503, 504):
+                break
+            rem_transient = deadline - time.perf_counter()
+            if rem_transient < delay_s + 2.5:
+                break
+            self._sleep_fn(delay_s)
+            rem_after_sleep = deadline - time.perf_counter()
+            if rem_after_sleep < 2.0:
+                break
+            status, body, used_url = self._post_with_path_fallback(
+                used_url,
+                headers,
+                base_payload,
+                timeout_s=rem_after_sleep,
+            )
+
         if status < 200 or status >= 300:
             snippet = re.sub(r"\s+", " ", body or "")[:140]
             return False, [], f"获取模型列表失败（HTTP {status}）：{snippet or '该接口可能未开放 /models，可在模型框手动输入名称'}"
@@ -728,9 +750,11 @@ class OpenAICompatClient:
         settings: AISettings,
         *,
         transport: TransportFn | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.settings = settings.normalized()
         self._transport: TransportFn = transport or _default_urllib_transport
+        self._sleep_fn = sleep_fn
         self.last_attempts: int = 0
         self.last_usage: dict[str, int] = {}
 
@@ -848,6 +872,25 @@ class OpenAICompatClient:
                 timeout_s=rem_after_400,
             )
 
+        # 对中转站瞬态服务端错误（HTTP 429/502/503/504，如 billing_service_error）在总超时预算内短退避重试最多 2 次
+        transient_delays = (0.6, 1.2)
+        for delay_s in transient_delays:
+            if status not in (429, 502, 503, 504):
+                break
+            rem_transient = deadline - time.perf_counter()
+            if rem_transient < delay_s + 2.5:
+                break
+            self._sleep_fn(delay_s)
+            rem_after_sleep = deadline - time.perf_counter()
+            if rem_after_sleep < 2.0:
+                break
+            status, body, used_url = self._post_with_path_fallback(
+                used_url,
+                headers,
+                base_payload,
+                timeout_s=rem_after_sleep,
+            )
+
         if status < 200 or status >= 300:
             snippet = re.sub(r"\s+", " ", body or "")[:160]
             raise AIClientError(f"HTTP {status}（{_safe_host(used_url)}）：{snippet or '请求失败'}")
@@ -932,14 +975,15 @@ class AIShopPlan:
 _SHOP_SYSTEM_PROMPT = """你是肉鸽扑克构筑玩法「红藤秘弈」（传闻×可信度计分，类 Balatro）的商店参谋。请极简思考、快速决策，严禁冗长推理，仅输出单个精简 JSON。
 
 输入格式：
-- owned_informants 每项为 "0-based槽位:名称[宿命禁卖](描述)"；
-- shop_offers 每项为 "0-based槽位[kind/品类,价格或免费或已售罄] 名称:描述"。
+- owned_informants 每项为 "0-based槽位:名称[角色标签][宿命禁卖](描述)"；
+- shop_offers 每项为 "0-based槽位[kind/品类,角色标签,价格或免费或已售罄] 名称:描述"。
 
 核心规则：
-1. 得分=(传闻)×(可信度)×独立乘算。中后期(R4+)必须拿到2张独立乘算(×可信度)或成长核并填满知情者槽位，否则必死于R10+！
-2. 策略：R1~R2立起步战力并守5/10/15/20/25利息(04边沁无利息)；优先买知情者(特别是乘算核)填满槽位，严禁在知情者未满槽或乘算<2张时把钱花光买零碎饮品/火漆！饮品优先升两对/三二互补/同花/顺子等高上限主攻牌型，切勿无脑狂买低上限的成对饮品！R7+或战力告急时打破利息急找乘算，allow_auto_sell=true且满槽时可卖最弱非宿命白板换乘算神卡。换购乘算卡务必核对触发条件与当前主攻牌型/花色一致，严禁卖通用乘算换条件不符的卡(如两对流派误买顺子/同花限定乘算)。
-3. 经济与刷新：参考economy_hint，只要超额线索(超出25满息的部分)>=刷新费且商店无强核、且独立乘算<2张(或战力危急)，必须设should_reroll=true去找乘算核，严禁囤积>30线索整局不刷！
-4. 免费与满槽硬规则：标注「免费」且非「已售罄」的商品为0线索白拿，有空槽或可腾槽且有益时优先购入！sell_owned_slots**仅用于腾出知情者槽位买更好的新知情者(informant)**，绝不要卖知情者去买不占知情者槽位的火漆(wax)或饮品(drink)！满槽(如5/5)且想买免费/强力新informant时，必须同时把最弱非宿命旧卡0-based槽位写入sell_owned_slots并把新卡写入buy_slots。严禁买已售罄/超预算/满槽卡；严禁卖标有「宿命禁卖」的卡；allow_auto_sell=false时sell_owned_slots必须为[]。
+1. 得分=(传闻)×(可信度)×独立乘算。中后期(R4+)必须拿到≥2张常驻/成长独立乘算核([乘算核]/[成长乘算])并填满知情者槽位，否则必死于R10+！注意[末手乘算](仅最后1手×3)前3手不生效，仅算0.5张乘算！
+2. 严禁自杀换卡：绝不允许卖掉[乘算核]/[成长乘算](如火漆收藏家、博爱、加冕)去换[白板](如霜雪之冠、血蔷之冠、储君之冠)！满槽换购只允许卖[白板]/[经济]去换[乘算核]/[成长乘算]，且务必核对触发条件与主攻牌型一致。
+3. 策略与饮品：R1~R2立起步战力并守5/10/15/20/25利息(04边沁无利息)；优先买知情者填满槽位。当知情者已满槽或有超额线索(>25)时，遇到主攻高上限牌型(两对/三二互补/同花/顺子)的拉格汽水饮品应积极购入抬升基础等级(勿整局0饮品，但切勿无脑狂买低上限成对饮品)。
+4. 经济与刷新：参考economy_hint，只要超额线索>=刷新费(或战力危急/后期有效乘算<2.0)且本页无强核，必须设should_reroll=true去找乘算核，严禁囤积>25线索不刷！且should_reroll必须与reason一致。
+5. 免费与满槽硬规则：标注「免费」且非「已售罄」的商品为0线索白拿，有益且有槽(或可卖更弱白板)时优先购入！sell_owned_slots仅用于腾槽买更好的新知情者(informant)，绝不卖知情者买火漆/饮品；严禁买已售罄/超预算/满槽卡；严禁卖[宿命禁卖]卡；allow_auto_sell=false时sell_owned_slots必须为[]。
 
 严格输出JSON：
 {"sell_owned_slots":[0-based槽位或空],"buy_slots":[按顺位0-based商品槽位或空],"should_reroll":false,"strategy":{"archetype":"流派简称","target_hands":["flush/full_house/straight/two_pair/one_pair/three_of_a_kind等"],"target_suit":"star/moon/feather/rose或null","prefer_ranks":[2..14],"hold_ranks":[2..14],"prefer_zero_discard":false,"wax_priority":"suit_convert/play_buff/hold_buff/destroy/copy/clue_double或空","preferred_order":["仅在存在复制相邻/上方/下方等位置联动卡时按名称从上到下列出，否则[]"]},"reason":"<=40字中文理由"}"""
@@ -1043,7 +1087,53 @@ def _validate_shop_plan(
             if len(sell_slots) >= 2:
                 break
 
-    # 2) 模拟预算与槽位，逐项校验 buy_slots
+    # 2) 预判 AI 拟购入的新知情者档位，严禁“卖乘算/成长核换普通白板”的自杀决策！
+    raw_buy_infs: list[InformantEffect] = []
+    if isinstance(raw.get("buy_slots"), (list, tuple)):
+        for b in raw["buy_slots"]:
+            try:
+                slot = int(b)
+            except Exception:
+                continue
+            off = offer_by_slot.get(slot)
+            if off is None or off.sold_out or off.price < 0:
+                continue
+            k = off.kind if off.kind != "unknown" else classify_shop_offer_kind(off.name, off.text)
+            if k == "informant":
+                raw_buy_infs.append(parse_informant_effect(off.name, off.text))
+
+    buying_any_xmult = any(informant_order_priority(e)[0] >= 2 for e in raw_buy_infs)
+    best_new_inf_val = max((score_owned_informant(e) for e in raw_buy_infs), default=0.0)
+
+    if sell_slots and raw_buy_infs:
+        kept_sells: list[int] = []
+        for idx in sell_slots:
+            eff = owned_informants[idx]
+            old_tier = informant_order_priority(eff)[0]
+            old_val = score_owned_informant(eff)
+            old_role = informant_role_tag(eff)
+            # 硬红线 1：严禁卖掉在场乘算/成长乘算核（层级>=2）去换普通非乘算白板！
+            if old_tier >= 2 and not buying_any_xmult:
+                log.info(
+                    "[红藤·AI] 安全拦截：严禁出售%s知情者「%s」(槽位 %d) 去换非乘算普通白板",
+                    old_role,
+                    eff.name,
+                    idx + 1,
+                )
+                continue
+            # 硬红线 2：非乘算换非乘算时，严禁卖明显更强的非经济旧卡去换更弱白板
+            if not buying_any_xmult and old_role != "经济" and old_val >= best_new_inf_val + 4.0:
+                log.info(
+                    "[红藤·AI] 安全拦截：拒绝出售较高价值旧卡「%s」(评 %.1f) 去换低价值白板(评 %.1f)",
+                    eff.name,
+                    old_val,
+                    best_new_inf_val,
+                )
+                continue
+            kept_sells.append(idx)
+        sell_slots = kept_sells
+
+    # 3) 模拟预算与槽位，逐项校验 buy_slots
     est_sell_refund = len(sell_slots) * 2
     rem_clues = max(0, int(clues)) + est_sell_refund
     inf_used = max(0, int(state.informants_used) - len(sell_slots))
@@ -1106,8 +1196,21 @@ def _validate_shop_plan(
                 wax_u2 += 1
         buy_slots = safe_buys
 
-    # 3) 校验刷新建议（不超刷新上限；危急/后期缺乘算时放宽刷后余量至 2 线索，因为商店常刷免费卡且可卖白板回血）
+    # 4) 校验刷新建议（不超刷新上限；危急/后期缺乘算时放宽刷后余量至 2 线索，因为商店常刷免费卡且可卖白板回血）
     want_reroll = bool(raw.get("should_reroll", False))
+    bought_xmult_final = any(
+        informant_order_priority(parse_informant_effect(offer_by_slot[s].name, offer_by_slot[s].text))[0] >= 2
+        for s in buy_slots
+        if (
+            offer_by_slot[s].kind
+            if offer_by_slot[s].kind != "unknown"
+            else classify_shop_offer_kind(offer_by_slot[s].name, offer_by_slot[s].text)
+        )
+        == "informant"
+    )
+    # 防囤钱暴毙：战力危急且未买到乘算核、手头仍有充裕线索(>=刷新费+15)时，强制补刷寻找乘算核
+    if not want_reroll and urgent_reroll and not bought_xmult_final and rem_clues >= int(reroll_cost) + 15:
+        want_reroll = True
     min_after_reroll = 2 if urgent_reroll else 4
     can_reroll = (
         want_reroll
@@ -1191,7 +1294,7 @@ def plan_shop_with_ai(
         or state.hand_bonus_cred.get(ht, 0.0) > 0
     }
     owned_payload = [
-        f"{idx}:{eff.name or f'知情者{idx + 1}'}{'[宿命禁卖]' if ('宿命' in eff.raw_text or '无法卖出' in eff.raw_text) else ''}({eff.raw_text[:55]})"
+        f"{idx}:{eff.name or f'知情者{idx + 1}'}[{informant_role_tag(eff)}]{'[宿命禁卖]' if ('宿命' in eff.raw_text or '无法卖出' in eff.raw_text) else ''}({eff.raw_text[:55]})"
         for idx, eff in enumerate(owned_informants)
     ]
     kind_zh_map = {"informant": "知情者", "drink": "饮品", "wax": "火漆", "unknown": "未知"}
@@ -1199,8 +1302,11 @@ def plan_shop_with_ai(
     for o in offers:
         kind = o.kind if o.kind != "unknown" else classify_shop_offer_kind(o.name, o.text)
         price_tag = "已售罄" if o.sold_out else ("免费" if int(o.price) == 0 else f"{int(o.price)}线索")
+        role_suffix = ""
+        if kind == "informant" and not o.sold_out:
+            role_suffix = f",{informant_role_tag(parse_informant_effect(o.name, o.text))}"
         offers_payload.append(
-            f"{int(o.slot_index)}[{kind}/{kind_zh_map.get(kind, kind)},{price_tag}] {o.name}:{o.text[:68]}"
+            f"{int(o.slot_index)}[{kind}/{kind_zh_map.get(kind, kind)}{role_suffix},{price_tag}] {o.name}:{o.text[:68]}"
         )
     suit_payload = (
         " ".join(f"{SUIT_NAMES_ZH.get(s, s)}{int(deck_suit_counts.get(s, 0))}" for s in SUITS)
@@ -1212,20 +1318,20 @@ def plan_shop_with_ai(
     if observed_hand_scores:
         power_str = f"{power_str} {observed_hand_scores}"
 
-    xmult_count = sum(1 for eff in owned_informants if informant_order_priority(eff)[0] >= 2)
+    xmult_eff = effective_xmult_score(owned_informants)
     interest_cap = 0 if int(state.character_index) == 4 else 25
     free_clues = max(0, int(clues) - interest_cap)
     economy_hint = ""
-    late_lack_xmult = state.round_index >= max(8, int(round(state.total_rounds * 0.55))) and xmult_count < 2
+    late_lack_xmult = state.round_index >= max(7, int(round(state.total_rounds * 0.50))) and xmult_eff < 2.0
     if urgent_power_gap:
-        economy_hint = f"战力危急!当前乘算仅{xmult_count}张,立即破息买核或刷新找×可信度乘算(满槽卖普通白板)"
+        economy_hint = f"战力危急!当前有效乘算{xmult_eff:g}张,立即破息买乘算核/主攻饮品或刷新找×可信度乘算(满槽卖非宿命白板)"
     elif late_lack_xmult and int(clues) >= int(reroll_cost) + 4:
         extra_tag = f"超额{free_clues}线索" if free_clues >= int(reroll_cost) else f"余{int(clues)}线索"
-        economy_hint = f"已到后期R{state.round_index}/{state.total_rounds}却仅{xmult_count}张乘算!{extra_tag}务必刷新并卖普通白板找第2张×可信度乘算核"
-    elif state.round_index >= 5 and xmult_count < 2 and free_clues >= int(reroll_cost):
-        economy_hint = f"乘算仅{xmult_count}张!超额{free_clues}线索可免费买/刷不损满息"
+        economy_hint = f"已到后期R{state.round_index}/{state.total_rounds}却仅{xmult_eff:g}张有效乘算!{extra_tag}务必刷新并卖非宿命白板找第2张常驻×可信度乘算核"
+    elif state.round_index >= 5 and xmult_eff < 2.0 and free_clues >= int(reroll_cost):
+        economy_hint = f"有效乘算仅{xmult_eff:g}张!超额{free_clues}线索可免费买/刷不损满息"
     elif free_clues >= int(reroll_cost):
-        economy_hint = f"超额{free_clues}线索可自由消费或刷新不损满息"
+        economy_hint = f"超额{free_clues}线索可自由消费(主攻饮品/换更强核)或刷新不损满息"
 
     user_payload: dict[str, Any] = {
         "character": CHARACTER_TRAITS_ZH.get(int(state.character_index), CHARACTER_TRAITS_ZH[0]),
@@ -1236,7 +1342,7 @@ def plan_shop_with_ai(
         "reroll": f"{int(reroll_cost)}线索({int(rerolls_used)}/{int(max_rerolls)})",
         "slots": {"informants": f"{state.informants_used}/{state.informants_cap}", "wax": f"{state.wax_used}/{state.wax_cap}"},
         "allow_auto_sell": bool(cfg.allow_auto_sell),
-        "xmult_count": int(xmult_count),
+        "xmult_count": xmult_eff,
         "power": power_str,
         "owned_informants": owned_payload,
         "shop_offers": offers_payload,
