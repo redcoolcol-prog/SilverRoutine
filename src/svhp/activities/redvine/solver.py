@@ -935,10 +935,10 @@ def _score_single_offer(
         if state.informants_used >= save_slot_threshold and not is_tier0_or_1 and eff.add_cred < 8.0:
             score = min(score, 4.0)
             reasons.append("留槽等T0乘算")
-        elif in_early_save and not is_tier0_or_1 and (state.informants_used >= 1 or effective_clues < 12):
+        elif offer.price > 0 and in_early_save and not is_tier0_or_1 and (state.informants_used >= 1 or effective_clues < 12):
             score = min(score, 4.0)
             reasons.append("前期R1-R2存钱滚利息")
-        elif state.round_index <= 4 and state.informants_used >= 2 and not is_tier0_or_1 and eff.add_cred < 6.0 and eff.add_rumor < 50:
+        elif offer.price > 0 and state.round_index <= 4 and state.informants_used >= 2 and not is_tier0_or_1 and eff.add_cred < 6.0 and eff.add_rumor < 50:
             score = min(score, 4.2)
             reasons.append("已有起步战力，前期省钱冲满息")
         elif state.informants_used == 0 and (is_tier0_or_1 or eff.add_cred >= 3.0 or eff.add_rumor >= 25):

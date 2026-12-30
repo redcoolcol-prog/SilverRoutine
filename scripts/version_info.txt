@@ -1,12 +1,12 @@
 # UTF-8
 #
-# PyInstaller Windows EXE 版本元数据（SilverRoutine v1.0.3）
+# PyInstaller Windows EXE 版本元数据（SilverRoutine v1.0.31）
 # 参考：https://pyinstaller.org/en/stable/usage.html#capturing-windows-version-data
 
 VSVersionInfo(
     ffi=FixedFileInfo(
-        filevers=(1, 0, 3, 0),
-        prodvers=(1, 0, 3, 0),
+        filevers=(1, 0, 31, 0),
+        prodvers=(1, 0, 31, 0),
         mask=0x3F,
         flags=0x0,
         OS=0x40004,
@@ -22,12 +22,12 @@ VSVersionInfo(
                     [
                         StringStruct("CompanyName", "SilverRoutine Open Source"),
                         StringStruct("FileDescription", "SilverRoutine — 白银之城轻量纯视觉日常与玩法副驾"),
-                        StringStruct("FileVersion", "1.0.3.0"),
+                        StringStruct("FileVersion", "1.0.31.0"),
                         StringStruct("InternalName", "SilverRoutine"),
                         StringStruct("LegalCopyright", "MIT License"),
                         StringStruct("OriginalFilename", "SilverRoutine.exe"),
                         StringStruct("ProductName", "SilverRoutine"),
-                        StringStruct("ProductVersion", "1.0.3.0"),
+                        StringStruct("ProductVersion", "1.0.31.0"),
                     ],
                 )
             ]

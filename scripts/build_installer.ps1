@@ -273,7 +273,7 @@ print(rh)
             }
         )
     }
-    $ManifestJson = ($ManifestObj | ConvertTo-Json -Depth 6) + "`n"
+    $ManifestJson = (($ManifestObj | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
     [System.IO.File]::WriteAllText($ManifestPath, $ManifestJson, (New-Object System.Text.UTF8Encoding($false)))
 
     Write-Host "[SilverRoutine] 发行产物全部就绪：" -ForegroundColor Green
