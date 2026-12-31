@@ -1892,8 +1892,31 @@ def _apply_compiled_effect(base: InformantEffect, compiled: Mapping[str, Any]) -
     req_ranks = _clean_ranks(compiled.get("required_ranks"), base.required_ranks)
     face_only = bool(compiled.get("face_only", base.face_only))
 
-    # 没有任何可量化增益时保持保守不误激活
+    # 没有任何可量化增益时：
+    # - 成长叠层卡（tag=="scaling"，如刚入手初始 ×1.00 的蛰伏者）直接以 0/1.0 激活为 scaling，
+    #   避免回退到含噪点数值的 base 且误打印 unmodeled；
+    # - 其余非成长卡保持保守不误激活。
     if add_rumor == 0 and add_cred <= 0.0 and mult_cred <= 1.0 and hold_mult <= 1.0:
+        if tag == "scaling":
+            return InformantEffect(
+                name=base.name,
+                raw_text=base.raw_text,
+                add_rumor=0,
+                add_cred=0.0,
+                mult_cred=1.0,
+                required_hand=req_hand_clean,
+                excluded_hand=base.excluded_hand,
+                required_suit=req_suit_clean,
+                required_ranks=req_ranks,
+                parity=base.parity,
+                face_only=face_only,
+                trigger_scope=scope,
+                max_cards=base.max_cards,
+                conditional_uncertain=False,
+                condition_tag="scaling",
+                hold_trigger_ranks=hold_ranks,
+                hold_trigger_mult=1.0,
+            )
         return base
 
     return InformantEffect(

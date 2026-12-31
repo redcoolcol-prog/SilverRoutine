@@ -5220,6 +5220,101 @@ def test_solver_prefer_ranks_never_blocks_4card_flush_full_discard():
     assert rec.indices == (3, 4, 5, 7), f"4 张同花听牌应一次性弃掉全部 4 张非星辰杂牌，实际仅弃了 {rec.indices}"
 
 
+def test_tongxin_lager_fallback_is_flush_and_scaling_initial_one_activates_cleanly():
+    """回归 1.0.32 发布前审查：同心拉格兜底为同花(flush)；初始 ×1.00 成长卡干净激活为 scaling 而非回退 unmodeled。"""
+    from svhp.activities.redvine.ai_advisor import _apply_compiled_effect
+
+    assert parse_drink_upgrade("同心拉格", "")[0] == "flush"
+    assert parse_drink_upgrade("烟熏拉格", "")[0] == "full_house"
+
+    base_zhefu = parse_informant_effect("蛰伏者", "每使用1张火漆获得×1.51可信度，若本回合未使用则重置")
+    compiled_init = {"condition_tag": "scaling", "add_rumor": 0, "add_cred": 0.0, "mult_cred": 1.0, "trigger_scope": "hand"}
+    out = _apply_compiled_effect(base_zhefu, compiled_init)
+    assert out.condition_tag == "scaling"
+    assert out.conditional_uncertain is False
+    assert out.mult_cred == pytest.approx(1.0)
+
+
+def test_scan_informants_retries_duplicate_popup_from_swallowed_click():
+    """回归进桌动画吞点击读串 Bug：槽位 2 初次读到与槽位 1 相同的旧浮层时，自动补点一次并读出真实知情者。"""
+    from svhp.activities.redvine.runner import _scan_and_prune_informants
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    popup_roi = _roi_key("informant_popup")
+
+    class _SeqPopupOcr:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def read(self, _img, *, roi=None, use_cache=None):
+            if roi is None:
+                return []
+            key = tuple(round(float(v), 4) for v in roi)
+            if key != popup_roi:
+                return []
+            self.calls += 1
+            if self.calls in (1, 2):
+                # 第 1 次是槽位 1，第 2 次模拟吞点击仍停留在槽位 1 的「特权」浮层
+                return [_ocr_box("特权", 500, 220), _ocr_box("普通", 500, 260), _ocr_box("每回合可免费刷新商店1次", 500, 310)]
+            # 第 3 次为补点重抓，正确切换至槽位 2 的「火漆收藏家」
+            return [_ocr_box("火漆收藏家", 500, 220), _ocr_box("罕见", 500, 260), _ocr_box("当前可信度×1.45", 500, 310)]
+
+    ocr = _SeqPopupOcr()
+    ctx = BotContext(
+        _StaticSource(img),
+        ocr=ocr,
+        input_backend=DryRunInput(),
+        dry_run=False,
+        **_fast_time_kwargs(),
+    )
+    st = TableState(informants_used=2, informants_cap=5)
+    effects, _sold = _scan_and_prune_informants(ctx, st, allow_sell=False, reorder=False)
+    assert [e.name for e in effects] == ["特权", "火漆收藏家"]
+    assert ocr.calls == 3
+
+
+def test_result_skip_and_exit_same_button_clicked_once_and_hold_keep_avoids_play_cards():
+    """回归结算页「跳过并退出」重复点击两次，以及留手火漆「熄迹」严禁贴在即将打出的对子核心牌上。"""
+    from svhp.activities.redvine.rules import HandCard
+    from svhp.activities.redvine.runner import _pick_wax_target_indices
+
+    # 1) 留手火漆 hold_keep 传入即将打出的对子 10 下标 (2, 3) 时，绝不选中 ☾10 / ✦10
+    raw_cards = [
+        _c(14, "moon"), _c(12, "rose"), _c(10, "moon"), _c(10, "star"),
+        _c(5, "star"), _c(4, "star"), _c(3, "rose"), _c(2, "moon"),
+    ]
+    hcards = [HandCard(card=c, slot_index=i, rect=(0, 0, 10, 10), center=(5, 5)) for i, c in enumerate(raw_cards)]
+    picked = _pick_wax_target_indices(hcards, 1, "hold_keep", None, preferred_indices=(2, 3))
+    assert picked == (7,), f"留手火漆应贴在非出牌低牌 ☾2(槽7)，绝不能贴到即将打出的 ☾10/✦10：{picked}"
+
+    # 2) 结算页只有单个「跳过并退出」按钮（同时命中 skip 与 exit）：整个结算只点击 1 次该按钮！
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    ocr = _FakeOcr({
+        _roi_key("result_footer"): [
+            _ocr_box("跳过并退出", 620, 990),
+            _ocr_box("领取奖励", 1120, 990),
+        ],
+        _roi_key("result_center"): [_ocr_box("本次结算完成", 960, 520)],
+    })
+    backend = DryRunInput()
+    ctx = BotContext(
+        _StaticSource(img),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=False,
+        **_fast_time_kwargs(),
+    )
+    msg = run_redvine(
+        ctx,
+        RedvineConfig(entry_mode="table", loops=1, claim_rewards=False, ai_memory_enabled=False),
+        max_steps=5,
+    )
+    assert "已完成 1/1 局" in msg
+    skip_exit_clicks = [a for a in backend.actions if a["kind"] == "click" and a["x"] == 620 and a["y"] == 990]
+    assert len(skip_exit_clicks) == 1, f"「跳过并退出」同一按钮只应点击 1 次，实际点击了：{skip_exit_clicks}"
+
+
+
 
 
 

@@ -1443,7 +1443,7 @@ _DRINK_NAME_HAND_FALLBACK: dict[str, str] = {
     "四彩拉格": "four_of_a_kind",
     "孤独拉格": "high_card",
     "烟熏拉格": "full_house",
-    "同心拉格": "full_house",
+    "同心拉格": "flush",
     "五月拉格": "straight",
     "双料拉格": "two_pair",
     "三花拉格": "three_of_a_kind",

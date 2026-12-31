@@ -1553,6 +1553,7 @@ def _scan_and_prune_informants(
 
     scanned: list[tuple[int, InformantEffect, str, float]] = []
     last_frame = ctx.last_frame
+    prev_popup_sig: tuple[str, str] | None = None
     for slot_idx in range(count):
         ctx.check_stop()
         pt = slot_points[slot_idx]
@@ -1568,9 +1569,27 @@ def _scan_and_prune_informants(
             in_shop=in_shop,
             slot_y=pt[1] if in_shop else None,
         )
+        # 防进桌发牌动画吞点击导致连续槽位读串上一张卡的旧浮层：若与上一槽完全相同，补等并重点击 1 次确认
+        if slot_idx > 0 and (name or desc) and (name, desc) == prev_popup_sig:
+            ctx.sleep(0.25)
+            ctx.click_norm(*pt, cooldown_s=0.38)
+            try:
+                retry_frame = ctx.grab()
+                last_frame = retry_frame
+                r_name, r_rar, r_desc, _ = parse_informant_popup(
+                    retry_frame.image,
+                    ctx.ocr,
+                    in_shop=in_shop,
+                    slot_y=pt[1] if in_shop else None,
+                )
+                if r_name or r_desc:
+                    name, rarity, desc = r_name, r_rar, r_desc
+            except BlackFrameError:
+                pass
         if not name and not desc:
             log.info("[红藤] 扫描知情者 %d/%d：弹窗未检出文字，跳过该槽", slot_idx + 1, count)
             continue
+        prev_popup_sig = (name, desc)
         eff = parse_informant_effect(name, desc)
         if enhance_fn is not None:
             eff = enhance_fn(eff)
@@ -1674,6 +1693,7 @@ def _try_swap_weak_informant_in_shop(
     slot_points = compute_informant_slot_points(count, in_shop=True)
     scanned: list[tuple[int, InformantEffect, str, float, bool]] = []
 
+    prev_shop_sig: tuple[str, str] | None = None
     for slot_idx in range(count):
         ctx.check_stop()
         ctx.click_norm(*slot_points[slot_idx], cooldown_s=0.36)
@@ -1687,8 +1707,24 @@ def _try_swap_weak_informant_in_shop(
             in_shop=True,
             slot_y=slot_points[slot_idx][1],
         )
+        if slot_idx > 0 and (name or desc) and (name, desc) == prev_shop_sig:
+            ctx.sleep(0.25)
+            ctx.click_norm(*slot_points[slot_idx], cooldown_s=0.38)
+            try:
+                retry_frame = ctx.grab()
+                r_name, r_rar, r_desc, r_sell = parse_informant_popup(
+                    retry_frame.image,
+                    ctx.ocr,
+                    in_shop=True,
+                    slot_y=slot_points[slot_idx][1],
+                )
+                if r_name or r_desc:
+                    name, rarity, desc, sell_btn = r_name, r_rar, r_desc, r_sell
+            except BlackFrameError:
+                pass
         if not name and not desc:
             continue
+        prev_shop_sig = (name, desc)
         eff = parse_informant_effect(name, desc)
         can_sell, owned_val = should_sell_for_shop_upgrade(eff, rarity, target_offer_score)
         can_sell = can_sell and (sell_btn is not None)
@@ -1889,6 +1925,7 @@ def run_redvine(
     wax_discard_checked_round = -1
     wax_select_stuck = 0
     pending_wax_inst: WaxInstruction | None = None
+    pending_wax_pref_indices: tuple[int, ...] = ()
     round_protected_play_keys: set[tuple[int, str]] = set()
     round_hold_keys: set[tuple[int, str]] = set()
     informant_prune_last_round = -99
@@ -1962,7 +1999,7 @@ def run_redvine(
         nonlocal informant_order_dirty, last_sorted_informant_count, current_directive, last_ai_reason, last_clues_seen
         nonlocal last_table_ai_sig, last_table_ai_override
         nonlocal last_round, last_total_rounds, last_target_score, round_max_plays, last_slot_state
-        nonlocal wax_attempts_round, wax_attempts_count, wax_pre_checked_round, wax_discard_checked_round, wax_select_stuck, pending_wax_inst
+        nonlocal wax_attempts_round, wax_attempts_count, wax_pre_checked_round, wax_discard_checked_round, wax_select_stuck, pending_wax_inst, pending_wax_pref_indices
         nonlocal informant_prune_last_round, select_verify_retries, speed_bumped, pending_score_check
         tracker.reset_run(character_index=active_character_index)
         calibrator.reset()
@@ -1979,6 +2016,7 @@ def run_redvine(
         round_protected_play_keys.clear()
         round_hold_keys.clear()
         pending_wax_inst = None
+        pending_wax_pref_indices = ()
         shop_rerolled_round = -1
         shop_rerolls_in_round = 0
         shop_swaps_in_round = 0
@@ -2448,6 +2486,7 @@ def run_redvine(
                 if pre_inst is not None:
                     wax_attempts_count += 1
                     pending_wax_inst = pre_inst
+                    pending_wax_pref_indices = rec.indices if (rec.action == "play" and rec.indices) else ()
                     actions_taken += 1
                     ctx.sleep(0.55)
                     continue
@@ -2498,8 +2537,10 @@ def run_redvine(
                     tuple(c.key for c in cards),
                     frozenset(round_hold_keys),
                 )
+                reused_table_ai = False
                 if table_ai_sig == last_table_ai_sig and last_table_ai_override is not None:
                     ai_override = last_table_ai_override
+                    reused_table_ai = True
                 else:
                     top_play_payload = [
                         {
@@ -2593,15 +2634,16 @@ def run_redvine(
                             reason=f"{tag_prefix}：{ai_override.reason}",
                             alternatives=rec.alternatives,
                         )
-                    diag_tag = f", {ai_override.diag}" if ai_override.diag else ""
-                    log.info(
-                        "[红藤·AI] %s (%.0fms%s) -> %s（%s）",
-                        tag_prefix,
-                        ai_override.elapsed_ms,
-                        diag_tag,
-                        rec.summary_text(cfg.advisor_display),
-                        ai_override.reason,
-                    )
+                    if not reused_table_ai:
+                        diag_tag = f", {ai_override.diag}" if ai_override.diag else ""
+                        log.info(
+                            "[红藤·AI] %s (%.0fms%s) -> %s（%s）",
+                            tag_prefix,
+                            ai_override.elapsed_ms,
+                            diag_tag,
+                            rec.summary_text(cfg.advisor_display),
+                            ai_override.reason,
+                        )
 
             # 实机火漆择机使用：弃牌阶段最多检查 1 次（专供摧毁/复制类火漆，不消耗出牌期预算），
             # 确保真正出牌阶段(action=="play") 100% 享有 3 次火漆触发机会，「献礼/取悦」绝不再因前3次弃牌耗光预算而憋死！
@@ -2619,6 +2661,7 @@ def run_redvine(
                     used_inst = _try_use_wax_seals(ctx, state, hand_cards=hand_cards, rec=rec)
                     if used_inst is not None:
                         pending_wax_inst = used_inst
+                        pending_wax_pref_indices = rec.indices if (rec.action == "play" and rec.indices) else ()
                         actions_taken += 1
                         ctx.sleep(0.55)
                         continue
@@ -2733,21 +2776,38 @@ def run_redvine(
             if not one_shot and wax_select_stuck >= 2:
                 wax_select_stuck = 0
                 pending_wax_inst = None
+                pending_wax_pref_indices = ()
                 if "cancel" in page_res.buttons:
                     log.warning("[红藤] 火漆选牌连续确认未生效，点击「取消」安全返回牌桌")
                     ctx.click_match(page_res.buttons["cancel"], frame, cooldown_s=0.6)
                     actions_taken += 1
                 continue
 
-            # 统一算本手最强出牌核心：打出强化贴核心牌；留手/摧毁/混沌转化严格避开核心牌
+            # 统一算本手最强出牌核心：优先沿用刚刚决定的出牌核心下标（确保留手火漆 100% 避开即将打出的牌），
+            # 缺失时再结合真实在场知情者与饮品等级兜底计算，绝不用空壳 TableState 误判！
             pref_idxs: tuple[int, ...] = ()
             if hand_cards:
-                try:
-                    best_rec = recommend_action([hc.card for hc in hand_cards], tracker, TableState(discards_left=0))
-                    if best_rec.action == "play" and best_rec.indices:
-                        pref_idxs = best_rec.indices
-                except Exception:
-                    pref_idxs = ()
+                if pending_wax_pref_indices and all(0 <= ix < len(hand_cards) for ix in pending_wax_pref_indices):
+                    pref_idxs = pending_wax_pref_indices
+                else:
+                    try:
+                        wax_eval_st = TableState(discards_left=0, informants=list(run_owned_informants))
+                        for ht_w, (br_w, bc_w, bl_w) in run_drink_upgrades.items():
+                            if br_w or bc_w:
+                                wax_eval_st.apply_drink_upgrade(ht_w, add_rumor=br_w, add_cred=bc_w)
+                            elif bl_w > 0:
+                                wax_eval_st.apply_drink_upgrade(ht_w, levels=bl_w)
+                        best_rec = recommend_action(
+                            [hc.card for hc in hand_cards],
+                            tracker,
+                            wax_eval_st,
+                            informants=run_owned_informants or None,
+                            directive=current_directive,
+                        )
+                        if best_rec.action == "play" and best_rec.indices:
+                            pref_idxs = best_rec.indices
+                    except Exception:
+                        pref_idxs = ()
 
             targets = _pick_wax_target_indices(
                 hand_cards,
@@ -2793,6 +2853,7 @@ def run_redvine(
                 elif inst.effect_kind == "stone_transform":
                     tracker.apply_stone_transform(picked_cards)
                 pending_wax_inst = None
+                pending_wax_pref_indices = ()
                 wax_select_stuck += 1
                 actions_taken += 1
                 if one_shot:
@@ -2805,6 +2866,7 @@ def run_redvine(
                 log.warning("[红藤] 火漆选牌页无法选足 %d 张牌（当前识别 %d 张），点击「取消」返回牌桌", need_cards, len(hand_cards))
                 ctx.click_match(page_res.buttons["cancel"], frame, cooldown_s=0.6)
                 pending_wax_inst = None
+                pending_wax_pref_indices = ()
                 wax_select_stuck = 0
                 actions_taken += 1
             if one_shot:
@@ -3039,7 +3101,26 @@ def run_redvine(
                             last_slot_state = (inf_used, inf_cap, wax_used, wax_cap)
                             informant_order_dirty = True
                             actions_taken += 1
-                            ctx.sleep(0.35)
+                            ctx.sleep(0.55)
+                            # 卖卡腾位成功后直接顺延买下目标高权重知情者，避免重抓动画过渡帧误跳退店白亏 1 槽！
+                            if best_off.buy_center is not None and inf_used < inf_cap:
+                                _click_ref_point(
+                                    ctx,
+                                    frame,
+                                    best_off.buy_center[0],
+                                    best_off.buy_center[1],
+                                    f"商店购买:{best_off.name}",
+                                    cooldown_s=0.45,
+                                )
+                                actions_taken += 1
+                                inf_key = (last_round, best_off.slot_index, best_off.name)
+                                if inf_key not in counted_shop_informants:
+                                    counted_shop_informants.add(inf_key)
+                                    eff = _enhance_effect_if_needed(parse_informant_effect(best_off.name, best_off.text))
+                                    run_owned_informants.append(eff)
+                                    inf_used = min(inf_cap, inf_used + 1)
+                                last_slot_state = (inf_used, inf_cap, wax_used, wax_cap)
+                                calibrator.decay_after_shop()
                             continue
 
                 srec = recommend_shop(
@@ -3118,6 +3199,7 @@ def run_redvine(
             has_exit_or_retry = ("exit" in page_res.buttons) or ("retry" in page_res.buttons)
 
             # 阶段 1：处理领奖/跳过（兼容两屏分离：第 1 屏仅含「跳过 / 领取奖励」，第 2 屏仅含「退出 / 重新挑战」）
+            clicked_skip_btn: MatchResult | None = None
             if has_claim_or_skip:
                 cur, cost = parse_result_tickets(frame.image, ctx.ocr)
                 need_cost = cost if cost is not None else cfg.ticket_cost_fallback
@@ -3137,7 +3219,8 @@ def run_redvine(
                         except BlackFrameError:
                             ctx.sleep(0.5)
                 elif "skip" in page_res.buttons:
-                    ctx.click_match(page_res.buttons["skip"], frame, cooldown_s=0.8)
+                    clicked_skip_btn = page_res.buttons["skip"]
+                    ctx.click_match(clicked_skip_btn, frame, cooldown_s=0.8)
                     skipped_runs += 1
                     result_tag = "票券不足或未识别余量，自动跳过领奖" if cfg.claim_rewards else "按配置跳过领奖"
                 else:
@@ -3160,6 +3243,17 @@ def run_redvine(
                     victory = pending_result_victory
                 result_tag = pending_result_tag or "已完成结算"
 
+            def _same_btn(a: MatchResult | None, b: MatchResult | None) -> bool:
+                if a is None or b is None:
+                    return False
+                if a.label and b.label and a.label == b.label:
+                    return True
+                return abs(a.center[0] - b.center[0]) <= 25 and abs(a.center[1] - b.center[1]) <= 25
+
+            def _click_exit_if_needed() -> None:
+                if "exit" in page_res.buttons and not _same_btn(clicked_skip_btn, page_res.buttons["exit"]):
+                    ctx.click_match(page_res.buttons["exit"], frame, cooldown_s=0.9)
+
             pending_result_claim_done = False
             pending_result_victory = None
             pending_result_tag = ""
@@ -3181,16 +3275,14 @@ def run_redvine(
                             ctx.click_match(page_res.buttons["retry"], frame, cooldown_s=0.9)
                         elif "exit" in page_res.buttons:
                             log.info("[红藤] 自动闯关：难度 %s 挑战失败，返回选关页重开当前关卡", diff_lbl)
-                            ctx.click_match(page_res.buttons["exit"], frame, cooldown_s=0.9)
+                            _click_exit_if_needed()
                         _reset_run_state()
                         if one_shot:
                             return f"[演练] 自动闯关失败重试：{result_tag}，继续挑战难度 {diff_lbl}"
                         continue
-                    if "exit" in page_res.buttons:
-                        ctx.click_match(page_res.buttons["exit"], frame, cooldown_s=0.9)
+                    _click_exit_if_needed()
                     return f"自动闯关在难度 {diff_lbl} 挑战失败，已安全停止（累计通关 {cleared_runs} 关，领奖 {claimed_runs}，跳过 {skipped_runs}；本次{result_tag}）"
-                if "exit" in page_res.buttons:
-                    ctx.click_match(page_res.buttons["exit"], frame, cooldown_s=0.9)
+                _click_exit_if_needed()
                 current_difficulty += 1
                 _reset_run_state()
                 if one_shot:
@@ -3199,8 +3291,7 @@ def run_redvine(
                 continue
 
             if completed_runs >= cfg.loops:
-                if "exit" in page_res.buttons:
-                    ctx.click_match(page_res.buttons["exit"], frame, cooldown_s=0.8)
+                _click_exit_if_needed()
                 return f"已完成 {completed_runs}/{cfg.loops} 局红藤秘弈（领奖 {claimed_runs}，跳过 {skipped_runs}；本次{result_tag}）"
 
             if "retry" in page_res.buttons:
