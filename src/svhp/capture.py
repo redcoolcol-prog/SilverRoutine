@@ -332,7 +332,7 @@ class WgcWindowSource:
             self._ext_bounds_cache_key = key
         return self._ext_bounds_cache_val
 
-    def grab(self, *, wait_timeout_s: float | None = None) -> CapturedFrame:
+    def grab(self, *, wait_timeout_s: float | None = None, normalize: bool = True) -> CapturedFrame:
         timeout = self.first_frame_timeout_s if wait_timeout_s is None else float(wait_timeout_s)
         if not self._event.wait(timeout=timeout):
             raise CaptureError("等待 WGC 首帧超时")
@@ -382,8 +382,9 @@ class WgcWindowSource:
             raise BlackFrameError("捕获画面接近全黑")
 
         tf = CanvasTransform(client_origin=client_origin, client_size=client_size)
+        img = tf.normalize_image(client_bgr) if normalize else client_bgr
         return CapturedFrame(
-            image=tf.normalize_image(client_bgr),
+            image=img,
             client_image=client_bgr,
             transform=tf,
             source=self.kind,

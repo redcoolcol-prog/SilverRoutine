@@ -1111,7 +1111,11 @@ class MapRadarController(QObject):
                 cur_frame_img = None
                 prev_pose_obj = loc.last_pose
                 try:
-                    frame = source.grab()
+                    # 2K/4K 高分屏下跳过整帧 1080p 重采样，由 crop_minimap_circle 仅缩放左上角小地图块
+                    if getattr(source, "kind", "") == "wgc":
+                        frame = source.grab(normalize=False)
+                    else:
+                        frame = source.grab()
                     cur_frame_img = frame.image
                     patch, mask = crop_minimap_circle(cur_frame_img, loc.cfg)
                     if stable_vis_streak > 0 and (stable_vis_streak % 3) != 0:

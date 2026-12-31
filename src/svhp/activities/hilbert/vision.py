@@ -550,6 +550,10 @@ def find_golden_door_blobs(
     return blobs
 
 
+_PORTAL_CLOSE_FULL = np.ones((15, 25), np.uint8)
+_PORTAL_CLOSE_HALF = np.ones((7, 13), np.uint8)
+
+
 def detect_near_golden_portal(
     image: np.ndarray,
     *,
@@ -565,8 +569,19 @@ def detect_near_golden_portal(
     """
     if image is None or image.size == 0 or image.ndim < 3:
         return None
-    h, w = image.shape[:2]
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    # 1080p+ 画面按 2× 步长零拷贝下采样至 ~960×540（所有面积与边界按比例自动折算回 1920×1080，提速 4~5 倍且精度等价）
+    if image.shape[0] >= 720 and image.shape[1] >= 1280:
+        work = image[::2, ::2]
+        close_kernel = _PORTAL_CLOSE_HALF
+        rim_min = 12
+        rim_pad = 7
+    else:
+        work = image
+        close_kernel = _PORTAL_CLOSE_FULL
+        rim_min = 24
+        rim_pad = 14
+    h, w = work.shape[:2]
+    hsv = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
     thr = _adaptive_gold_thresholds(hsv)
     # 实机底部金雾 H≈16..34、高饱和 S≈120..155；淡黄棋盘地砖仅 H≈13..14、S≈66..70，保持 H>=15 彻底隔绝地砖
     mist = (
@@ -597,7 +612,7 @@ def detect_near_golden_portal(
     y_end = int(round(0.98 * h))
     x_start = int(round(0.14 * w))
     x_end = int(round(0.92 * w))
-    sub = cv2.morphologyEx(mist[y_start:y_end, x_start:x_end], cv2.MORPH_CLOSE, np.ones((15, 25), np.uint8))
+    sub = cv2.morphologyEx(mist[y_start:y_end, x_start:x_end], cv2.MORPH_CLOSE, close_kernel)
     num, _, stats, _ = cv2.connectedComponentsWithStats(sub, connectivity=8)
 
     scale = (1920.0 * 1080.0) / max(1.0, float(w * h))
@@ -635,9 +650,9 @@ def detect_near_golden_portal(
         if dark_r < 0.50 and upper_dark_r < 0.78:
             continue
 
-        rim_w = max(24, int(bw * 0.22))
-        lr = float(edge_gold[iy0:iy1, max(0, bx - 14):min(w, bx + rim_w)].mean())
-        rr = float(edge_gold[iy0:iy1, max(0, bx + bw - rim_w):min(w, bx + bw + 14)].mean())
+        rim_w = max(rim_min, int(bw * 0.22))
+        lr = float(edge_gold[iy0:iy1, max(0, bx - rim_pad):min(w, bx + rim_w)].mean())
+        rr = float(edge_gold[iy0:iy1, max(0, bx + bw - rim_w):min(w, bx + bw + rim_pad)].mean())
         # 底部金雾向门外流淌会宽于门框，因此额外检查门洞宽域内的垂直金光门框柱（单列竖向贯通占比）
         jamb_y0 = max(int(0.08 * h), iy0 - int(0.14 * h))
         jamb_strip = edge_gold[jamb_y0:iy1, bx:min(w, bx + bw)]
@@ -710,7 +725,7 @@ def detect_near_golden_portal(
         & (hsv[:, :, 2] >= thr["bright_v_min"])
     )
     lx0, lx1 = int(round(0.01 * w)), int(round(0.29 * w))
-    sub_l = cv2.morphologyEx(mist_edge[ey0:ey1, lx0:lx1], cv2.MORPH_CLOSE, np.ones((15, 25), np.uint8))
+    sub_l = cv2.morphologyEx(mist_edge[ey0:ey1, lx0:lx1], cv2.MORPH_CLOSE, close_kernel)
     nl, _, stl, _ = cv2.connectedComponentsWithStats(sub_l, connectivity=8)
     for i in range(1, nl):
         ref_a = int(round(int(stl[i, cv2.CC_STAT_AREA]) * scale))
@@ -739,7 +754,7 @@ def detect_near_golden_portal(
 
     # 检查右边缘半入镜金门（x=71%..99%）
     rx0, rx1 = int(round(0.71 * w)), int(round(0.99 * w))
-    sub_r = cv2.morphologyEx(mist_edge[ey0:ey1, rx0:rx1], cv2.MORPH_CLOSE, np.ones((15, 25), np.uint8))
+    sub_r = cv2.morphologyEx(mist_edge[ey0:ey1, rx0:rx1], cv2.MORPH_CLOSE, close_kernel)
     nr, _, str_, _ = cv2.connectedComponentsWithStats(sub_r, connectivity=8)
     for i in range(1, nr):
         ref_a = int(round(int(str_[i, cv2.CC_STAT_AREA]) * scale))

@@ -1760,3 +1760,94 @@ def test_walk_to_reward_breaks_away_from_close_false_glow_even_when_growing():
     assert _walk_to_reward_and_open(ctx, timeout_s=25.0) == "opened"
     assert sim["turned_away"] is True
     assert sim["step"] <= 4
+
+
+def test_daily_prep_card_shifted_down_recovers_via_cards_area_and_local_roi():
+    """Issue #3 回归：日常筹备卡片因横幅/改版下移出 ROI_PREP_CARDS 下界时，不应早退回静态坐标，应扩扫全卡片区与局部 ROI 命中真实「前往」。"""
+    from svhp.tasks.stamina import ROI_CARDS_AREA, _locate_card_and_go, resolve_stamina_target
+
+    spec = resolve_stamina_target("实战锻炼")
+
+    # 1) 标题仍在 ROI_PREP_CARDS (y=460)，但「前往」下移至 y=595（超出 ROI_PREP_CARDS y<=562）
+    class _ShiftedDownOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_PREP_CARDS:
+                return [_box("实战锻炼", 848, 460)]
+            if roi == ROI_CARDS_AREA:
+                return [_box("实战锻炼", 848, 460), _box("前往", 870, 595, conf=0.62)]
+            return []
+
+    s_fn, c_fn = _fast_clock()
+    ctx1 = BotContext(_DummySource(), ocr=_ShiftedDownOcr(), input_backend=DryRunInput(), dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    title_hit, go_hit = _locate_card_and_go(ctx1, ctx1.grab(), spec)
+    assert title_hit is not None and title_hit.center == (848, 460)
+    assert go_hit is not None and go_hit.center == (870, 595)
+
+    # 2) 大 ROI 均漏检小字「前往」，但围绕标题动态裁剪的 1:1 局部 ROI 成功检出低置信度「前往」
+    seen_rois: list[tuple[float, float, float, float] | None] = []
+
+    class _LocalOnlyOcr:
+        def read(self, _img, *, roi=None):
+            seen_rois.append(roi)
+            if roi == ROI_PREP_CARDS:
+                return [_box("实战锻炼", 848, 440)]
+            if roi == ROI_CARDS_AREA:
+                return [_box("实战锻炼", 848, 440)]
+            if roi is not None and roi != spec.card_roi:
+                return [_box("前往", 872, 576, conf=0.58)]
+            return []
+
+    ctx2 = BotContext(_DummySource(), ocr=_LocalOnlyOcr(), input_backend=DryRunInput(), dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    title_hit2, go_hit2 = _locate_card_and_go(ctx2, ctx2.grab(), spec)
+    assert title_hit2 is not None and go_hit2 is not None
+    assert go_hit2.center == (872, 576)
+    assert any(r not in (None, ROI_PREP_CARDS, ROI_CARDS_AREA, spec.card_roi) for r in seen_rois)
+
+
+def test_shifted_card_go_fallback_uses_live_title_offset_and_avoids_wrong_column():
+    """Issue #3 回归：卡片换列或大幅下移且「前往」完全漏检时，严禁误读旧 card_roi 他卡按钮，应按实时标题偏移点击而非旧静态 go_norm。"""
+    from svhp.tasks.stamina import (
+        ROI_CARDS_AREA,
+        _click_card_go,
+        _locate_card_and_go,
+        _match_go_for_title,
+        resolve_stamina_target,
+    )
+
+    spec = resolve_stamina_target("实战锻炼")
+
+    # 模拟「实战锻炼」换到了第 2 列 (1230, 440)，且全图漏检其「前往」，而旧第 1 列 spec.card_roi 里有别张卡的「前往」
+    class _MovedColOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_PREP_CARDS:
+                return [_box("实战锻炼", 1230, 440)]
+            if roi == ROI_CARDS_AREA:
+                return [_box("实战锻炼", 1230, 440)]
+            if roi == spec.card_roi:
+                return [_box("前往", 870, 460)]  # 旧第 1 列的干扰按钮，绝不能被误匹配
+            return []
+
+    inp = DryRunInput()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=_MovedColOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    frame = ctx.grab()
+    title_hit, go_hit = _locate_card_and_go(ctx, frame, spec)
+    assert title_hit is not None and title_hit.center == (1230, 440)
+    assert go_hit is None
+
+    _click_card_go(ctx, frame, spec, title_hit, go_hit)
+    assert len(inp.actions) == 1
+    clicked = inp.actions[0]
+    # 预期按实时标题 (1230, 440) + (+0.014, +0.124) -> 约 (1257, 574)，绝非旧静态 (870, 460)
+    assert abs(clicked["x"] - 1257) <= 3
+    assert abs(clicked["y"] - 574) <= 3
+
+    # 验证多行网格（手法积累）第 1 行「前往」缺失时不会误串到第 2 行「前往」
+    spec_grid = resolve_stamina_target("英雄的道路")
+    title_row1 = _box("英雄的道路", 848, 325)
+    from svhp.vision import find_text
+
+    t_hit = find_text([title_row1], ["英雄的道路"])
+    assert t_hit is not None
+    row2_go = _box("前往", 870, 666)  # 第 2 行「亡者的谕示」的前往按钮 (dy=+0.316)
+    assert _match_go_for_title([row2_go], t_hit, spec_grid) is None

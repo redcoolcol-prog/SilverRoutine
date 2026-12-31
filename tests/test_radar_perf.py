@@ -414,3 +414,77 @@ def test_open_external_html_map_security_and_focus_target(tmp_path: Path, monkey
     assert bm.focus_current_target() is True
     assert bm._selected is not None and bm._selected.id == "t1"
     bm.close()
+
+
+def test_crop_minimap_circle_high_res_scales_to_standard_patch_size():
+    """验证 4K 原生帧裁切小地图后自动缩放到标准 2*radius_px 尺寸，与 1080p 像素语义完全等价。"""
+    from svhp.copilot.map_radar import crop_minimap_circle
+
+    cfg = MinimapConfig()
+    img_1080 = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+    cx = int(round(1920 * cfg.center_xy[0]))
+    cy = int(round(1080 * cfg.center_xy[1]))
+    # 在 1080p 小地图中心画一块高对比十字靶标
+    cv2.circle(img_1080, (cx, cy), 40, (220, 180, 90), thickness=-1)
+    cv2.line(img_1080, (cx - 30, cy), (cx + 30, cy), (40, 240, 240), 4)
+
+    img_4k = cv2.resize(img_1080, (3840, 2160), interpolation=cv2.INTER_LINEAR)
+
+    patch_1080, _ = crop_minimap_circle(img_1080, cfg)
+    patch_4k, _ = crop_minimap_circle(img_4k, cfg)
+    expected_side = cfg.radius_px * 2
+    assert patch_1080.shape == (expected_side, expected_side, 3)
+    assert patch_4k.shape == (expected_side, expected_side, 3)
+    # 中心亮色靶标在两幅图里的平均色差极小
+    mean_diff = float(np.mean(np.abs(patch_1080.astype(np.float32) - patch_4k.astype(np.float32))))
+    assert mean_diff < 5.0
+
+
+def test_radar_overlay_spatial_grid_and_filter_cache_invalidation():
+    """验证悬浮窗 2D 网格空间索引无漏点，且筛选/收集/点位变更能立即刷新缓存。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    _ = app
+
+    ov = create_radar_overlay()
+    markers = [
+        MapMarker(id="near_a", name="近箱A", x=1000.0, y=1000.0, category="chest", item_id="item_a", indoor_scene_id="sc1"),
+        MapMarker(id="near_b", name="跨桶近箱B", x=1260.0, y=1020.0, category="chest", item_id="item_b", indoor_scene_id="sc2"),
+        MapMarker(id="edge_c", name="边界探索C", x=1330.0, y=1000.0, category="explore", item_id="item_c"),
+        MapMarker(id="far_d", name="远箱D", x=2500.0, y=2500.0, category="chest", item_id="item_d"),
+    ]
+    ov.set_markers(markers)
+    # 验证网格查询与全量暴力筛选在半径 350 内结果 100% 等价
+    px, py, radius = 1010.0, 1005.0, 350.0
+    grid_ids = {m.id for m in ov._iter_markers_in_radius(px, py, radius) if math.hypot(m.x - px, m.y - py) <= radius}
+    brute_ids = {m.id for m in markers if math.hypot(m.x - px, m.y - py) <= radius}
+    assert grid_ids == brute_ids == {"near_a", "near_b", "edge_c"}
+
+    # 触发渲染并核对缓存随状态变更立即失效
+    ov.update_state(RadarPose(px, py, 0.0, 0.9, "track"), None, set(), tracking_ok=True)
+    ov.resize(272, 378)
+    buf = QImage(272, 378, QImage.Format.Format_ARGB32)
+    ov.render(buf)
+    assert ov._paint_preview_cache is not None
+    assert ov._paint_near_cache is not None
+    assert ov._get_remaining_indoor_scenes() == {"sc1", "sc2"}
+    assert ov._rem_sc_cache is not None and ov._rem_sc_cache[1] == {"sc1", "sc2"}
+
+    # 标记 near_a 已收集 -> 版本递增且所有缓存即时清空、重算结果准确
+    v0 = ov._filter_ver
+    ov.set_collected_ids({"near_a"})
+    assert ov._filter_ver > v0
+    assert ov._rem_sc_cache is None and ov._paint_preview_cache is None and ov._paint_near_cache is None
+    assert ov._get_remaining_indoor_scenes() == {"sc2"}
+
+    # 修改同步筛选项 -> 版本递增且预览/近期列表缓存即时失效
+    v1 = ov._filter_ver
+    ov.set_filter_sync({"explore"}, None)
+    assert ov._filter_ver > v1
+    assert ov._paint_preview_cache is None and ov._paint_near_cache is None
+    ov.render(buf)
+    assert ov._paint_near_cache is not None
+    ov.close()

@@ -333,7 +333,8 @@ def find_reward_glow(image: np.ndarray, *, allow_dark: bool = True) -> tuple[int
     # 严格约束为悬空孤立的扁横蓝紫/靛紫无限环（H>=118 且中位>=120、1.45<=ratio<=3.8、
     # 填充度 0.42~0.88、不贴 ROI 边、局部外环暗对比>=42 且无暖黄灯晕），
     # 防止夜晚副本中的冷光白墙、角色蓝灰帽子/衣袖与提灯旁装饰被误判。
-    bg_v = float(np.median(val))
+    val_sample = val[::4, ::4] if (val.shape[0] >= 64 and val.shape[1] >= 64) else val
+    bg_v = float(np.median(val_sample))
     if bg_v <= 75.0:
         v_thr = max(98.0, bg_v + 48.0)
         dark_ring = (
@@ -547,6 +548,21 @@ def _wait_stage_enter_with_retry(
         ctx.sleep(0.4)
 
 
+_GO_OCR_MIN_CONF = 0.55
+_GRID_GO_DX = 0.014
+_GRID_GO_DY = 0.124
+_TALL_GO_DX = 0.031
+_TALL_GO_DY = 0.478
+
+
+def _is_go_button_box(line: OcrBox) -> bool:
+    """判断 OCR 文本块是否为卡片上的「前往」短按钮（排除长段文案误匹配）。"""
+    if line.confidence < _GO_OCR_MIN_CONF:
+        return False
+    nt = line.norm_text
+    return "前往" in nt and len(nt) <= 6
+
+
 def _match_go_for_title(
     cards_lines: list[OcrBox],
     title_hit: MatchResult,
@@ -559,26 +575,77 @@ def _match_go_for_title(
     tx = title_hit.center[0] / max(1.0, frame_w)
     ty = title_hit.center[1] / max(1.0, frame_h)
     best: tuple[float, OcrBox] | None = None
+    tall_fallback_cands: list[tuple[float, OcrBox]] = []
+
     for line in cards_lines:
-        if line.confidence < 0.70 or "前往" not in line.text:
+        if not _is_go_button_box(line):
             continue
         gx = line.center[0] / max(1.0, frame_w)
         gy = line.center[1] / max(1.0, frame_h)
         if spec.layout == "tall":
-            # 竖版长卡：标题在左上 (y≈0.296)，「前往」在同卡底部中央 (y≈0.774, gx ≈ tx + 0.031)
-            if not (tx - 0.05 <= gx <= tx + 0.10 and 0.70 <= gy <= 0.85):
+            # 竖版长卡：标题在上部，「前往」在同卡底部中央 (gx ≈ tx + 0.031, gy ≈ ty + 0.478)
+            if not (tx - 0.07 <= gx <= tx + 0.12 and (0.66 <= gy <= 0.90 or ty + 0.30 <= gy <= ty + 0.62)):
                 continue
-            dist = abs(gx - (tx + 0.031))
+            dist = abs(gx - (tx + _TALL_GO_DX)) + 0.25 * abs((gy - ty) - _TALL_GO_DY)
         else:
-            # 横版网格卡：标题在右上，「前往」在其正下方偏右 (gx ≈ tx + 0.014, gy ≈ ty + 0.124)
-            if not (tx - 0.06 <= gx <= tx + 0.08 and ty + 0.07 <= gy <= ty + 0.18):
+            # 横版网格卡：隔离左右邻列 (±0.198) 与下一行 (+0.316)，兼容卡片高度波动与整体平移
+            if tx - 0.09 <= gx <= tx + 0.11 and ty + 0.05 <= gy <= ty + 0.23:
+                dist = abs(gx - (tx + _GRID_GO_DX)) + abs(gy - (ty + _GRID_GO_DY))
+            else:
+                # 单行分类（日常筹备）兼容卡片变高或改为竖卡，仅收集中列候选待无主命中时安全核验
+                if (
+                    spec.category == "日常筹备"
+                    and tx - 0.08 <= gx <= tx + 0.12
+                    and ty + 0.23 < gy <= ty + 0.60
+                ):
+                    tall_fallback_cands.append(
+                        (abs(gx - (tx + _TALL_GO_DX)) + 0.25 * abs((gy - ty) - _TALL_GO_DY), line)
+                    )
                 continue
-            dist = abs(gx - (tx + 0.014)) + abs(gy - (ty + 0.124))
         if best is None or dist < best[0]:
             best = (dist, line)
+
+    if best is None and len(tall_fallback_cands) == 1:
+        best = tall_fallback_cands[0]
     if best is None:
         return None
-    return find_text([best[1]], ["前往"], min_confidence=0.70)
+    return find_text([best[1]], ["前往"], min_confidence=_GO_OCR_MIN_CONF)
+
+
+def _title_inside_card_roi(
+    title_hit: MatchResult,
+    spec: StaminaTargetSpec,
+    frame_w: float,
+    frame_h: float,
+) -> bool:
+    """判断实时识别到的卡片标题是否仍位于静态默认 card_roi 附近（防换列/大幅下移时误读旧框）。"""
+    tx = title_hit.center[0] / max(1.0, frame_w)
+    ty = title_hit.center[1] / max(1.0, frame_h)
+    x0, y0, x1, y1 = spec.card_roi
+    return (x0 - 0.02) <= tx <= (x1 + 0.02) and (y0 - 0.02) <= ty <= (y1 + 0.02)
+
+
+def _find_go_near_title(
+    ctx: BotContext,
+    frame,
+    title_hit: MatchResult,
+    spec: StaminaTargetSpec,
+    *,
+    frame_w: float = 1920.0,
+    frame_h: float = 1080.0,
+) -> MatchResult | None:
+    """围绕实时卡片标题下方裁剪 1:1 局部小 ROI 复检「前往」，避免大 ROI 缩图漏检小字或卡片位移出界。"""
+    tx = title_hit.center[0] / max(1.0, frame_w)
+    ty = title_hit.center[1] / max(1.0, frame_h)
+    x0 = max(0.25, tx - 0.10)
+    x1 = min(0.95, tx + 0.12)
+    y0 = max(0.25, min(0.90, ty + 0.04))
+    y_span = 0.60 if (spec.layout == "tall" or spec.category == "日常筹备") else 0.24
+    y1 = min(0.92, ty + y_span)
+    if (x1 - x0) < 0.05 or (y1 - y0) < 0.05:
+        return None
+    local_lines = ctx.read_ocr(frame, roi=(round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)))
+    return _match_go_for_title(local_lines, title_hit, spec, frame_w=frame_w, frame_h=frame_h)
 
 
 def _locate_card_and_go(
@@ -591,14 +658,22 @@ def _locate_card_and_go(
     fw = float(img.shape[1]) if img is not None and img.size else 1920.0
     fh = float(img.shape[0]) if img is not None and img.size else 1080.0
 
-    # 日常筹备优先兼容历史 ROI_PREP_CARDS + spec.card_roi 路径
+    # 日常筹备优先兼容历史 ROI_PREP_CARDS，但未命中「前往」时继续扩扫全卡片区与标题局部 ROI，绝不早退
     if spec.category == "日常筹备":
         prep_lines = ctx.read_ocr(frame, roi=ROI_PREP_CARDS)
         title_hit = find_text(prep_lines, [spec.name], min_confidence=0.70)
         if title_hit is not None:
             go_hit = _match_go_for_title(prep_lines, title_hit, spec, frame_w=fw, frame_h=fh)
             if go_hit is None:
-                go_hit = find_text(ctx.read_ocr(frame, roi=spec.card_roi), ["前往"], min_confidence=0.70)
+                cards_lines = ctx.read_ocr(frame, roi=ROI_CARDS_AREA)
+                refreshed_title = find_text(cards_lines, [spec.name], min_confidence=0.70)
+                if refreshed_title is not None:
+                    title_hit = refreshed_title
+                go_hit = _match_go_for_title(cards_lines, title_hit, spec, frame_w=fw, frame_h=fh)
+            if go_hit is None:
+                go_hit = _find_go_near_title(ctx, frame, title_hit, spec, frame_w=fw, frame_h=fh)
+            if go_hit is None and _title_inside_card_roi(title_hit, spec, fw, fh):
+                go_hit = find_text(ctx.read_ocr(frame, roi=spec.card_roi), ["前往"], min_confidence=_GO_OCR_MIN_CONF)
             return title_hit, go_hit
 
     cards_lines = ctx.read_ocr(frame, roi=ROI_CARDS_AREA)
@@ -607,7 +682,9 @@ def _locate_card_and_go(
         return None, None
     go_hit = _match_go_for_title(cards_lines, title_hit, spec, frame_w=fw, frame_h=fh)
     if go_hit is None and spec.scroll_axis == "none":
-        go_hit = find_text(ctx.read_ocr(frame, roi=spec.card_roi), ["前往"], min_confidence=0.70)
+        go_hit = _find_go_near_title(ctx, frame, title_hit, spec, frame_w=fw, frame_h=fh)
+        if go_hit is None and _title_inside_card_roi(title_hit, spec, fw, fh):
+            go_hit = find_text(ctx.read_ocr(frame, roi=spec.card_roi), ["前往"], min_confidence=_GO_OCR_MIN_CONF)
     return title_hit, go_hit
 
 
@@ -630,15 +707,15 @@ def _find_left_category(ctx: BotContext, frame, category: str):
     )
 
 
-def _ensure_category_and_find_go(
+def _ensure_category_and_locate(
     ctx: BotContext,
     frame,
     spec: StaminaTargetSpec,
-) -> tuple[object, MatchResult | None]:
-    """切换到目标所属左侧分类，并在必要时平滑横拖/下滚找到目标卡片及其「前往」按钮。"""
+) -> tuple[object, MatchResult | None, MatchResult | None]:
+    """切换到目标所属左侧分类，并在必要时平滑横拖/下滚定位目标卡片标题及其「前往」按钮。"""
     title_hit, go_hit = _locate_card_and_go(ctx, frame, spec)
     if title_hit is not None and (go_hit is not None or spec.scroll_axis == "none"):
-        return frame, go_hit
+        return frame, title_hit, go_hit
 
     # 切到对应左侧分类（最多尝试 2 次，防首击被吞）
     for attempt in range(2):
@@ -648,7 +725,7 @@ def _ensure_category_and_find_go(
         frame = ctx.grab()
         title_hit, go_hit = _locate_card_and_go(ctx, frame, spec)
         if title_hit is not None and (go_hit is not None or spec.scroll_axis == "none"):
-            return frame, go_hit
+            return frame, title_hit, go_hit
 
         # 需翻页的分类：行装整顿横向左拖，潜质探索垂直下滚
         if spec.scroll_axis == "horizontal":
@@ -658,7 +735,7 @@ def _ensure_category_and_find_go(
                 frame = ctx.grab()
                 title_hit, go_hit = _locate_card_and_go(ctx, frame, spec)
                 if title_hit is not None and go_hit is not None:
-                    return frame, go_hit
+                    return frame, title_hit, go_hit
         elif spec.scroll_axis == "vertical":
             for scroll_try in range(4):
                 log.info("「%s」未露出「%s」的「前往」按钮，向下滚动翻页 (%d/4)...", spec.category, spec.name, scroll_try + 1)
@@ -666,7 +743,7 @@ def _ensure_category_and_find_go(
                 frame = ctx.grab()
                 title_hit, go_hit = _locate_card_and_go(ctx, frame, spec)
                 if title_hit is not None and go_hit is not None:
-                    return frame, go_hit
+                    return frame, title_hit, go_hit
         else:
             # 无需翻页的分类等待卡片加载完成
             try:
@@ -680,11 +757,62 @@ def _ensure_category_and_find_go(
                     poll_s=0.35,
                     desc=f"{spec.category}卡片「{spec.name}」",
                 )
-                return frame, found[1]
+                return frame, found[0], found[1]
             except TaskTimeoutError:
                 frame = ctx.grab()
 
     raise RuntimeError(f"切换左栏「{spec.category}」后仍未找到目标副本卡片「{spec.name}」")
+
+
+def _ensure_category_and_find_go(
+    ctx: BotContext,
+    frame,
+    spec: StaminaTargetSpec,
+) -> tuple[object, MatchResult | None]:
+    """兼容旧入口：切换到目标所属左侧分类并返回 (frame, go_hit)。"""
+    frame, _, go_hit = _ensure_category_and_locate(ctx, frame, spec)
+    return frame, go_hit
+
+
+def _click_card_go(
+    ctx: BotContext,
+    frame,
+    spec: StaminaTargetSpec,
+    title_hit: MatchResult | None,
+    go_hit: MatchResult | None,
+) -> None:
+    """点击目标卡片的「前往」按钮；未检出按钮文字时优先按实时标题坐标推算相对落点并记录诊断日志。"""
+    if go_hit is not None:
+        ctx.click_match(go_hit, frame, cooldown_s=0.8)
+        return
+
+    nx, ny = spec.go_norm
+    if title_hit is not None:
+        img = frame.image
+        fw = float(img.shape[1]) if img is not None and img.size else 1920.0
+        fh = float(img.shape[0]) if img is not None and img.size else 1080.0
+        dx = _TALL_GO_DX if spec.layout == "tall" else _GRID_GO_DX
+        dy = _TALL_GO_DY if spec.layout == "tall" else _GRID_GO_DY
+        est_x = max(0.28, min(0.92, title_hit.center[0] / max(1.0, fw) + dx))
+        est_y = max(0.30, min(0.90, title_hit.center[1] / max(1.0, fh) + dy))
+        if abs(est_x - nx) > 0.025 or abs(est_y - ny) > 0.025:
+            log.warning(
+                "未识别到「%s」的「前往」按钮文字（标题位于 ref=%s，已偏离默认位），按标题相对位置 (%.3f, %.3f) 点击",
+                spec.name,
+                title_hit.center,
+                est_x,
+                est_y,
+            )
+            nx, ny = est_x, est_y
+        else:
+            log.warning(
+                "未识别到「%s」的「前往」按钮文字（标题位于 ref=%s），回退默认坐标 (%.3f, %.3f)",
+                spec.name,
+                title_hit.center,
+                nx,
+                ny,
+            )
+    ctx.click_norm(nx, ny, cooldown_s=0.8)
 
 
 def _ensure_daily_prep_cards(ctx: BotContext, frame, spec: StaminaTargetSpec):
@@ -777,11 +905,8 @@ def _enter_lilian_session(
         return cur_stamina, None
 
     # 切到目标所属左栏分类并动态定位该卡片的「前往」按钮（支持横拖与下滚）
-    frame, go_hit = _ensure_category_and_find_go(ctx, frame, spec)
-    if go_hit is not None:
-        ctx.click_match(go_hit, frame, cooldown_s=0.8)
-    else:
-        ctx.click_norm(*spec.go_norm, cooldown_s=0.8)
+    frame, title_hit, go_hit = _ensure_category_and_locate(ctx, frame, spec)
+    _click_card_go(ctx, frame, spec, title_hit, go_hit)
 
     if not spec.direct_stage_page:
         # 常规副本：地图定位页点击「快速移动」-> 落地接近沙漏/钟楼/表盘 -> 按 F
@@ -805,11 +930,8 @@ def _enter_lilian_session(
                 still_lilian = False
             if still_lilian and retry_frame is not None:
                 log.info("点击「前往」后仍停在历练页，补点一次前往目标「%s」...", spec.name)
-                retry_frame, retry_go = _ensure_category_and_find_go(ctx, retry_frame, spec)
-                if retry_go is not None:
-                    ctx.click_match(retry_go, retry_frame, cooldown_s=0.8)
-                else:
-                    ctx.click_norm(*spec.go_norm, cooldown_s=0.8)
+                retry_frame, retry_title, retry_go = _ensure_category_and_locate(ctx, retry_frame, spec)
+                _click_card_go(ctx, retry_frame, spec, retry_title, retry_go)
                 tp_frame, tp_btn = ctx.wait_for(
                     tp_pred,
                     timeout_s=10.0,

@@ -113,9 +113,9 @@ def test_ocr_engine_cache_lru_capacity_and_offset_preserved():
 
 
 def test_default_ocr_engine_is_shared_singleton():
-    from svhp.vision import get_default_ocr_engine
+    from svhp.vision import OcrEngine as CurrentOcrEngine, get_default_ocr_engine
 
     e1 = get_default_ocr_engine()
     e2 = get_default_ocr_engine()
     assert e1 is e2
-    assert isinstance(e1, OcrEngine)
+    assert isinstance(e1, CurrentOcrEngine)

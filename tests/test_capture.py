@@ -287,3 +287,75 @@ def test_is_mostly_black_sparse_sampling():
     assert capture_mod._is_mostly_black(bright) is False
     assert capture_mod._is_mostly_black(small_dark) is True
     assert capture_mod._is_mostly_black(small_bright) is False
+
+
+def test_wgc_grab_normalize_false_skips_full_frame_resize(monkeypatch: pytest.MonkeyPatch):
+    """验证 4K/2K 客户区传 normalize=False 时跳过整帧 1080p 重采样，默认行为保持 1080p 不变。"""
+    monkeypatch.setattr(capture_mod, "_current_windows_build", lambda: 19045)
+    captured_handlers: dict[str, object] = {}
+
+    class FakeControl:
+        def is_finished(self) -> bool:
+            return False
+
+        def stop(self) -> None:
+            pass
+
+    class FakeWindowsCapture:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def event(self, fn):
+            captured_handlers[fn.__name__] = fn
+            return fn
+
+        def start_free_threaded(self):
+            return FakeControl()
+
+    norm_calls = 0
+    orig_norm = capture_mod.CanvasTransform.normalize_image
+
+    def counting_norm(self, img):
+        nonlocal norm_calls
+        norm_calls += 1
+        return orig_norm(self, img)
+
+    w4k, h4k = 3840, 2160
+    info4k = WindowInfo(
+        hwnd=12345,
+        title="SilverPalace",
+        class_name="UnrealWindow",
+        pid=4321,
+        exe_path="C:\\Game\\Game.exe",
+        rect=(0, 0, w4k, h4k),
+        ext_bounds=(0, 0, w4k, h4k),
+        client_origin=(0, 0),
+        client_size=(w4k, h4k),
+        is_visible=True,
+        is_minimized=False,
+        is_foreground=True,
+    )
+    monkeypatch.setitem(sys.modules, "windows_capture", types.SimpleNamespace(WindowsCapture=FakeWindowsCapture))
+    monkeypatch.setattr(capture_mod, "enable_dpi_awareness", lambda: None)
+    monkeypatch.setattr(capture_mod, "window_info", lambda hwnd: info4k)
+    monkeypatch.setattr(capture_mod, "fast_window_geometry", lambda hwnd: (False, True, (0, 0, w4k, h4k), (0, 0), (w4k, h4k)))
+    monkeypatch.setattr(capture_mod.CanvasTransform, "normalize_image", counting_norm)
+
+    src = WgcWindowSource(12345)
+    try:
+        on_frame = captured_handlers["on_frame_arrived"]
+        buf = np.full((h4k, w4k, 4), 100, dtype=np.uint8)
+        on_frame(types.SimpleNamespace(frame_buffer=buf), None)
+
+        # normalize=False：跳过整帧缩放，直接输出原始 4K 尺寸
+        raw_frame = src.grab(wait_timeout_s=0.2, normalize=False)
+        assert raw_frame.width == w4k and raw_frame.height == h4k
+        assert raw_frame.image is raw_frame.client_image
+        assert norm_calls == 0
+
+        # 默认 normalize=True：仍缩放到标准 1920x1080
+        std_frame = src.grab(wait_timeout_s=0.2)
+        assert std_frame.width == 1920 and std_frame.height == 1080
+        assert norm_calls == 1
+    finally:
+        src.close()

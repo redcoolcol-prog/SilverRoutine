@@ -207,6 +207,12 @@ def create_radar_overlay(
             self._tracking_ok = False
             self._markers: list[MapMarker] = []
             self._marker_map: dict[str, MapMarker] = {}
+            self._grid_cell: float = 256.0
+            self._marker_grid: dict[tuple[int, int], list[MapMarker]] = {}
+            self._filter_ver: int = 0
+            self._rem_sc_cache: tuple[int, set[str]] | None = None
+            self._paint_preview_cache: tuple[tuple, tuple[MapMarker, float] | None, tuple[IndoorScene, IndoorEntry, float, int] | None] | None = None
+            self._paint_near_cache: tuple[tuple, list[tuple[MapMarker, float, float]]] | None = None
             self._indoor_scenes: tuple[IndoorScene, ...] = ()
             self._indoor_scene: IndoorScene | None = None
             self._indoor_floor: IndoorFloor | None = None
@@ -541,8 +547,53 @@ def create_radar_overlay(
             self._preview_qimg = None
             self._floor_rgb_cache.clear()
 
+        def _bump_filter_ver(self) -> None:
+            self._filter_ver += 1
+            self._rem_sc_cache = None
+            self._paint_preview_cache = None
+            self._paint_near_cache = None
+
+        def _rebuild_marker_index(self) -> None:
+            grid: dict[tuple[int, int], list[MapMarker]] = {}
+            cell = self._grid_cell
+            for m in self._markers:
+                key = (int(math.floor(m.x / cell)), int(math.floor(m.y / cell)))
+                bucket = grid.get(key)
+                if bucket is None:
+                    grid[key] = [m]
+                else:
+                    bucket.append(m)
+            self._marker_grid = grid
+            self._bump_filter_ver()
+
+        def _iter_markers_in_radius(self, cx_w: float, cy_w: float, radius: float):
+            if not self._marker_grid:
+                return
+            cell = self._grid_cell
+            gx0 = int(math.floor((cx_w - radius) / cell))
+            gx1 = int(math.floor((cx_w + radius) / cell))
+            gy0 = int(math.floor((cy_w - radius) / cell))
+            gy1 = int(math.floor((cy_w + radius) / cell))
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    bucket = self._marker_grid.get((gx, gy))
+                    if bucket:
+                        yield from bucket
+
+        def _get_remaining_indoor_scenes(self) -> set[str]:
+            if self._rem_sc_cache is not None and self._rem_sc_cache[0] == self._filter_ver:
+                return self._rem_sc_cache[1]
+            rem = {
+                m.indoor_scene_id
+                for m in self._markers
+                if m.indoor_scene_id and m.id not in self._collected and m.id not in self._skipped
+            }
+            self._rem_sc_cache = (self._filter_ver, rem)
+            return rem
+
         def set_indoor_scenes(self, scenes: Sequence[IndoorScene]) -> None:
             self._indoor_scenes = tuple(scenes)
+            self._bump_filter_ver()
             self.update()
 
         def set_indoor_view(self, scene: IndoorScene | None, floor: IndoorFloor | None) -> None:
@@ -551,6 +602,7 @@ def create_radar_overlay(
             self._indoor_floor = floor
             self._cache_key = None
             self._cache_img = None
+            self._bump_filter_ver()
             if scene is not None and floor is not None and floor.id not in self._floor_rgb_cache:
                 rgb_arr: np.ndarray | None = None
                 if floor.img_rel and self._pack is not None:
@@ -572,6 +624,7 @@ def create_radar_overlay(
 
         def set_target_marker(self, marker_id: str | None) -> None:
             self._target_id = marker_id or None
+            self._bump_filter_ver()
             self.update()
 
         @property
@@ -584,10 +637,12 @@ def create_radar_overlay(
 
         def set_preview_threshold(self, threshold_px: float) -> None:
             self._preview_threshold_px = max(0.0, float(threshold_px))
+            self._bump_filter_ver()
             self.update()
 
         def set_hide_indoor(self, hide: bool) -> None:
             self._hide_indoor = bool(hide)
+            self._bump_filter_ver()
             self.update()
 
         def set_filter_sync(
@@ -601,14 +656,17 @@ def create_radar_overlay(
             self._sync_enabled_cats = set(enabled_cats) if enabled_cats is not None else None
             self._sync_enabled_item_ids = set(enabled_item_ids) if enabled_item_ids is not None else None
             self._hide_skipped = bool(hide_skipped)
+            self._bump_filter_ver()
             self.update()
 
         def set_collected_ids(self, collected_ids: set[str]) -> None:
             self._collected = set(collected_ids)
+            self._bump_filter_ver()
             self.update()
 
         def set_skipped_ids(self, skipped_ids: set[str]) -> None:
             self._skipped = set(skipped_ids)
+            self._bump_filter_ver()
             self.update()
 
         def set_user_notes(self, notes: dict[str, str]) -> None:
@@ -633,9 +691,10 @@ def create_radar_overlay(
             return True
 
         def set_markers(self, markers: Sequence[MapMarker]) -> None:
-            """一次性设置外部点位列表，避免高频刷新时每帧深拷贝全量列表。"""
+            """一次性设置外部点位列表并建立 2D 网格索引，避免高频刷新时全量遍历数千点位。"""
             self._markers = list(markers)
             self._marker_map = {m.id: m for m in self._markers}
+            self._rebuild_marker_index()
             self.update()
 
         def _ensure_preview_image_by_key(self, key_id: str, rel_path: str) -> QImage | None:
@@ -719,9 +778,16 @@ def create_radar_overlay(
             if markers is not None:
                 self._markers = list(markers)
                 self._marker_map = {m.id: m for m in self._markers}
-            self._collected = set(collected_ids) if collected_ids is not None else set()
+                self._rebuild_marker_index()
+            new_col = set(collected_ids) if collected_ids is not None else set()
+            if new_col != self._collected:
+                self._collected = new_col
+                self._bump_filter_ver()
             if skipped_ids is not None:
-                self._skipped = set(skipped_ids)
+                new_sk = set(skipped_ids)
+                if new_sk != self._skipped:
+                    self._skipped = new_sk
+                    self._bump_filter_ver()
             if user_notes is not None:
                 self._user_notes = dict(user_notes)
             self.update()
@@ -837,36 +903,61 @@ def create_radar_overlay(
                     p.setPen(QColor(244, 212, 122) if self._tracking_ok else QColor(240, 180, 90))
                     p.drawText(10, 7, w - 20, 18, Qt.AlignmentFlag.AlignLeft, f"✦ {status_tag}·穿透  {hk_big}图 {hk_mark}标 {hk_ct}交互")
 
-            # 判断是否有 <=70px 的靠近截图预览（优先点位，其次地表未清完下水道入口）
-            preview_hit = pick_preview_marker(
-                self._pose,
-                self._markers,
-                self._collected,
-                target_id=self._target_id,
-                threshold_px=self._preview_threshold_px,
-                hide_indoor=(False if self.is_indoor_view else self._hide_indoor),
-                skipped_ids=self._skipped,
-                enabled_cats=self._sync_enabled_cats,
-                enabled_item_ids=self._sync_enabled_item_ids,
-                include_explore=True,
+            # 判断是否有 <=70px 的靠近截图预览（按位姿分桶与状态版本缓存，避免每帧全扫数千点位）
+            pose_bucket = (
+                None
+                if self._pose is None
+                else (int(round(self._pose.x)), int(round(self._pose.y)))
             )
+            pv_cache_key = (pose_bucket, self._filter_ver)
+            if self._paint_preview_cache is not None and self._paint_preview_cache[0] == pv_cache_key:
+                preview_hit, entry_preview = self._paint_preview_cache[1], self._paint_preview_cache[2]
+            else:
+                local_pv_cands = (
+                    list(self._iter_markers_in_radius(self._pose.x, self._pose.y, self._preview_threshold_px))
+                    if self._pose is not None
+                    else []
+                )
+                if self._target_id:
+                    tgt_pv = self._marker_map.get(self._target_id)
+                    if tgt_pv is not None and all(x.id != tgt_pv.id for x in local_pv_cands):
+                        local_pv_cands.append(tgt_pv)
+                preview_hit = pick_preview_marker(
+                    self._pose,
+                    local_pv_cands,
+                    self._collected,
+                    target_id=self._target_id,
+                    threshold_px=self._preview_threshold_px,
+                    hide_indoor=(False if self.is_indoor_view else self._hide_indoor),
+                    skipped_ids=self._skipped,
+                    enabled_cats=self._sync_enabled_cats,
+                    enabled_item_ids=self._sync_enabled_item_ids,
+                    include_explore=True,
+                )
+                entry_preview = None
+                if preview_hit is None and not self.is_indoor_view and self._indoor_scenes:
+                    en_hit = pick_nearby_indoor_entry(
+                        self._pose,
+                        self._indoor_scenes,
+                        self._markers,
+                        self._collected,
+                        skipped_ids=self._skipped,
+                        threshold_px=max(75.0, self._preview_threshold_px),
+                    )
+                    if en_hit is not None and en_hit[1].image_rel:
+                        entry_preview = en_hit
+                self._paint_preview_cache = (pv_cache_key, preview_hit, entry_preview)
+
             preview_marker = preview_hit[0] if preview_hit is not None else None
             preview_img = self._ensure_preview_image(preview_marker)
-            entry_preview: tuple[IndoorScene, IndoorEntry, float, int] | None = None
-            if preview_img is None and not self.is_indoor_view and self._indoor_scenes:
-                en_hit = pick_nearby_indoor_entry(
-                    self._pose,
-                    self._indoor_scenes,
-                    self._markers,
-                    self._collected,
-                    skipped_ids=self._skipped,
-                    threshold_px=max(75.0, self._preview_threshold_px),
-                )
-                if en_hit is not None and en_hit[1].image_rel:
-                    e_img = self._ensure_preview_image_by_key(f"entry:{en_hit[1].id}", en_hit[1].image_rel)
-                    if e_img is not None:
-                        preview_img = e_img
-                        entry_preview = en_hit
+            if preview_img is None and entry_preview is not None:
+                e_img = self._ensure_preview_image_by_key(f"entry:{entry_preview[1].id}", entry_preview[1].image_rel)
+                if e_img is not None:
+                    preview_img = e_img
+                else:
+                    entry_preview = None
+            elif preview_img is not None:
+                entry_preview = None
             show_preview = preview_img is not None and h >= 440
 
             # 圆形雷达盘（保持顶部紧凑比例）
@@ -896,16 +987,19 @@ def create_radar_overlay(
             p.setPen(QPen(QColor(200, 164, 91, 90), 0.8))
             p.drawEllipse(QPointF(cx, cy), rad * 0.5, rad * 0.5)
 
+            chest_in_view = 0
             if self._pose is not None:
                 # 按机制分类分色分形：宝箱=亮金菱形(最上层)、解谜=电青方块、战斗=绯红三角、搜寻=薄荷圆点
                 chest_points: list[tuple[MapMarker, float, float]] = []
                 puzzle_points: list[tuple[MapMarker, float, float]] = []
                 combat_points: list[tuple[MapMarker, float, float]] = []
                 rad_limit = max_disp * 1.02
+                rad_limit_sq = rad_limit * rad_limit
+                max_disp_sq = max_disp * max_disp
                 cos_t = math.cos(math.radians(self._pose.theta_deg))
                 sin_t = math.sin(math.radians(self._pose.theta_deg))
                 scale_px = rad / max_disp
-                for m in self._markers:
+                for m in self._iter_markers_in_radius(self._pose.x, self._pose.y, rad_limit):
                     if m.id in self._collected:
                         continue
                     if self.is_indoor_view:
@@ -917,8 +1011,11 @@ def create_radar_overlay(
                     dy = m.y - self._pose.y
                     if abs(dx) > rad_limit or abs(dy) > rad_limit:
                         continue
-                    if dx * dx + dy * dy > rad_limit * rad_limit:
+                    d_sq = dx * dx + dy * dy
+                    if d_sq > rad_limit_sq:
                         continue
+                    if m.category == "chest" and d_sq <= max_disp_sq and self._is_marker_allowed(m):
+                        chest_in_view += 1
                     # 与 _render_map_crop 的仿射矩阵完全一致：[[c, s], [-s, c]]
                     rx = (dx * cos_t + dy * sin_t) * scale_px
                     ry = (-dx * sin_t + dy * cos_t) * scale_px
@@ -1001,10 +1098,7 @@ def create_radar_overlay(
 
                 # 地表模式下在圆盘内绘制未清完的下水道入口青色小方标「入」
                 if not self.is_indoor_view and self._indoor_scenes:
-                    rem_sc_set = {
-                        m.indoor_scene_id for m in self._markers
-                        if m.indoor_scene_id and m.id not in self._collected and m.id not in self._skipped
-                    }
+                    rem_sc_set = self._get_remaining_indoor_scenes()
                     p.setBrush(QColor(22, 68, 86, 230))
                     p.setPen(QPen(QColor(96, 228, 255), 1.3))
                     for sc in self._indoor_scenes:
@@ -1061,68 +1155,70 @@ def create_radar_overlay(
             tgt_active = self._marker_map.get(self._target_id) if self._target_id else None
             if tgt_active is not None and tgt_active.id in self._collected:
                 tgt_active = None
-            near_cats = self._sync_enabled_cats if self._sync_enabled_cats else {"chest"}
-            chest_near = find_nearest_uncollected(
-                self._pose,
-                self._markers,
-                self._collected,
-                limit=3,
-                categories=({"chest"} if "chest" in near_cats else near_cats),
-                hide_indoor=self._hide_indoor,
-                skipped_ids=self._skipped,
-                enabled_item_ids=self._sync_enabled_item_ids,
+            near_cache_key = (
+                (int(round(self._pose.x / 2.0)), int(round(self._pose.y / 2.0))),
+                self._filter_ver,
             )
-            near_list = (
-                list(chest_near)
-                if chest_near
-                else list(find_nearest_uncollected(
+            if self._paint_near_cache is not None and self._paint_near_cache[0] == near_cache_key:
+                near_list = self._paint_near_cache[1]
+            else:
+                near_cats = self._sync_enabled_cats if self._sync_enabled_cats else {"chest"}
+                chest_near = find_nearest_uncollected(
                     self._pose,
                     self._markers,
                     self._collected,
                     limit=3,
-                    categories=self._sync_enabled_cats,
-                    hide_indoor=self._hide_indoor,
-                    skipped_ids=self._skipped,
-                    enabled_item_ids=self._sync_enabled_item_ids,
-                ))
-            )
-            # 若同步筛选包含探索且脚边 <=65px 内有解谜/战斗探索点，插队提醒（最多 2 条，平层优先）
-            if self._sync_enabled_cats is None or "explore" in self._sync_enabled_cats:
-                exp_near = find_nearest_uncollected(
-                    self._pose,
-                    self._markers,
-                    self._collected,
-                    limit=5,
-                    categories={"explore"},
+                    categories=({"chest"} if "chest" in near_cats else near_cats),
                     hide_indoor=self._hide_indoor,
                     skipped_ids=self._skipped,
                     enabled_item_ids=self._sync_enabled_item_ids,
                 )
-                def _elev_pen(mk: MapMarker) -> float:
-                    if mk.elevation_tag in ("高处/屋顶 ↑", "低处/下方 ↓"):
-                        return 32.0
-                    if mk.elevation_tag == "高处/楼上 ↑":
-                        return 16.0
-                    return 0.0
+                near_list = (
+                    list(chest_near)
+                    if chest_near
+                    else list(find_nearest_uncollected(
+                        self._pose,
+                        self._markers,
+                        self._collected,
+                        limit=3,
+                        categories=self._sync_enabled_cats,
+                        hide_indoor=self._hide_indoor,
+                        skipped_ids=self._skipped,
+                        enabled_item_ids=self._sync_enabled_item_ids,
+                    ))
+                )
+                # 若同步筛选包含探索且脚边 <=65px 内有解谜/战斗探索点，插队提醒（最多 2 条，平层优先）
+                if self._sync_enabled_cats is None or "explore" in self._sync_enabled_cats:
+                    exp_cands = list(self._iter_markers_in_radius(self._pose.x, self._pose.y, 65.0))
+                    exp_near = find_nearest_uncollected(
+                        self._pose,
+                        exp_cands,
+                        self._collected,
+                        limit=5,
+                        categories={"explore"},
+                        hide_indoor=self._hide_indoor,
+                        skipped_ids=self._skipped,
+                        enabled_item_ids=self._sync_enabled_item_ids,
+                    )
+                    def _elev_pen(mk: MapMarker) -> float:
+                        if mk.elevation_tag in ("高处/屋顶 ↑", "低处/下方 ↓"):
+                            return 32.0
+                        if mk.elevation_tag == "高处/楼上 ↑":
+                            return 16.0
+                        return 0.0
 
-                added = 0
-                for item in sorted(
-                    (x for x in exp_near if x[1] <= 65.0),
-                    key=lambda x: x[1] + _elev_pen(x[0]),
-                ):
-                    if all(x[0].id != item[0].id for x in near_list):
-                        near_list.append(item)
-                        added += 1
-                        if added >= 2:
-                            break
-                near_list.sort(key=lambda item: item[1] + _elev_pen(item[0]))
-            chest_in_view = sum(
-                1 for m in self._markers
-                if m.category == "chest" and m.id not in self._collected
-                and self._is_marker_allowed(m)
-                and abs(m.x - self._pose.x) <= max_disp and abs(m.y - self._pose.y) <= max_disp
-                and math.hypot(m.x - self._pose.x, m.y - self._pose.y) <= max_disp
-            )
+                    added = 0
+                    for item in sorted(
+                        (x for x in exp_near if x[1] <= 65.0),
+                        key=lambda x: x[1] + _elev_pen(x[0]),
+                    ):
+                        if all(x[0].id != item[0].id for x in near_list):
+                            near_list.append(item)
+                            added += 1
+                            if added >= 2:
+                                break
+                    near_list.sort(key=lambda item: item[1] + _elev_pen(item[0]))
+                self._paint_near_cache = (near_cache_key, near_list)
 
             y_txt = int(cy + rad + 10)
             p.setPen(QColor(239, 231, 212))

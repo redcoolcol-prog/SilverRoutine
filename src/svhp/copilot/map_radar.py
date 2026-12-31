@@ -13,6 +13,7 @@ import math
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -1589,6 +1590,19 @@ def angle_diff_deg(a: float, b: float) -> float:
     return normalize_angle_deg(a - b)
 
 
+_MINIMAP_DILATE_KERNEL = np.ones((5, 5), np.uint8)
+_MINIMAP_RING_ANGLES = np.radians(np.arange(0, 360, 3, dtype=np.float32))
+_MINIMAP_RING_SIN = np.sin(_MINIMAP_RING_ANGLES)
+_MINIMAP_RING_COS = np.cos(_MINIMAP_RING_ANGLES)
+
+
+@lru_cache(maxsize=16)
+def _minimap_inner_mask(ph: int, pw: int) -> np.ndarray:
+    cx, cy = pw * 0.5, ph * 0.5
+    yy, xx = np.ogrid[:ph, :pw]
+    return np.hypot(xx - cx, yy - cy) <= pw * 0.29
+
+
 def is_minimap_patch_visible(patch_bgr: np.ndarray) -> bool:
     """对已裁剪的小地图块极速判定小地图是否存在（<2ms，零 OCR、零重复裁剪）。
 
@@ -1601,14 +1615,12 @@ def is_minimap_patch_visible(patch_bgr: np.ndarray) -> bool:
     hsv = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2HSV)
     # 1. 1px 细金环 5×5 膨胀容忍 JPEG 压缩与轻微偏移
     gold = ((hsv[:, :, 0] >= 10) & (hsv[:, :, 0] <= 40) & (hsv[:, :, 1] >= 30) & (hsv[:, :, 2] >= 80)).astype(np.uint8)
-    gold_d = cv2.dilate(gold, np.ones((5, 5), np.uint8))
-    angles = np.radians(np.arange(0, 360, 3, dtype=np.float32))
-    sin_a, cos_a = np.sin(angles), np.cos(angles)
+    gold_d = cv2.dilate(gold, _MINIMAP_DILATE_KERNEL)
     best_ring = 0.0
     for rr_ratio in (0.370, 0.390, 0.405, 0.412, 0.425):
         rr = pw * rr_ratio
-        xs = np.round(cx + sin_a * rr).astype(np.int32)
-        ys = np.round(cy - cos_a * rr).astype(np.int32)
+        xs = np.round(cx + _MINIMAP_RING_SIN * rr).astype(np.int32)
+        ys = np.round(cy - _MINIMAP_RING_COS * rr).astype(np.int32)
         ok = (xs >= 0) & (xs < pw) & (ys >= 0) & (ys < ph)
         if float(ok.mean()) < 0.9:
             continue
@@ -1621,8 +1633,7 @@ def is_minimap_patch_visible(patch_bgr: np.ndarray) -> bool:
     # 2. 圆盘内部建筑/道路纹理丰富度（拦截大面积平滑金色背景/UI）
     gray = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY)
     lap = cv2.Laplacian(gray, cv2.CV_32F)
-    yy, xx = np.ogrid[:ph, :pw]
-    inner = np.hypot(xx - cx, yy - cy) <= pw * 0.29
+    inner = _minimap_inner_mask(ph, pw)
     return float(lap[inner].var()) >= 800.0
 
 
@@ -1637,28 +1648,41 @@ def is_minimap_visible(
     return is_minimap_patch_visible(patch)
 
 
+@lru_cache(maxsize=32)
+def _cached_circular_mask(size: int, inner_ratio_q: int, outer_ratio_q: int) -> np.ndarray:
+    mask = np.zeros((size, size), dtype=np.uint8)
+    c = (size // 2, size // 2)
+    r_out = max(4, int(round(size * 0.5 * (outer_ratio_q / 10000.0))))
+    r_in = max(0, int(round(size * 0.5 * (inner_ratio_q / 10000.0))))
+    cv2.circle(mask, c, r_out, 255, thickness=-1)
+    if r_in > 0:
+        cv2.circle(mask, c, r_in, 0, thickness=-1)
+    mask.setflags(write=False)
+    return mask
+
+
 def build_circular_mask(
     size: int,
     *,
     inner_ratio: float = 0.18,
     outer_ratio: float = 0.88,
 ) -> np.ndarray:
-    """生成圆环有效掩膜（剔除中心箭头与外圈边框/动态图标区）。"""
-    mask = np.zeros((size, size), dtype=np.uint8)
-    c = (size // 2, size // 2)
-    r_out = max(4, int(round(size * 0.5 * outer_ratio)))
-    r_in = max(0, int(round(size * 0.5 * inner_ratio)))
-    cv2.circle(mask, c, r_out, 255, thickness=-1)
-    if r_in > 0:
-        cv2.circle(mask, c, r_in, 0, thickness=-1)
-    return mask
+    """生成圆环有效掩膜（剔除中心箭头与外圈边框/动态图标区，按参数自动缓存复用）。"""
+    return _cached_circular_mask(
+        int(size),
+        int(round(float(inner_ratio) * 10000.0)),
+        int(round(float(outer_ratio) * 10000.0)),
+    )
 
 
 def crop_minimap_circle(
     frame_bgr: np.ndarray,
     cfg: MinimapConfig = MinimapConfig(),
 ) -> tuple[np.ndarray, np.ndarray]:
-    """从客户区帧裁剪正方形小地图块并返回 (patch_bgr, ring_mask)。"""
+    """从任意 16:9 客户区帧裁剪正方形小地图块并返回归一化至标准尺寸的 (patch_bgr, ring_mask)。
+
+    高分屏（2K/4K）下仅对裁出的小地图局部块执行缩放，避免对整张 4K 画面重采样。
+    """
     h, w = frame_bgr.shape[:2]
     cx = int(round(cfg.center_xy[0] * w))
     cy = int(round(cfg.center_xy[1] * h))
@@ -1672,6 +1696,12 @@ def crop_minimap_circle(
     dx1, dy1 = dx0 + (sx1 - sx0), dy0 + (sy1 - sy0)
     if sx1 > sx0 and sy1 > sy0:
         patch[dy0:dy1, dx0:dx1] = frame_bgr[sy0:sy1, sx0:sx1]
+
+    target_size = max(32, int(cfg.radius_px) * 2)
+    if size != target_size:
+        interp = cv2.INTER_AREA if size > target_size else cv2.INTER_LINEAR
+        patch = cv2.resize(patch, (target_size, target_size), interpolation=interp)
+        size = target_size
 
     mask = build_circular_mask(size, inner_ratio=cfg.inner_mask_ratio, outer_ratio=cfg.outer_mask_ratio)
     return patch, mask
@@ -1989,9 +2019,9 @@ class RadarLocalizer:
         pack_signature: tuple[tuple[str, int, int], ...] = (),
     ) -> None:
         if world_map_bgr.ndim == 2:
-            self._world_gray = world_map_bgr.copy()
+            world_gray = world_map_bgr.copy()
         else:
-            self._world_gray = cv2.cvtColor(world_map_bgr, cv2.COLOR_BGR2GRAY)
+            world_gray = cv2.cvtColor(world_map_bgr, cv2.COLOR_BGR2GRAY)
         self.cfg = config
         self._smooth_alpha = max(0.05, min(1.0, float(smooth_alpha)))
         self._min_reloc_inliers = max(4, int(min_reloc_inliers))
@@ -2004,21 +2034,22 @@ class RadarLocalizer:
             self._north_detector = lambda _p: None
         self._last_pose: RadarPose | None = None
         # 预生成 1/2 缩放灰度图用于高速局部追踪（将每帧 track 耗时压至 ~6~10ms）
-        wh, ww = self._world_gray.shape[:2]
+        wh, ww = world_gray.shape[:2]
+        self._world_size: tuple[int, int] = (int(ww), int(wh))
         self._track_scale = 0.5 if max(wh, ww) >= 1600 else 1.0
         if self._track_scale != 1.0:
             self._world_track = cv2.resize(
-                self._world_gray,
+                world_gray,
                 (int(round(ww * self._track_scale)), int(round(wh * self._track_scale))),
                 interpolation=cv2.INTER_AREA,
             )
         else:
-            self._world_track = self._world_gray
+            self._world_track = world_gray
         # 预生成 ~0.16 缩放粗搜底图，用于昼夜/阴影大变 ORB 失配时的全角度金字塔 NCC 兜底
         self._coarse_scale = min(1.0, 984.0 / max(1, ww))
         if self._coarse_scale < 0.8:
             self._world_coarse = cv2.resize(
-                self._world_gray,
+                world_gray,
                 (max(64, int(round(ww * self._coarse_scale))), max(64, int(round(wh * self._coarse_scale)))),
                 interpolation=cv2.INTER_AREA,
             )
@@ -2039,8 +2070,10 @@ class RadarLocalizer:
             self._map_kp, self._map_des = loaded
             self._orb_cache_hit = True
         else:
-            self._map_kp, self._map_des = self._detector.detectAndCompute(self._world_gray, None)
+            self._map_kp, self._map_des = self._detector.detectAndCompute(world_gray, None)
             self._try_save_feature_cache(cache_path, pack_signature, ftype, max_features, ww, wh)
+        # 特征提取完成后释放原尺寸灰度底图（6144×4096 约 25MB），后续仅使用 _world_track / _world_coarse
+        del world_gray
         self._last_patch_fp: np.ndarray | None = None
         self._last_mask_fp: np.ndarray | None = None
         self._deadzone_px: float = 1.0
@@ -2156,7 +2189,7 @@ class RadarLocalizer:
 
     @property
     def world_shape(self) -> tuple[int, int]:
-        return int(self._world_gray.shape[1]), int(self._world_gray.shape[0])
+        return self._world_size
 
     def reset(self) -> None:
         self._last_pose = None
@@ -2192,8 +2225,7 @@ class RadarLocalizer:
         if (x1 - x0) <= tpl_w + 1 or (y1 - y0) <= tpl_w + 1:
             return 0.0
         rot_tpl = _rotate_image_keep_size(src_scaled, -pose.theta_deg)
-        rot_msk = _rotate_image_keep_size(mask_scaled, -pose.theta_deg)
-        res = _safe_ncc(self._world_track[y0:y1, x0:x1], rot_tpl, rot_msk)
+        res = _safe_ncc(self._world_track[y0:y1, x0:x1], rot_tpl, mask_scaled)
         return float(res.max())
 
     def localize(self, minimap_patch_bgr: np.ndarray, mask: np.ndarray | None = None) -> RadarPose | None:
@@ -2347,7 +2379,7 @@ class RadarLocalizer:
         cy, cx = work_gray.shape[0] * 0.5, work_gray.shape[1] * 0.5
         world_x = float(mat[0, 0] * cx + mat[0, 1] * cy + mat[0, 2])
         world_y = float(mat[1, 0] * cx + mat[1, 1] * cy + mat[1, 2])
-        wh, ww = self._world_gray.shape[:2]
+        ww, wh = self._world_size
         if not (0.0 <= world_x < ww and 0.0 <= world_y < wh):
             return None
 
@@ -2375,7 +2407,7 @@ class RadarLocalizer:
             res = _safe_ncc(
                 self._world_coarse,
                 _rotate_image_keep_size(p_s, -deg),
-                _rotate_image_keep_size(m_s, -deg),
+                m_s,
             )
             _, mv, _, ml = cv2.minMaxLoc(res)
             if mv > best_c[0]:
@@ -2402,7 +2434,7 @@ class RadarLocalizer:
             res = _safe_ncc(
                 win,
                 _rotate_image_keep_size(p2, -ang),
-                _rotate_image_keep_size(m2, -ang),
+                m2,
             )
             _, mv, _, ml = cv2.minMaxLoc(res)
             if mv > best_f[0]:
@@ -2457,8 +2489,7 @@ class RadarLocalizer:
         best: tuple[float, float, float, float] | None = None
         for ang in cand_angles:
             rot_tpl = _rotate_image_keep_size(src_scaled, -ang)
-            rot_msk = _rotate_image_keep_size(mask_scaled, -ang)
-            res = _safe_ncc(win_gray, rot_tpl, rot_msk)
+            res = _safe_ncc(win_gray, rot_tpl, mask_scaled)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
             if best is None or max_val > best[0]:
                 wx = (x0 + max_loc[0] + tpl_w * 0.5) / down
@@ -2473,8 +2504,7 @@ class RadarLocalizer:
                 for ang in (base_ang - 6.0, base_ang + 6.0):
                     ang_n = normalize_angle_deg(ang)
                     rot_tpl = _rotate_image_keep_size(src_scaled, -ang_n)
-                    rot_msk = _rotate_image_keep_size(mask_scaled, -ang_n)
-                    res = _safe_ncc(win_gray, rot_tpl, rot_msk)
+                    res = _safe_ncc(win_gray, rot_tpl, mask_scaled)
                     _, max_val, _, max_loc = cv2.minMaxLoc(res)
                     if max_val > best[0] + 0.015:
                         wx = (x0 + max_loc[0] + tpl_w * 0.5) / down
@@ -2484,8 +2514,7 @@ class RadarLocalizer:
                     sign = 1.0 if angle_diff_deg(best[3], base_ang) > 0 else -1.0
                     ang_n = normalize_angle_deg(base_ang + sign * 12.0)
                     rot_tpl = _rotate_image_keep_size(src_scaled, -ang_n)
-                    rot_msk = _rotate_image_keep_size(mask_scaled, -ang_n)
-                    res = _safe_ncc(win_gray, rot_tpl, rot_msk)
+                    res = _safe_ncc(win_gray, rot_tpl, mask_scaled)
                     _, max_val, _, max_loc = cv2.minMaxLoc(res)
                     if max_val > best[0] + 0.010:
                         wx = (x0 + max_loc[0] + tpl_w * 0.5) / down
@@ -2503,8 +2532,7 @@ class RadarLocalizer:
             for ang in (prev.theta_deg - 8.0, prev.theta_deg + 8.0):
                 ang_n = normalize_angle_deg(ang)
                 rot_tpl = _rotate_image_keep_size(src_scaled, -ang_n)
-                rot_msk = _rotate_image_keep_size(mask_scaled, -ang_n)
-                res = _safe_ncc(win_gray, rot_tpl, rot_msk)
+                res = _safe_ncc(win_gray, rot_tpl, mask_scaled)
                 _, max_val, _, max_loc = cv2.minMaxLoc(res)
                 if best is None or max_val > best[0]:
                     wx = (x0 + max_loc[0] + tpl_w * 0.5) / down
