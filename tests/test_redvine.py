@@ -5038,6 +5038,188 @@ def test_solver_breaks_formed_flush_when_missing_four_suit_xmult_and_synergy_gui
     assert "同花" not in rec_r9.hand_name, f"持有博爱四花色核时不应弃高牌/偶数去冲单花色同花：{rec_r9}"
 
 
+def test_shop_ai_blocks_unreliable_hard_hand_drinks_and_tags_them():
+    """回归角色01/02共同痛点：商店AI显式标注四家族/族中秘闻等极难凑饮品，并硬拦截花钱盲买（免费白拿仍放行）。"""
+    import json as _json
+    from svhp.activities.redvine.ai_advisor import AISettings, OpenAICompatClient, plan_shop_with_ai
+
+    seen_payloads: list[dict] = []
+
+    def _buy_all_drinks(_u, _h, payload, _t):
+        seen_payloads.append(_json.loads(payload["messages"][1]["content"]))
+        return 200, _json.dumps(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": '{"sell_owned_slots":[],"buy_slots":[0,1,2,3],"should_reroll":false,"strategy":{"archetype":"三二互补"},"reason":"全买拉格"}'
+                        },
+                    }
+                ]
+            }
+        )
+
+    cfg = AISettings(enabled=True, base_url="http://127.0.0.1:11434/v1", model="deepseek-v4-1-flash", reasoning_effort="none")
+    offers = [
+        ShopOffer(0, "四彩拉格", "提升四家族等级，+40传闻+4可信度", price=4, kind="drink"),
+        ShopOffer(1, "完美拉格", "提升族中秘闻等级，+40传闻+5可信度", price=4, kind="drink"),
+        ShopOffer(2, "烟熏拉格", "提升三二互补等级，+25传闻+3可信度", price=4, kind="drink"),
+        ShopOffer(3, "孤独拉格", "提升散证等级，+10传闻+2可信度", price=0, kind="drink"),
+    ]
+    st_mid = TableState(character_index=2, round_index=5, total_rounds=14, clues=20, informants_used=3, informants_cap=6)
+    plan = plan_shop_with_ai(
+        cfg,
+        offers=offers,
+        clues=20,
+        state=st_mid,
+        owned_informants=[],
+        client=OpenAICompatClient(cfg, transport=_buy_all_drinks),
+    )
+    assert plan is not None
+    # 槽 0(四条付费) 与 槽 1(同花顺付费) 必须被硬拦截；槽 2(三二互补常用) 与 槽 3(免费白拿) 正常放行
+    assert plan.buy_slots == (2, 3)
+    offer_tags = " ".join(seen_payloads[0]["shop_offers"])
+    assert "升四条·极难凑禁买" in offer_tags
+    assert "升同花顺·极难凑禁买" in offer_tags
+    assert "升三二互补" in offer_tags
+
+    # R1 前期未满槽、线索 8（跌破 5 线索利息线）且无顺子核心时，阻止花钱买非匹配饮品烧利息
+    early_offer = [ShopOffer(0, "五月拉格", "提升连环等级，+30传闻+3可信度", price=4, kind="drink")]
+    st_r1 = TableState(character_index=2, round_index=2, total_rounds=14, clues=8, informants_used=1, informants_cap=6)
+    plan_early = plan_shop_with_ai(
+        cfg,
+        offers=early_offer,
+        clues=8,
+        state=st_r1,
+        owned_informants=[],
+        client=OpenAICompatClient(cfg, transport=_buy_all_drinks),
+    )
+    assert plan_early is not None
+    assert plan_early.buy_slots == ()
+
+
+def test_shop_ai_trims_excess_sells_and_clears_hallucinated_hold_ranks():
+    """回归角色01 R7 买1卖2导致5/5变4/5空槽，以及无留手卡时清理AI幻觉填写的 hold_ranks。"""
+    import json as _json
+    from svhp.activities.redvine.ai_advisor import AISettings, OpenAICompatClient, plan_shop_with_ai
+
+    def _sell_two_for_one(_u, _h, _p, _t):
+        return 200, _json.dumps(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": (
+                                '{"sell_owned_slots":[0,1],"buy_slots":[0],"should_reroll":false,'
+                                '"strategy":{"archetype":"三二互补","target_hands":["full_house"],"hold_ranks":[2,4,6]},'
+                                '"reason":"卖两张买投机者"}'
+                            )
+                        },
+                    }
+                ]
+            }
+        )
+
+    cfg = AISettings(
+        enabled=True,
+        base_url="http://127.0.0.1:11434/v1",
+        model="deepseek-v4-1-flash",
+        allow_auto_sell=True,
+        reasoning_effort="none",
+    )
+    owned = [
+        parse_informant_effect("长风之冠", "打出顺子时+4可信度"),   # 较弱
+        parse_informant_effect("三位之冠", "打出包含三条时+50传闻"),  # 稍强
+        parse_informant_effect("互斥集", "打出不含对子时+60传闻"),
+        parse_informant_effect("苦修", "当前×1.3可信度"),
+        parse_informant_effect("辐射", "打出包含两对时+40传闻"),
+    ]
+    offers = [ShopOffer(0, "投机者", "触发×2可信度", price=7, kind="informant")]
+    st = TableState(character_index=1, round_index=7, total_rounds=14, clues=12, informants_used=5, informants_cap=5)
+    plan = plan_shop_with_ai(
+        cfg,
+        offers=offers,
+        clues=12,
+        state=st,
+        owned_informants=owned,
+        client=OpenAICompatClient(cfg, transport=_sell_two_for_one),
+    )
+    assert plan is not None
+    assert plan.buy_slots == (0,)
+    assert len(plan.sell_owned_slots) == 1, "满槽只买 1 张新知情者且线索够用时，绝不能卖掉 2 张导致空槽！"
+    assert plan.directive.hold_ranks == (), "在场无留手触发知情者时，应清理 AI 幻觉填写的 hold_ranks！"
+
+
+def test_excluded_hand_negation_parsing_prevents_huchiji_pair_inversion():
+    """回归角色01 R9 互斥集反向解析 Bug：打出不含对子时成对/两对均不触发，绝不再拆两对去打单对。"""
+    huchiji = parse_informant_effect("互斥集", "打出不含对子时，+12可信度")
+    assert huchiji.excluded_hand == "one_pair"
+    assert huchiji.required_hand is None
+
+    # 1) 单牌/顺子不含对子 -> 精准触发 +12 可信度；成对/两对含对子 -> 不触发
+    bd_high = score_hand([_c(14, "star")], TableState(informants=[huchiji]))
+    bd_pair = score_hand([_c(11, "rose"), _c(11, "star")], TableState(informants=[huchiji]))
+    bd_two = score_hand([_c(11, "rose"), _c(11, "star"), _c(10, "moon"), _c(10, "feather")], TableState(informants=[huchiji]))
+    assert bd_high.informant_cred == pytest.approx(12.0)
+    assert bd_pair.informant_cred == pytest.approx(0.0)
+    assert bd_two.informant_cred == pytest.approx(0.0)
+    assert bd_two.total_score > bd_pair.total_score
+
+    # 2) 还原 R9 第 3 手 [✦A ✿J ✿J ☾10 ❦10 ✿9 ✦5 ☾3]（实机互斥集为 +80传闻 档位），出2 弃0：
+    #    绝不再反向误把「不含对子」算到成对上而拆两对打成对，正确打出两对！
+    huchiji_rumor = parse_informant_effect("互斥集", "打出不含对子时，+80传闻")
+    hand = [_c(14, "star"), _c(11, "rose"), _c(11, "star"), _c(10, "moon"), _c(10, "feather"), _c(9, "rose"), _c(5, "star"), _c(3, "moon")]
+    st = TableState(round_index=9, total_rounds=14, my_score=3551, target_score=8000, plays_left=2, discards_left=0, informants=[huchiji_rumor])
+    rec = recommend_action(hand, DeckTracker(), st)
+    assert rec.action == "play"
+    assert rec.hand_type == "two_pair"
+
+
+def test_solver_prefer_ranks_never_blocks_4card_flush_full_discard():
+    """回归角色02 R9 第 2 手 4 张同花只弃 1 张 Bug：prefer_ranks/无依据 hold_ranks 绝不锁死非同花杂牌。"""
+    from svhp.activities.redvine.rules import StrategyDirective
+
+    # 手牌：4 张星辰 (✦A ✦Q ✦10 ✦2) + 4 张杂牌 (✿7 ☾6 ❦4 ❦2)
+    hand = [
+        _c(14, "star"),
+        _c(12, "star"),
+        _c(10, "star"),
+        _c(7, "rose"),
+        _c(6, "moon"),
+        _c(4, "feather"),
+        _c(2, "star"),
+        _c(2, "feather"),
+    ]
+    st = TableState(
+        character_index=2,
+        round_index=9,
+        total_rounds=14,
+        my_score=1500,
+        target_score=8000,
+        plays_left=2,
+        discards_left=3,
+    )
+    st.hand_levels["flush"] = 4
+    # 即便 AI 随手填了 prefer_ranks=(6,4,2) 和无依据的 hold_ranks=(6,4,2)，在场无留手卡时也必须把 4 张杂牌全弃掉冲同花！
+    rec = recommend_action(
+        hand,
+        DeckTracker(),
+        st,
+        directive=StrategyDirective(
+            archetype="同花",
+            target_hands=("flush",),
+            prefer_ranks=(6, 4, 2),
+            hold_ranks=(6, 4, 2),
+        ),
+    )
+    assert rec.action == "discard"
+    assert "同花" in rec.hand_name
+    assert rec.indices == (3, 4, 5, 7), f"4 张同花听牌应一次性弃掉全部 4 张非星辰杂牌，实际仅弃了 {rec.indices}"
+
+
+
 
 
 

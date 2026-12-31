@@ -108,6 +108,11 @@ DEFAULT_HAND_BASE_SCORES: dict[str, HandBaseScore] = {
     "high_card": HandBaseScore(10, 1.0, 10, 2.0),
 }
 
+# 实战极难凑出或低上限冷门牌型（无对应专属知情者支撑时，商店绝不花钱买其升级饮品）
+HARD_UNRELIABLE_HANDS: frozenset[str] = frozenset(
+    {"four_of_a_kind", "straight_flush", "five_of_a_kind", "flush_house", "flush_five", "high_card"}
+)
+
 # 商店饮品/拉格汽水牌型优先级权重（聚焦常用易成牌型；四家族/同花顺/五条等极难抽牌型大幅降权）
 HAND_FREQUENCY_WEIGHT: dict[str, float] = {
     "flush": 1.65,
@@ -340,6 +345,7 @@ class InformantEffect:
     add_cred: float = 0.0
     mult_cred: float = 1.0
     required_hand: str | None = None
+    excluded_hand: str | None = None  # 否定牌型条件（如「互斥集：打出不含对子时」），包含该牌型时不触发
     required_suit: str | None = None
     required_ranks: tuple[int, ...] = ()
     parity: str | None = None  # "odd" | "even" | None
@@ -360,6 +366,8 @@ class InformantEffect:
         if self.max_cards is not None and len(cards) > self.max_cards:
             return False
         if self.required_hand is not None and not _hand_contains(hand_type, self.required_hand, cards):
+            return False
+        if self.excluded_hand is not None and _hand_contains(hand_type, self.excluded_hand, cards):
             return False
         return True
 
@@ -440,11 +448,23 @@ def _match_hand_keyword(text: str) -> str | None:
     return None
 
 
+def _match_excluded_hand_keyword(text: str) -> str | None:
+    """识别否定牌型表述（如「不含对子」「不包含两对」「未包含三二互补」），防止反向误判成 required_hand。"""
+    for m in re.finditer(r"(?:不含|不包含|未包含|没有|不为|非)([^，,。；;\n+x]{1,8})", text):
+        ht = _match_hand_keyword(m.group(1))
+        if ht is not None:
+            return ht
+    return None
+
+
 def parse_informant_effect(name: str, text: str) -> InformantEffect:
     """用通用正则从 OCR 效果描述中提取条件与数值加成。"""
     norm = _normalize_effect_text(text)
 
+    excluded_hand: str | None = _match_excluded_hand_keyword(norm)
     required_hand: str | None = _match_hand_keyword(norm)
+    if excluded_hand is not None and required_hand == excluded_hand:
+        required_hand = None
 
     matched_suits = {suit for kw, suit in _SUIT_KEYWORDS if kw in norm}
     is_all_four_suits_cond = (
@@ -622,6 +642,7 @@ def parse_informant_effect(name: str, text: str) -> InformantEffect:
         add_cred=add_cred,
         mult_cred=mult_cred,
         required_hand=required_hand,
+        excluded_hand=excluded_hand,
         required_suit=required_suit,
         required_ranks=required_ranks,
         parity=parity,
@@ -1417,10 +1438,29 @@ def score_owned_informant(effect: InformantEffect, *, rarity_text: str = "") -> 
     return round(score, 2)
 
 
+_DRINK_NAME_HAND_FALLBACK: dict[str, str] = {
+    "完美拉格": "straight_flush",
+    "四彩拉格": "four_of_a_kind",
+    "孤独拉格": "high_card",
+    "烟熏拉格": "full_house",
+    "同心拉格": "full_house",
+    "五月拉格": "straight",
+    "双料拉格": "two_pair",
+    "三花拉格": "three_of_a_kind",
+    "琥珀拉格": "one_pair",
+}
+
+
 def parse_drink_upgrade(name: str, text: str) -> tuple[str | None, int, float]:
-    """解析商店饮品升级的目标牌型与具体增量（例如 '提升连环等级，+30传闻+3可信度' -> ('straight', 30, 3.0)）。"""
-    norm = _normalize_effect_text(f"{name} {text}")
-    htype = _match_hand_keyword(norm)
+    """解析商店饮品升级的目标牌型与具体增量（优先按描述正文精准匹配，OCR 漏描述时回退饮品名兜底）。"""
+    norm_text = _normalize_effect_text(text)
+    norm_name = _normalize_effect_text(name)
+    htype = _match_hand_keyword(norm_text) or _match_hand_keyword(norm_name)
+    if htype is None:
+        for dname, dht in _DRINK_NAME_HAND_FALLBACK.items():
+            if dname in norm_name:
+                htype = dht
+                break
     if htype is None:
         return None, 0, 0.0
     eff = parse_informant_effect(name, text)

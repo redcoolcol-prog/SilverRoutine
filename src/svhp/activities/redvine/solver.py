@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from svhp.activities.redvine.rules import (
     HAND_FREQUENCY_WEIGHT,
     HAND_TYPE_NAMES_ZH,
+    HARD_UNRELIABLE_HANDS,
     Card,
     DeckTracker,
     InformantEffect,
@@ -505,16 +506,18 @@ def _evaluate_discard_options(
     synergy = _build_synergy_profile(inf_list, directive)
     dir_suit = synergy.target_suit
     dir_hands = synergy.target_hands
-    dir_keep_ranks = (
-        (set(directive.hold_ranks) | set(directive.prefer_ranks))
-        if directive is not None
-        else set()
-    ) | set(synergy.hold_ranks)
-    # 混沌/石刻增强牌与留手强化牌默认不作为垃圾弃掉；AI 指定的留手/核心点数也优先保护
+    # 仅真实硬资产（火漆保护、混沌增强、留手倍率牌、在场确实存在留手触发知情者的留手点数）才锁进硬 protected；
+    # AI 的 prefer_ranks / 无依据 hold_ranks 仅作为软排序偏好，绝不锁死杂牌导致 4 张同花只弃 1 张！
+    real_hold_ranks: set[int] = set()
+    for e in inf_list:
+        if not e.conditional_uncertain and e.condition_tag == "held_rank" and e.hold_trigger_ranks:
+            real_hold_ranks.update(e.hold_trigger_ranks)
+        elif not e.conditional_uncertain and e.condition_tag == "held_face":
+            real_hold_ranks.update((11, 12, 13))
     for i, c in enumerate(hand):
         if c.is_stone or c.hold_mult > 1.0:
             protected.add(i)
-        elif dir_keep_ranks and c.rank in dir_keep_ranks:
+        elif real_hold_ranks and c.rank in real_hold_ranks:
             protected.add(i)
 
     def _discard_priority_key(idx: int) -> tuple[int, int, int]:
@@ -526,8 +529,8 @@ def _evaluate_discard_options(
 
     def _filter_disc(raw_idxs: Sequence[int]) -> tuple[int, ...]:
         filtered = [i for i in raw_idxs if i not in protected]
-        if not filtered and dir_keep_ranks:
-            # 若核心点数过多导致无牌可弃，仅保留硬保护牌（火漆/混沌/留手倍率），允许弃掉多余杂牌
+        if not filtered and real_hold_ranks:
+            # 若留手点数过多导致无牌可弃，仅保留硬保护牌（火漆/混沌/留手倍率），允许弃掉多余杂牌
             hard_prot = set(protected_indices or ()) | {
                 i for i, c in enumerate(hand) if c.is_stone or c.hold_mult > 1.0
             }
@@ -820,10 +823,16 @@ def recommend_action(
     hold_idxs = {i for i, c in enumerate(hand) if c.key in hold_key_set or c.hold_mult > 1.0}
     pref_play_idxs = {i for i, c in enumerate(hand) if c.key in prot_key_set and i not in hold_idxs}
     no_discard_idxs = hold_idxs | pref_play_idxs
-    if directive is not None and directive.hold_ranks:
-        no_discard_idxs |= {i for i, c in enumerate(hand) if not c.is_stone and c.rank in directive.hold_ranks}
 
     inf_list = informants if informants is not None else st.informants
+    # 仅在确实存在留手触发知情者时，才把 directive.hold_ranks 纳入不弃牌硬保护
+    has_real_hold_inf = any(
+        (not e.conditional_uncertain and e.condition_tag in ("held_rank", "held_face"))
+        or e.hold_trigger_mult > 1.0
+        for e in inf_list
+    )
+    if has_real_hold_inf and directive is not None and directive.hold_ranks:
+        no_discard_idxs |= {i for i, c in enumerate(hand) if not c.is_stone and c.rank in directive.hold_ranks}
     want_zero_discard = bool(directive is not None and directive.prefer_zero_discard) or any(
         (not e.conditional_uncertain and e.condition_tag == "zero_discards") for e in inf_list
     )
@@ -987,14 +996,14 @@ def recommend_action(
             and eff_best_score < gap
             and (exp_after > eff_best_score or bd.hand_type in ("high_card", "one_pair") or (missed_xmult and prob >= 0.12))
         )
-        # 2) 仅剩垃圾单牌或远低于均需(<45%)的弱成对且有充裕弃牌：坚决弃杂牌换大牌，绝不白白浪费仅 3 次的珍贵出牌！
+        # 2) 仅剩垃圾单牌或明显低于均需(<62%)的弱成对且有充裕弃牌：坚决弃杂牌换大牌，绝不白白浪费仅 3 次的珍贵出牌！
         weak_high_card = bd.hand_type == "high_card" and gap > 0 and eff_best_score < needed_per_play
         weak_low_pair = (
             bd.hand_type == "one_pair"
             and gap > 0
             and st.discards_left >= 2
-            and eff_best_score < needed_per_play * 0.45
-            and exp_after > eff_best_score * 1.05
+            and eff_best_score < needed_per_play * 0.62
+            and exp_after > eff_best_score * 1.12
         )
         # 3) 常规期望显著提升或追分压力大（若持有剩余弃牌为0触发类知情者，积极清空弃牌触发乘算）
         eff_ratio = 1.02 if want_zero_discard else discard_gain_ratio
@@ -1192,8 +1201,7 @@ def _score_single_offer(
                 if lvl > 1 or state.hand_bonus_rumor.get(ht, 0) > 0 or state.hand_bonus_cred.get(ht, 0.0) > 0
             }
             # 困难/难抽牌型（四家族/四条、同花顺、五条、同花葫芦、同花五条、散证）：无对应知情者支撑时坚决拒买省钱！
-            hard_hands = {"four_of_a_kind", "straight_flush", "five_of_a_kind", "flush_house", "flush_five", "high_card"}
-            if matched_htype in hard_hands and matched_htype not in inf_hands:
+            if matched_htype in HARD_UNRELIABLE_HANDS and matched_htype not in inf_hands:
                 score = min(score, 3.0)
                 reasons.append(f"冷门难抽牌型({HAND_TYPE_NAMES_ZH[matched_htype]})跳过省钱")
             elif matched_htype in inf_hands:

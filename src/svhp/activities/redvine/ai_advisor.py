@@ -31,6 +31,7 @@ from svhp.activities.redvine.memory import RunMemoryRecord, RunMemoryStore, form
 from svhp.activities.redvine.rules import (
     HAND_TYPE_NAMES_ZH,
     HAND_TYPES_ORDER,
+    HARD_UNRELIABLE_HANDS,
     SUIT_NAMES_ZH,
     SUITS,
     Card,
@@ -42,6 +43,7 @@ from svhp.activities.redvine.rules import (
     effective_xmult_score,
     informant_order_priority,
     informant_role_tag,
+    parse_drink_upgrade,
     parse_informant_effect,
     rank_label,
     score_hand,
@@ -976,22 +978,25 @@ _SHOP_SYSTEM_PROMPT = """你是肉鸽扑克构筑玩法「红藤秘弈」（传�
 
 输入格式：
 - owned_informants 每项为 "0-based槽位:名称[角色标签][宿命禁卖](描述)"；
-- shop_offers 每项为 "0-based槽位[kind/品类,角色标签,价格或免费或已售罄] 名称:描述"。
+- shop_offers 每项为 "0-based槽位[kind/品类,角色标签或升某牌型,价格或免费或已售罄] 名称:描述"。
 
 核心规则：
 1. 得分=(传闻)×(可信度)×独立乘算。中后期(R4+)必须拿到≥2张常驻/成长独立乘算核([乘算核]/[成长乘算])并填满知情者槽位，否则必死于R10+！注意[末手乘算](仅最后1手×3)前3手不生效，仅算0.5张乘算！
-2. 流派协同与互斥铁律：务必核对在场核心知情者的触发条件，严禁流派互斥与杂烩乱买！
+2. 牌型可行性与饮品禁买铁律（极其重要！）：
+   - **严禁花钱购买标注「极难凑禁买」的冷门难凑牌型饮品**！四家族(四条/四彩拉格)、族中秘闻(同花顺/完美拉格)、五条、同花葫芦、同花五条在实战52张牌中几乎凑不出来，散证(单牌/孤独拉格)上限极低；只要它们要花线索，哪怕商店第一次出现或预算充裕，也**必须选择不买**（仅「免费」0线索时可白拿）！
+   - 严禁望文生义误判饮品牌型（以 shop_offers 方括号内标注的「升XX」为准），只买真正契合主攻高上限常用牌型（同花/三二互补/顺子/两对/三条）的饮品！
+   - R1~R3 前期资金紧张且知情者远未满槽时，优先买核心知情者与守 5/10/15/20/25 利息(04边沁无利息)，切勿花光线索买非核心饮品导致攒不起利息和刷不起店！
+3. 流派协同与互斥铁律：务必核对在场核心知情者的触发条件，严禁流派互斥与杂烩乱买！
    - 持有四花色乘算核(如博爱)时，主攻四花色顺子/三二互补/两对，严禁走单花色同花(同花仅1花色，与四花色天然互斥，绝不买同花饮品或单色染色火漆)；
    - 持有奇偶(如偶数至上)/人头(如加冕)/特定牌型(如三位之冠)知情者时，优先买同体系卡与对应高上限牌型饮品，切勿杂烩乱买无协同卡。
-3. 严禁自杀换卡与禁卖锁死槽位：
-   - 绝不允许卖掉[乘算核]/[成长乘算](如火漆收藏家、博爱、加冕)去换[白板](如霜雪之冠、血蔷之冠、储君之冠)！满槽换购只允许卖[白板]/[经济]去换[乘算核]/[成长乘算]；
+4. 严禁自杀换卡与禁卖锁死槽位：
+   - 绝不允许卖掉[乘算核]/[成长乘算](如火漆收藏家、博爱、加冕)去换[白板](如霜雪之冠、血蔷之冠、储君之冠)！满槽换购只允许卖[白板]/[经济]去换[乘算核]/[成长乘算]，且**买几张新知情者最多腾几个槽，绝不买1卖2导致槽位亏空**；
    - 当 allow_auto_sell=false 且仅剩最后 1~2 个珍贵空槽但有效乘算不足时，绝不再买普通[白板]或纯[经济]卡(如白银生长)占死最后槽位，剩余空槽必须留给独立乘算核([乘算核]/[成长乘算])！
-4. 策略与饮品：R1~R2立起步战力并守5/10/15/20/25利息(04边沁无利息)；优先买知情者填满槽位。当知情者已满槽或有超额线索(>25)时，遇到契合在场核心的主攻高上限牌型(两对/三二互补/同花/顺子)拉格汽水饮品应积极购入抬升基础等级(勿整局0饮品，但切勿无脑狂买低上限成对饮品或与核心互斥的饮品)。
 5. 经济与刷新：参考economy_hint，只要超额线索>=刷新费(或战力危急/后期有效乘算<2.0)且本页无强核，必须设should_reroll=true去找乘算核，严禁囤积>25线索不刷！
-6. 免费、满槽与一致性硬规则：标注「免费」且非「已售罄」的商品为0线索白拿，有益且不占死禁卖最后空槽时优先购入；sell_owned_slots仅用于腾槽买更好的新知情者(informant)，绝不卖知情者买火漆/饮品；严禁买已售罄/超预算/满槽卡；严禁卖[宿命禁卖]卡；allow_auto_sell=false时sell_owned_slots必须为[]；buy_slots/sell_owned_slots/should_reroll必须与reason严格一致(若reason说买某卡，必须把其0-based槽位写入buy_slots)。
+6. 免费、满槽与字段一致性硬规则：标注「免费」且非「已售罄」的商品为0线索白拿，有益且不占死禁卖最后空槽时优先购入；sell_owned_slots仅用于腾槽买更好的新知情者(informant)，绝不卖知情者买火漆/饮品；严禁买已售罄/超预算/满槽卡；严禁卖[宿命禁卖]卡；allow_auto_sell=false时sell_owned_slots必须为[]；buy_slots/sell_owned_slots/should_reroll必须与reason严格一致；**无留手/指定点数知情者时，strategy.prefer_ranks 与 hold_ranks 必须留空 []，严禁随手乱填干扰弃牌！**
 
 严格输出JSON：
-{"sell_owned_slots":[0-based槽位或空],"buy_slots":[按顺位0-based商品槽位或空],"should_reroll":false,"strategy":{"archetype":"流派简称","target_hands":["flush/full_house/straight/two_pair/one_pair/three_of_a_kind等"],"target_suit":"star/moon/feather/rose或null","prefer_ranks":[2..14],"hold_ranks":[2..14],"prefer_zero_discard":false,"wax_priority":"suit_convert/play_buff/hold_buff/destroy/copy/clue_double或空","preferred_order":["仅在存在复制相邻/上方/下方等位置联动卡时按名称从上到下列出，否则[]"]},"reason":"<=40字中文理由"}"""
+{"sell_owned_slots":[0-based槽位或空],"buy_slots":[按顺位0-based商品槽位或空],"should_reroll":false,"strategy":{"archetype":"流派简称","target_hands":["flush/full_house/straight/two_pair/one_pair/three_of_a_kind等"],"target_suit":"star/moon/feather/rose或null","prefer_ranks":[],"hold_ranks":[],"prefer_zero_discard":false,"wax_priority":"suit_convert/play_buff/hold_buff/destroy/copy/clue_double或空","preferred_order":["仅在存在复制相邻/上方/下方等位置联动卡时按名称从上到下列出，否则[]"]},"reason":"<=40字中文理由"}"""
 
 
 def _parse_directive(raw: Any) -> StrategyDirective:
@@ -1195,6 +1200,47 @@ def _validate_shop_plan(
                     continue
                 sim_owned_infs.append(new_eff)
                 sim_xmult_eff = effective_xmult_score(sim_owned_infs)
+            elif kind == "drink" and off.price > 0:
+                drink_ht, _, _ = parse_drink_upgrade(off.name, off.text)
+                owned_req_hands = {e.required_hand for e in sim_owned_infs if e.required_hand}
+                # 硬护栏 1：绝不花钱买实战极难凑出/低上限的冷门牌型饮品（四家族/四条、族中秘闻/同花顺、五条、同花葫芦、同花五条、散证），
+                # 除非在场确实拥有该牌型的专属知情者；0 线索免费商品不受限
+                if drink_ht in HARD_UNRELIABLE_HANDS and drink_ht not in owned_req_hands:
+                    log.info(
+                        "[红藤·AI] 安全拦截：拒绝花 %d 线索购买极难凑/低上限牌型饮品「%s」(%s)",
+                        off.price,
+                        off.name,
+                        HAND_TYPE_NAMES_ZH.get(drink_ht, drink_ht),
+                    )
+                    continue
+                # 硬护栏 2：持有四花色乘算核且无同花乘算核时，禁止花钱买同花/同花顺饮品
+                has_4s_now = any(e.condition_tag == "all_four_suits" and e.mult_cred > 1.0 for e in sim_owned_infs)
+                has_fl_now = any(e.required_hand == "flush" and e.mult_cred > 1.0 for e in sim_owned_infs)
+                if has_4s_now and not has_fl_now and drink_ht in ("flush", "straight_flush", "flush_house", "flush_five"):
+                    log.info(
+                        "[红藤·AI] 安全拦截：持有四花色核，拒绝花 %d 线索购买互斥同花饮品「%s」",
+                        off.price,
+                        off.name,
+                    )
+                    continue
+                # 硬护栏 3：R1~R3 前期资金紧张且知情者未满槽（非 04 边沁无利息、非危急期），
+                # 若买付费饮品会导致线索跌破 5 线索利息门槛且该饮品与在场知情者无直接牌型匹配，省钱留利息找乘算核
+                if (
+                    int(state.round_index) <= 3
+                    and not urgent_reroll
+                    and int(state.character_index) != 4
+                    and inf_used < int(state.informants_cap)
+                    and drink_ht not in owned_req_hands
+                ):
+                    cur_interest_line = min(25, (rem_clues // 5) * 5)
+                    if cur_interest_line > 0 and (rem_clues - off.price) < cur_interest_line:
+                        log.info(
+                            "[红藤·AI] 安全拦截：前期 R%d 未满槽且买「%s」将跌破 %d 线索利息线，省钱优先找知情者",
+                            int(state.round_index),
+                            off.name,
+                            cur_interest_line,
+                        )
+                        continue
             if kind == "wax" and wax_used >= state.wax_cap:
                 continue
             buy_slots.append(slot)
@@ -1205,16 +1251,19 @@ def _validate_shop_plan(
                 wax_used += 1
 
     # 严禁空卖或“卖知情者去买火漆/饮品”白损知情者槽位！
-    # 仅当 buy_slots 中实际包含新知情者 (informant) 且卖卡是为了腾槽或补足该知情者预算时，才允许卖卡
-    buying_informant = any(
-        (
+    # 仅当 buy_slots 中实际包含新知情者 (informant) 且卖卡是为了腾槽或补足该知情者预算时，才允许卖卡；
+    # 同时严格控制最多只卖实际需要腾出的槽位数（或凑钱必需数），杜绝「买 1 卖 2」白白把 5/5 卖成 4/5！
+    bought_inf_cnt = sum(
+        1
+        for s in buy_slots
+        if (
             offer_by_slot[s].kind
             if offer_by_slot[s].kind != "unknown"
             else classify_shop_offer_kind(offer_by_slot[s].name, offer_by_slot[s].text)
         )
         == "informant"
-        for s in buy_slots
     )
+    buying_informant = bought_inf_cnt > 0
     if sell_slots and not buying_informant:
         log.info("[红藤·AI] 安全拦截：购入列表不含新知情者，拒绝无故出售在场知情者槽位 %s", [i + 1 for i in sell_slots])
         sell_slots = []
@@ -1234,6 +1283,25 @@ def _validate_shop_plan(
             if k2 == "wax":
                 wax_u2 += 1
         buy_slots = safe_buys
+    elif sell_slots and buying_informant:
+        total_buy_cost = sum(max(0, int(offer_by_slot[s].price)) for s in buy_slots)
+        cash_shortfall = max(0, total_buy_cost - max(0, int(clues)))
+        need_for_cash = (cash_shortfall + 1) // 2 if cash_shortfall > 0 else 0
+        # 严禁「买 1 卖 2」白白造成槽位净减少：卖卡数不得超过新买知情者数量与凑钱必需数的较大值
+        max_allowed_sells = max(bought_inf_cnt, need_for_cash)
+        if len(sell_slots) > max_allowed_sells:
+            # 按旧卡保留价值从低到高排序，仅卖最弱且确实需要的那几张，避免买 1 卖 2 槽位亏空
+            ranked_sells = sorted(sell_slots, key=lambda ix: score_owned_informant(owned_informants[ix]))
+            trimmed = ranked_sells[:max_allowed_sells]
+            dropped = [ix + 1 for ix in sell_slots if ix not in trimmed]
+            log.info(
+                "[红藤·AI] 安全拦截：本次仅买 %d 张新知情者，裁切多余卖卡槽位 %s，防止白白空槽",
+                bought_inf_cnt,
+                dropped,
+            )
+            sell_slots = trimmed
+            rem_clues = max(0, int(clues)) + len(sell_slots) * 2 - total_buy_cost
+            inf_used = max(0, int(state.informants_used) - len(sell_slots)) + bought_inf_cnt
 
     # 4) 校验刷新建议（不超刷新上限；危急/后期缺乘算时放宽刷后余量至 2 线索，因为商店常刷免费卡且可卖白板回血）
     want_reroll = bool(raw.get("should_reroll", False))
@@ -1266,6 +1334,25 @@ def _validate_shop_plan(
     )
 
     directive = _parse_directive(raw.get("strategy"))
+    # 清理 AI 幻觉填写的 hold_ranks（在场无留手触发型知情者时，严禁无故锁死手牌妨碍弃牌！）
+    has_hold_inf = any(
+        e.condition_tag in ("held_rank", "held_face")
+        or e.hold_trigger_mult > 1.0
+        or any(kw in e.raw_text for kw in ("留在手牌", "手牌之中", "手牌中", "蛰伏", "挟持"))
+        for e in sim_owned_infs
+    )
+    if directive.hold_ranks and not has_hold_inf:
+        directive = StrategyDirective(
+            archetype=directive.archetype,
+            target_hands=directive.target_hands,
+            target_suit=directive.target_suit,
+            prefer_ranks=directive.prefer_ranks,
+            hold_ranks=(),
+            prefer_zero_discard=directive.prefer_zero_discard,
+            wax_priority=directive.wax_priority,
+            preferred_order=directive.preferred_order,
+            notes=directive.notes,
+        )
     # 流派互斥纠偏：持有四花色乘算核（如博爱）且无同花乘算核时，严禁指令导向单花色同花
     has_four_suits_core = any(e.condition_tag == "all_four_suits" and e.mult_cred > 1.0 for e in sim_owned_infs)
     has_flush_core = any(e.required_hand == "flush" and e.mult_cred > 1.0 for e in sim_owned_infs)
@@ -1364,12 +1451,21 @@ def plan_shop_with_ai(
     ]
     kind_zh_map = {"informant": "知情者", "drink": "饮品", "wax": "火漆", "unknown": "未知"}
     offers_payload = []
+    owned_req_hands_for_tag = {e.required_hand for e in owned_informants if e.required_hand}
     for o in offers:
         kind = o.kind if o.kind != "unknown" else classify_shop_offer_kind(o.name, o.text)
         price_tag = "已售罄" if o.sold_out else ("免费" if int(o.price) == 0 else f"{int(o.price)}线索")
         role_suffix = ""
         if kind == "informant" and not o.sold_out:
             role_suffix = f",{informant_role_tag(parse_informant_effect(o.name, o.text))}"
+        elif kind == "drink" and not o.sold_out:
+            d_ht, _, _ = parse_drink_upgrade(o.name, o.text)
+            if d_ht is not None:
+                d_name = HAND_TYPE_NAMES_ZH.get(d_ht, d_ht)
+                if d_ht in HARD_UNRELIABLE_HANDS and d_ht not in owned_req_hands_for_tag:
+                    role_suffix = f",升{d_name}·极难凑禁买"
+                else:
+                    role_suffix = f",升{d_name}"
         offers_payload.append(
             f"{int(o.slot_index)}[{kind}/{kind_zh_map.get(kind, kind)}{role_suffix},{price_tag}] {o.name}:{o.text[:68]}"
         )
@@ -1807,6 +1903,7 @@ def _apply_compiled_effect(base: InformantEffect, compiled: Mapping[str, Any]) -
         add_cred=add_cred,
         mult_cred=mult_cred,
         required_hand=req_hand_clean,
+        excluded_hand=base.excluded_hand,
         required_suit=req_suit_clean,
         required_ranks=req_ranks,
         parity=base.parity,
