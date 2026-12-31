@@ -642,15 +642,17 @@ class AnimatedStackedWidget(QStackedWidget):
 
 
 class Backdrop(QWidget):
-    """窗口底图：午夜雾蓝星空钟表盘；开启液态玻璃模式时叠加流光液银折射光学景深。"""
+    """窗口底图：午夜雾蓝星空钟表盘；开启液态玻璃模式时叠加流光液银折射光学景深（带离屏 QPixmap 缓存）。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         rng = random.Random(1897)
         self._stars = [(rng.random(), rng.random() ** 1.7, rng.uniform(0.4, 1.5), rng.randint(35, 145)) for _ in range(135)]
+        self._cache_key: tuple[int, int, float, bool] | None = None
+        self._cache_pix: QPixmap | None = None
 
-    def paint_scene(self, p: QPainter, rect) -> None:
-        """绘制完整窗口背景场景（供自身与切页过渡叠层共享，确保无缝零闪白）。"""
+    def _render_scene_direct(self, p: QPainter, rect) -> None:
+        """实际矢量绘制完整背景（仅尺寸或液态玻璃模式变化时调用一次）。"""
         p.save()
         p.setRenderHint(_AA)
         w, h = float(rect.width()), float(rect.height())
@@ -727,6 +729,35 @@ class Backdrop(QWidget):
         p.setPen(QPen(QColor(214, 232, 255, 130) if glass else qc(T.SILVER_LO, 130), 1))
         p.drawRect(QRectF(0.5, 0.5, w - 1, h - 1))
         p.restore()
+
+    def _ensure_cached_pixmap(self, width: int, height: int) -> QPixmap | None:
+        if width <= 0 or height <= 0:
+            return None
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 3)
+        key = (int(width), int(height), dpr, T.is_liquid_glass())
+        if self._cache_key == key and self._cache_pix is not None and not self._cache_pix.isNull():
+            return self._cache_pix
+        pw = max(1, int(round(width * dpr)))
+        ph = max(1, int(round(height * dpr)))
+        pix = QPixmap(pw, ph)
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(qc(T.INK))
+        cp = QPainter(pix)
+        try:
+            self._render_scene_direct(cp, QRectF(0, 0, float(width), float(height)))
+        finally:
+            cp.end()
+        self._cache_key = key
+        self._cache_pix = pix
+        return pix
+
+    def paint_scene(self, p: QPainter, rect) -> None:
+        """绘制完整窗口背景场景（优先命中离屏 QPixmap 缓存，供自身与切页过渡叠层共享）。"""
+        pix = self._ensure_cached_pixmap(int(rect.width()), int(rect.height()))
+        if pix is not None:
+            p.drawPixmap(rect.topLeft(), pix)
+        else:
+            self._render_scene_direct(p, rect)
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -912,25 +943,33 @@ class StepCard(_HoverButton):
         super().__init__(parent)
         self.index, self.title, self.desc = index, title, desc
         self.state, self._pulse = "idle", 0.0
+        self._anim_paused = False
         self.setCheckable(True)
         self.setChecked(True)
         self.setMinimumHeight(88)
         self.setToolTip(desc)
         self._timer = QTimer(self)
-        self._timer.setInterval(60)
+        self._timer.setInterval(100)
         self._timer.timeout.connect(self._tick)
+
+    def set_animation_paused(self, paused: bool) -> None:
+        self._anim_paused = bool(paused)
+        if self._anim_paused:
+            self._timer.stop()
+        elif self.state == "running" and not self._timer.isActive():
+            self._timer.start()
 
     def set_state(self, state: str, detail: str = "") -> None:
         self.state = state if state in STATE_STYLE else "idle"
         self.setToolTip(detail or self.desc)
-        if self.state == "running":
+        if self.state == "running" and not self._anim_paused:
             self._timer.start()
         else:
             self._timer.stop()
         self.update()
 
     def _tick(self) -> None:
-        self._pulse = (self._pulse + 0.05) % 1.0
+        self._pulse = (self._pulse + 0.08) % 1.0
         self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802

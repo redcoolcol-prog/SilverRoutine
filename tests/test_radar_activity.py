@@ -93,11 +93,14 @@ def test_map_radar_panel_controls_conflicts_and_shutdown(monkeypatch):
         panel = MapRadarPanel(host, progress_path=root / "radar_progress.json")
         try:
             ctrl = panel.controller
-            assert ctrl.is_hotkey_timer_active
+            # 未绑定地图目录且雷达未运行时，热键定时器保持休眠（0 唤醒）
+            assert not ctrl.is_hotkey_timer_active
 
-            # 绑定外部地图目录并持久化
+            # 绑定外部地图目录并持久化：热键定时器立即激活（低频待机 80ms）
             ok, msg = ctrl.set_external_map_dir(str(fake_pack))
             assert ok and Path(msg) == fake_pack
+            assert ctrl.is_hotkey_timer_active
+            assert ctrl._radar_hk_timer.interval() == 80
             assert "已就绪" in panel.lbl_external_map.text()
             assert (root / "activities" / "map_radar.json").exists()
 
@@ -235,9 +238,11 @@ def test_bigmap_toggle_frontmost_and_loading_placeholder(monkeypatch):
         panel = MapRadarPanel(host, progress_path=root / "radar_progress.json")
         try:
             ctrl = panel.controller
-            assert ctrl._radar_hk_timer.interval() <= 40
+            assert not ctrl.is_hotkey_timer_active
             ok, _ = ctrl.set_external_map_dir(str(fake_pack))
             assert ok
+            assert ctrl.is_hotkey_timer_active
+            assert ctrl._radar_hk_timer.interval() == 80
 
             class _FakeBigMap:
                 def __init__(self) -> None:

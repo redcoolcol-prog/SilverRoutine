@@ -26,7 +26,7 @@ from svhp.tasks.nav import (
     detect_page,
     inspect_monthly_card_popup,
 )
-from svhp.vision import OcrEngine, find_text
+from svhp.vision import OcrEngine, find_text, get_default_ocr_engine
 from svhp.window import (
     WindowInfo,
     bring_to_foreground,
@@ -330,7 +330,7 @@ def ensure_game_running(
         lw = window_info(lw.hwnd) or lw
 
     # 3) 识别并点击启动器「开始游戏」（若正在更新则等待）
-    engine = ocr or OcrEngine()
+    engine = ocr or get_default_ocr_engine()
     click_deadline = time.monotonic() + max(30.0, float(launch_timeout_s))
     clicked_start = False
     while time.monotonic() < click_deadline:

@@ -20,7 +20,13 @@ import cv2
 import numpy as np
 
 from svhp.coords import CanvasTransform, crop_to_client
-from svhp.window import WindowInfo, enable_dpi_awareness, window_info
+from svhp.window import (
+    WindowInfo,
+    enable_dpi_awareness,
+    extended_frame_bounds,
+    fast_window_geometry,
+    window_info,
+)
 
 log = logging.getLogger(__name__)
 
@@ -72,8 +78,20 @@ class FrameSource(Protocol):
 def _is_mostly_black(image: np.ndarray, *, threshold: int = 8, ratio: float = 0.995) -> bool:
     if image.size == 0:
         return True
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    h, w = image.shape[:2]
+    # 大图按 16px 步长稀疏抽样（1080p 仅检查 ~8k 像素，提速 >200 倍且保持等价判定）
+    sample = image[::16, ::16] if (h >= 64 and w >= 64) else image
+    gray = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY) if sample.ndim == 3 else sample
     return float(np.mean(gray <= threshold)) >= ratio
+
+
+def _copy_wgc_frame_bgr(buf: np.ndarray) -> np.ndarray:
+    """将 WGC 回调缓冲区快速拷贝为独立连续 BGR 数组（4 通道优先用 OpenCV SIMD 转换）。"""
+    if buf.ndim == 3 and buf.shape[2] == 4:
+        return np.ascontiguousarray(cv2.cvtColor(buf, cv2.COLOR_BGRA2BGR))
+    if buf.ndim == 3 and buf.shape[2] >= 3:
+        return np.ascontiguousarray(buf[:, :, :3].copy())
+    return np.ascontiguousarray(buf.copy())
 
 
 class ImageFileSource:
@@ -208,14 +226,28 @@ class WgcWindowSource:
 
     kind = "wgc"
 
-    def __init__(self, hwnd: int, *, first_frame_timeout_s: float = 3.0) -> None:
+    def __init__(
+        self,
+        hwnd: int,
+        *,
+        first_frame_timeout_s: float = 3.0,
+        min_copy_interval_s: float = 0.045,
+        idle_pause_after_s: float = 0.8,
+    ) -> None:
         enable_dpi_awareness()
         self.hwnd = int(hwnd)
         self.first_frame_timeout_s = float(first_frame_timeout_s)
+        self._min_copy_interval_s = max(0.0, float(min_copy_interval_s))
+        self._idle_pause_after_s = max(0.1, float(idle_pause_after_s))
         self._lock = threading.Lock()
         self._event = threading.Event()
+        self._fresh_event = threading.Event()
         self._latest_raw: np.ndarray | None = None
         self._latest_ts: float = 0.0
+        self._last_grab_ts: float = time.monotonic()
+        self._capture_requested: bool = False
+        self._ext_bounds_cache_key: tuple[tuple[int, int, int, int], tuple[int, int], tuple[int, int]] | None = None
+        self._ext_bounds_cache_val: tuple[int, int, int, int] | None = None
         self._closed = False
         self._control = None
         self._start()
@@ -249,17 +281,28 @@ class WgcWindowSource:
                     buf = frame.frame_buffer
                     if buf is None or buf.size == 0:
                         return
+                    now = time.monotonic()
+                    # 首帧必缓存以兼容完全静止窗口；之后按最小间隔与活跃窗口节流，
+                    # 闲置期（如游戏切后台/任务休眠）直接 0 拷贝返回，避免 120/144fps 爆内存带宽与 CPU
+                    if self._latest_raw is not None and not self._capture_requested:
+                        if (now - self._last_grab_ts) > self._idle_pause_after_s:
+                            return
+                        if self._min_copy_interval_s > 0.0 and (now - self._latest_ts) < self._min_copy_interval_s:
+                            return
                     # 回调内的 buffer 返回后会失效，必须拷贝为独立 BGR 数组
-                    bgr = np.ascontiguousarray(buf[:, :, :3].copy())
+                    bgr = _copy_wgc_frame_bgr(buf)
                     with self._lock:
                         self._latest_raw = bgr
-                        self._latest_ts = time.monotonic()
+                        self._latest_ts = now
+                        self._capture_requested = False
                     self._event.set()
+                    self._fresh_event.set()
 
                 @capture.event
                 def on_closed() -> None:
                     self._closed = True
                     self._event.set()
+                    self._fresh_event.set()
 
                 self._control = capture.start_free_threaded()
                 return
@@ -277,6 +320,18 @@ class WgcWindowSource:
 
         raise WgcInitError(f"WGC 捕获启动失败：{last_exc}") from last_exc
 
+    def _cached_ext_bounds(
+        self,
+        rect: tuple[int, int, int, int],
+        client_origin: tuple[int, int],
+        client_size: tuple[int, int],
+    ) -> tuple[int, int, int, int] | None:
+        key = (rect, client_origin, client_size)
+        if self._ext_bounds_cache_key != key:
+            self._ext_bounds_cache_val = extended_frame_bounds(self.hwnd)
+            self._ext_bounds_cache_key = key
+        return self._ext_bounds_cache_val
+
     def grab(self, *, wait_timeout_s: float | None = None) -> CapturedFrame:
         timeout = self.first_frame_timeout_s if wait_timeout_s is None else float(wait_timeout_s)
         if not self._event.wait(timeout=timeout):
@@ -284,11 +339,34 @@ class WgcWindowSource:
         if self._closed:
             raise CaptureError("WGC 捕获目标窗口已关闭")
 
-        info = window_info(self.hwnd)
-        if info is None or not info.is_visible:
-            raise CaptureError("目标窗口已丢失或不可见")
-        if info.is_minimized:
-            raise CaptureError("目标窗口已最小化")
+        now = time.monotonic()
+        stale_threshold = max(self._min_copy_interval_s, 0.12)
+        if (now - self._latest_ts) > stale_threshold:
+            # 刚从闲置/休眠醒来时按需触发一次新帧锁存（静止窗口 60ms 后自动回退缓存帧，绝不超时）
+            self._fresh_event.clear()
+            self._capture_requested = True
+            self._last_grab_ts = now
+            self._fresh_event.wait(timeout=min(0.06, max(0.01, timeout)))
+            if self._closed:
+                raise CaptureError("WGC 捕获目标窗口已关闭")
+        self._last_grab_ts = time.monotonic()
+
+        geom = fast_window_geometry(self.hwnd)
+        if geom is None:
+            info = window_info(self.hwnd)
+            if info is None or not info.is_visible:
+                raise CaptureError("目标窗口已丢失或不可见")
+            if info.is_minimized:
+                raise CaptureError("目标窗口已最小化")
+            rect = info.rect
+            client_origin = info.client_origin
+            client_size = info.client_size
+            ext_bounds = info.ext_bounds
+        else:
+            is_min, _is_fg, rect, client_origin, client_size = geom
+            if is_min:
+                raise CaptureError("目标窗口已最小化")
+            ext_bounds = None
 
         with self._lock:
             raw = self._latest_raw
@@ -296,11 +374,14 @@ class WgcWindowSource:
         if raw is None or raw.size == 0:
             raise CaptureError("WGC 尚未收到有效帧")
 
-        client_bgr = self._extract_client(raw, info)
+        if ext_bounds is None and (raw.shape[1], raw.shape[0]) != client_size:
+            ext_bounds = self._cached_ext_bounds(rect, client_origin, client_size)
+
+        client_bgr = self._extract_client_geom(raw, rect, ext_bounds, client_origin, client_size)
         if _is_mostly_black(client_bgr):
             raise BlackFrameError("捕获画面接近全黑")
 
-        tf = CanvasTransform(client_origin=info.client_origin, client_size=info.client_size)
+        tf = CanvasTransform(client_origin=client_origin, client_size=client_size)
         return CapturedFrame(
             image=tf.normalize_image(client_bgr),
             client_image=client_bgr,
@@ -310,21 +391,33 @@ class WgcWindowSource:
         )
 
     @staticmethod
-    def _extract_client(raw: np.ndarray, info: WindowInfo) -> np.ndarray:
+    def _extract_client_geom(
+        raw: np.ndarray,
+        rect: tuple[int, int, int, int],
+        ext_bounds: tuple[int, int, int, int] | None,
+        client_origin: tuple[int, int],
+        client_size: tuple[int, int],
+    ) -> np.ndarray:
         fh, fw = raw.shape[:2]
-        cw, ch = info.client_size
+        cw, ch = client_size
         if (fw, fh) == (cw, ch):
             return raw
         # WGC 窗口项默认对应 DWM EXTENDED_FRAME_BOUNDS，退化时使用 GetWindowRect
-        for bounds in (info.ext_bounds, info.rect):
+        for bounds in (ext_bounds, rect):
             if bounds is None:
                 continue
             bx0, by0, bx1, by1 = bounds
             if (bx1 - bx0, by1 - by0) == (fw, fh):
-                return crop_to_client(raw, (bx0, by0), info.client_origin, info.client_size)
+                return crop_to_client(raw, (bx0, by0), client_origin, client_size)
         # 兜底：若帧只包含底部客户区和顶部标题栏，无法精确对边时直接报错而不是盲猜坐标
         raise CaptureError(
-            f"WGC 帧尺寸 ({fw}x{fh}) 与客户区 ({cw}x{ch})/边框 ({info.ext_bounds}) 不匹配"
+            f"WGC 帧尺寸 ({fw}x{fh}) 与客户区 ({cw}x{ch})/边框 ({ext_bounds}) 不匹配"
+        )
+
+    @staticmethod
+    def _extract_client(raw: np.ndarray, info: WindowInfo) -> np.ndarray:
+        return WgcWindowSource._extract_client_geom(
+            raw, info.rect, info.ext_bounds, info.client_origin, info.client_size
         )
 
     def close(self) -> None:

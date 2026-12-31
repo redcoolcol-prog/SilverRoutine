@@ -208,3 +208,82 @@ def test_bot_context_grab_brings_foreground_only_for_live_mss():
     )
     ctx_dry.grab()
     assert fg_calls == 1
+
+
+def test_wgc_callback_throttling_idle_pause_and_on_demand_latch(monkeypatch: pytest.MonkeyPatch):
+    """验证 WGC 回调高频节流、闲置期 0 拷贝，以及 grab() 唤醒后按需锁存最新帧。"""
+    monkeypatch.setattr(capture_mod, "_current_windows_build", lambda: 19045)
+    captured_handlers: dict[str, object] = {}
+
+    class FakeControl:
+        def is_finished(self) -> bool:
+            return False
+
+        def stop(self) -> None:
+            pass
+
+    class FakeWindowsCapture:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def event(self, fn):
+            captured_handlers[fn.__name__] = fn
+            return fn
+
+        def start_free_threaded(self):
+            return FakeControl()
+
+    copy_calls = 0
+    orig_copy = capture_mod._copy_wgc_frame_bgr
+
+    def counting_copy(buf):
+        nonlocal copy_calls
+        copy_calls += 1
+        return orig_copy(buf)
+
+    monkeypatch.setitem(sys.modules, "windows_capture", types.SimpleNamespace(WindowsCapture=FakeWindowsCapture))
+    monkeypatch.setattr(capture_mod, "enable_dpi_awareness", lambda: None)
+    monkeypatch.setattr(capture_mod, "window_info", lambda hwnd: _fake_window_info())
+    monkeypatch.setattr(capture_mod, "fast_window_geometry", lambda hwnd: (False, True, (0, 0, 1920, 1080), (0, 0), (1920, 1080)))
+    monkeypatch.setattr(capture_mod, "_copy_wgc_frame_bgr", counting_copy)
+
+    src = WgcWindowSource(12345, min_copy_interval_s=0.05, idle_pause_after_s=0.2)
+    try:
+        on_frame = captured_handlers["on_frame_arrived"]
+        buf = np.full((1080, 1920, 4), 120, dtype=np.uint8)
+        fake_frame = types.SimpleNamespace(frame_buffer=buf)
+
+        # 1) 首帧必须拷贝，紧接着连续到来的高频帧应被 min_copy_interval_s 节流丢弃
+        on_frame(fake_frame, None)
+        on_frame(fake_frame, None)
+        on_frame(fake_frame, None)
+        assert copy_calls == 1
+
+        # 2) 模拟长期未 grab（超过 idle_pause_after_s）：新帧到来必须 0 拷贝跳过
+        src._last_grab_ts -= 2.0
+        src._latest_ts -= 2.0
+        on_frame(fake_frame, None)
+        assert copy_calls == 1
+
+        # 3) 静止窗口场景调用 grab()：即便无新帧推送也能在短等后安全回退首帧缓存，绝不超时
+        got = src.grab(wait_timeout_s=0.2)
+        assert got.width == 1920 and got.height == 1080
+        assert copy_calls == 1
+
+        # 4) 请求态触发后，下一帧立刻拷贝锁存
+        src._capture_requested = True
+        on_frame(fake_frame, None)
+        assert copy_calls == 2
+    finally:
+        src.close()
+
+
+def test_is_mostly_black_sparse_sampling():
+    dark = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    bright = np.full((1080, 1920, 3), 120, dtype=np.uint8)
+    small_dark = np.zeros((32, 32, 3), dtype=np.uint8)
+    small_bright = np.full((32, 32, 3), 80, dtype=np.uint8)
+    assert capture_mod._is_mostly_black(dark) is True
+    assert capture_mod._is_mostly_black(bright) is False
+    assert capture_mod._is_mostly_black(small_dark) is True
+    assert capture_mod._is_mostly_black(small_bright) is False

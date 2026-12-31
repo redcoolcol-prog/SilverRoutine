@@ -79,8 +79,8 @@ from svhp.activities.redvine.vision import (
 from svhp.capture import BlackFrameError, open_window_source
 from svhp.config import DATA_DIR
 from svhp.engine import BotContext, StopRequested, TaskTimeoutError
-from svhp.vision import MatchResult, OcrEngine, find_text
-from svhp.window import find_game_windows, window_info
+from svhp.vision import MatchResult, OcrEngine, find_text, get_default_ocr_engine
+from svhp.window import fast_window_state, find_game_windows, get_foreground_window
 
 log = logging.getLogger("svhp")
 
@@ -526,7 +526,7 @@ class RedvineAdvisorSession:
         self._last_frame_sig: Any = None
         self._last_snap: AdvisorSnapshot | None = None
         self._last_snap_display: str = self.display_mode
-        self._ocr = OcrEngine()
+        self._ocr = get_default_ocr_engine()
 
     @property
     def running(self) -> bool:
@@ -553,13 +553,11 @@ class RedvineAdvisorSession:
         if self._on_snapshot is not None:
             self._on_snapshot(snap, client_phys)
 
-    def _is_game_or_overlay_foreground(self, info: Any) -> bool:
-        if info is not None and info.is_foreground:
+    def _is_game_or_overlay_foreground(self, is_game_fg: bool) -> bool:
+        if is_game_fg:
             return True
         if self._overlay_hwnd_getter is not None:
             try:
-                from svhp.window import get_foreground_window
-
                 ov_hwnd = int(self._overlay_hwnd_getter() or 0)
                 if ov_hwnd and get_foreground_window() == ov_hwnd:
                     return True
@@ -573,28 +571,34 @@ class RedvineAdvisorSession:
         self._emit_status("参谋运行中（等待游戏窗口）")
         try:
             while not self._stop_evt.is_set():
-                wins = find_game_windows(include_minimized=False)
-                win = wins[0] if wins else None
-                if win is None or not win.is_visible or win.is_minimized:
-                    self._emit_snapshot(AdvisorSnapshot(visible=False, status_text="未检测到游戏窗口"))
-                    self._stop_evt.wait(1.0)
-                    continue
+                st = fast_window_state(current_hwnd) if current_hwnd else None
+                if st is None:
+                    wins = find_game_windows(include_minimized=False)
+                    win = wins[0] if wins else None
+                    if win is None or not win.is_visible or win.is_minimized:
+                        if source is not None:
+                            source.close()
+                            source = None
+                        current_hwnd = 0
+                        self._emit_snapshot(AdvisorSnapshot(visible=False, status_text="未检测到游戏窗口"))
+                        self._stop_evt.wait(1.0)
+                        continue
+                    current_hwnd = win.hwnd
+                    is_fg, origin, csize = win.is_foreground, win.client_origin, win.client_size
+                else:
+                    is_fg, origin, csize = st
 
-                info = window_info(win.hwnd)
-                if info is None or not self._is_game_or_overlay_foreground(info):
+                if not self._is_game_or_overlay_foreground(is_fg):
                     # 切出游戏自动隐藏浮窗，不遮挡桌面或浏览器
                     self._emit_snapshot(AdvisorSnapshot(visible=False, status_text="游戏未在前台，浮窗已隐藏"))
-                    self._stop_evt.wait(0.4)
+                    self._stop_evt.wait(0.45)
                     continue
 
-                if source is None or current_hwnd != win.hwnd:
-                    if source is not None:
-                        source.close()
+                if source is None:
                     try:
-                        source = open_window_source(win.hwnd, prefer="wgc")
+                        source = open_window_source(current_hwnd, prefer="wgc")
                     except Exception:
-                        source = open_window_source(win.hwnd, prefer="mss")
-                    current_hwnd = win.hwnd
+                        source = open_window_source(current_hwnd, prefer="mss")
 
                 try:
                     frame = source.grab()
@@ -607,8 +611,8 @@ class RedvineAdvisorSession:
                     continue
 
                 snap = self.analyze_frame(frame.image)
-                ox, oy = info.client_origin
-                cw, ch = info.client_size
+                ox, oy = origin
+                cw, ch = csize
                 # 传递原始物理客户区，由 UI 主线程按 QScreen 真实 DPI 换算逻辑坐标并夹紧在游戏窗口内
                 client_phys = (ox, oy, cw, ch)
                 self._emit_snapshot(snap, client_phys)

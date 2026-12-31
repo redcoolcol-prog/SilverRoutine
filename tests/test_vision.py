@@ -110,3 +110,12 @@ def test_ocr_engine_cache_lru_capacity_and_offset_preserved():
     # 第 2 个已被 LRU 淘汰，重新读必须 miss
     ocr.read(img, roi=(0.5, 0.0, 1.0, 0.5))
     assert calls[0] == 4
+
+
+def test_default_ocr_engine_is_shared_singleton():
+    from svhp.vision import get_default_ocr_engine
+
+    e1 = get_default_ocr_engine()
+    e2 = get_default_ocr_engine()
+    assert e1 is e2
+    assert isinstance(e1, OcrEngine)

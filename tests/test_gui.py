@@ -125,11 +125,11 @@ def test_gui_window_constructs_offscreen():
             assert not hasattr(win, "_radar_hk_timer")
             assert not hasattr(win, "btn_open_bigmap")
             assert not hasattr(win, "card_entry_radar_keys")
-            # 城中玩法已预热挂载 map_radar，停留在今日行程时热键定时器即已就绪
+            # 城中玩法已预热挂载 map_radar；未配置外部地图目录时热键定时器按需休眠，避免待机空转唤醒 CPU
             assert "map_radar" in win._activities_page.activity_ids
             radar_panel = win._activities_page.get_panel("map_radar")
             assert radar_panel is not None
-            assert radar_panel.controller.is_hotkey_timer_active
+            assert not radar_panel.controller.is_hotkey_timer_active
             # 设置页直接展示战斗策略配置切换与持久化
             win.pages.setCurrentIndex(4)
             idx_main_carry = win.combo_combat_mode.findData("main_carry")
@@ -974,4 +974,89 @@ def test_post_run_action_tray_and_stamina_warn_prefs_and_flow(tmp_path, monkeypa
         assert fake_tray.visible is False
     finally:
         win.quit_application()
+        app.processEvents()
+
+
+def test_gui_perf_caches_backdrop_stepcard_and_launcher_probe(tmp_path, monkeypatch):
+    """验证性能关键点：Backdrop 离屏缓存命中、StepCard 动画暂停、refresh_status 启动器探测节流。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QImage, QPainter
+    from PySide6.QtWidgets import QApplication
+
+    import svhp.gui.theme as T
+    import svhp.gui.window as win_mod
+    from svhp.gui.widgets import Backdrop, StepCard
+    from svhp.gui.window import LauncherWindow
+
+    app = QApplication.instance() or QApplication([])
+
+    # 1) Backdrop 按 (尺寸, dpr, liquid_glass) 命中离屏缓存，仅首帧和模式切换时执行矢量重绘
+    bd = Backdrop()
+    bd.resize(400, 300)
+    direct_draws = 0
+    orig_direct = bd._render_scene_direct
+
+    def counting_direct(p, rect):
+        nonlocal direct_draws
+        direct_draws += 1
+        orig_direct(p, rect)
+
+    monkeypatch.setattr(bd, "_render_scene_direct", counting_direct)
+    canvas = QImage(400, 300, QImage.Format.Format_ARGB32)
+    old_glass = T.is_liquid_glass()
+    try:
+        T.set_liquid_glass(False)
+        for _ in range(3):
+            p = QPainter(canvas)
+            bd.paint_scene(p, bd.rect())
+            p.end()
+        assert direct_draws == 1
+
+        T.set_liquid_glass(True)
+        p = QPainter(canvas)
+        bd.paint_scene(p, bd.rect())
+        p.end()
+        assert direct_draws == 2
+    finally:
+        T.set_liquid_glass(old_glass)
+        bd.close()
+
+    # 2) StepCard 动画可随窗口隐藏暂停、恢复可见续播
+    card = StepCard(1, "清体力", "测试")
+    try:
+        card.set_state("running")
+        assert card._timer.isActive()
+        card.set_animation_paused(True)
+        assert not card._timer.isActive()
+        card.set_animation_paused(False)
+        assert card._timer.isActive()
+    finally:
+        card.set_state("idle")
+        card.close()
+
+    # 3) LauncherWindow.refresh_status 未配置启动器路径时 60 秒内复用探测结果，绝不每 2 秒重扫注册表
+    probe_calls = 0
+
+    def counting_resolve(configured=None):
+        nonlocal probe_calls
+        probe_calls += 1
+        return None
+
+    monkeypatch.setattr(win_mod, "resolve_launcher_path", counting_resolve)
+    monkeypatch.setattr(win_mod, "find_game_windows", lambda include_minimized=True: [])
+    win = LauncherWindow(
+        prefs_path=tmp_path / "prefs.json",
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    try:
+        win.show()
+        assert probe_calls == 1
+        win.refresh_status()
+        win.refresh_status()
+        assert probe_calls == 1
+        win.refresh_status(force_probe=True)
+        assert probe_calls == 2
+    finally:
+        win.close()
         app.processEvents()

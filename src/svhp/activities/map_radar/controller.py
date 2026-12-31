@@ -147,6 +147,8 @@ class MapRadarController(QObject):
         self._radar_enabled_item_ids: set[str] | None = None
         self._radar_last_pose = None
         self._radar_last_render_key = None
+        self._preview_cache_key = None
+        self._preview_cache_id: str | None = None
         self._bigmap_last_key = None
         self._bigmap_last_update_t = 0.0
         self._bigmap_loading = False
@@ -154,11 +156,26 @@ class MapRadarController(QObject):
         self._radar_progress = CollectionProgress.load_json(self._progress_path)
         self._radar_hk_prev: dict[str, bool] = {}
 
-        # 全局热键轮询随控制器即时启动（30ms 高频只读采样，避免轻敲 F9/F10 落在采样缝隙漏键）
+        # 全局热键轮询按需启停与动态调频：
+        # 未配置地图目录时彻底停止（0 唤醒）；仅待机大地图时 80ms 低频；雷达运行中 40ms 高频响应
         self._radar_hk_timer = QTimer(self)
-        self._radar_hk_timer.setInterval(30)
         self._radar_hk_timer.timeout.connect(self._poll_radar_hotkeys)
-        self._radar_hk_timer.start()
+        self._sync_hotkey_timer()
+
+    def _sync_hotkey_timer(self) -> None:
+        if self.is_radar_running():
+            target_ms = 40
+        elif self._external_map_dir or self._radar_world_bgr is not None:
+            target_ms = 80
+        else:
+            if self._radar_hk_timer.isActive():
+                self._radar_hk_timer.stop()
+            self._radar_hk_prev.clear()
+            return
+        if self._radar_hk_timer.interval() != target_ms:
+            self._radar_hk_timer.setInterval(target_ms)
+        if not self._radar_hk_timer.isActive():
+            self._radar_hk_timer.start()
 
     # ---------- 只读属性与配置读写 ----------
     @property
@@ -230,6 +247,8 @@ class MapRadarController(QObject):
         if not pack.is_valid:
             return False, "所选目录内未找到 assets/map.webp（或根目录 map.webp）。"
         self._external_map_dir = str(pack.root_dir)
+        self._preview_cache_key = None
+        self._sync_hotkey_timer()
         self._save_prefs()
         self._notify_ui()
         self._log(f"已绑定外部地图包目录（仅本地只读）：{pack.root_dir}")
@@ -328,6 +347,7 @@ class MapRadarController(QObject):
         self._log("正在加载外部地图底图与索引（纯本地只读，零模拟输入）……")
         self._radar_thread = threading.Thread(target=self._radar_worker, args=(pack,), daemon=True)
         self._radar_thread.start()
+        self._sync_hotkey_timer()
         self._notify_ui()
 
     def stop_radar(self) -> None:
@@ -335,6 +355,7 @@ class MapRadarController(QObject):
         self._radar_thread = None
         if self._radar_overlay is not None:
             self._radar_overlay.hide()
+        self._sync_hotkey_timer()
         self._notify_ui()
         self._log("已关闭原生穿透小雷达浮窗。")
 
@@ -365,6 +386,7 @@ class MapRadarController(QObject):
 
     def _sync_radar_views(self) -> None:
         self._radar_last_render_key = None
+        self._preview_cache_key = None
         self._bigmap_last_key = None
         if self._radar_overlay is not None:
             self._radar_overlay.set_target_marker(self._radar_target_id)
@@ -485,6 +507,7 @@ class MapRadarController(QObject):
         self._radar_progress.save_json(self._progress_path)
         self._radar_markers = apply_coord_overrides(self._radar_raw_markers, self._radar_progress.coord_overrides)
         self._radar_last_render_key = None
+        self._preview_cache_key = None
         if self._radar_overlay is not None:
             self._radar_overlay.set_markers(self._radar_markers)
         if self._radar_bigmap is not None:
@@ -594,6 +617,7 @@ class MapRadarController(QObject):
     def _on_radar_hide_indoor_changed(self, hide: bool) -> None:
         self._radar_hide_indoor = bool(hide)
         self._radar_last_render_key = None
+        self._preview_cache_key = None
         if self._radar_overlay is not None:
             self._radar_overlay.set_hide_indoor(self._radar_hide_indoor)
         self._log(f"雷达与全城地图已切换：{'隐藏室内/地下点位' if self._radar_hide_indoor else '显示全部地表与室内点位'}")
@@ -610,6 +634,7 @@ class MapRadarController(QObject):
         self._radar_hide_skipped = bool(hide_skipped)
         self._radar_sync_filter = bool(sync_to_overlay)
         self._radar_last_render_key = None
+        self._preview_cache_key = None
         if self._radar_overlay is not None:
             if self._radar_sync_filter:
                 self._radar_overlay.set_filter_sync(
@@ -873,6 +898,8 @@ class MapRadarController(QObject):
         self._radar_raw_markers = list(markers)
         self._radar_markers = apply_coord_overrides(self._radar_raw_markers, self._radar_progress.coord_overrides)
         self._radar_meta = meta if isinstance(meta, ExternalMapMeta) else ExternalMapMeta()
+        self._preview_cache_key = None
+        self._sync_hotkey_timer()
         if self._radar_enabled_cats is None:
             self._radar_enabled_cats, self._radar_enabled_item_ids = default_enabled_filters(self._radar_meta)
         if self._radar_bigmap is not None:
@@ -1032,6 +1059,8 @@ class MapRadarController(QObject):
         prev_frame_img = None
         f_was_down = False
         stable_vis_streak = 0
+        static_streak = 0
+        last_emit_sig = None
         pending_collect: tuple[str, str, int, float, tuple[str, ...]] | None = None
         last_obtained_probe_m = 0.0
         last_obtained_id = ""
@@ -1048,7 +1077,11 @@ class MapRadarController(QObject):
                         cur_hwnd = 0
                         prev_frame_img = None
                         pending_collect = None
-                        self._bridge.radar_update.emit(loc.last_pose, False, False, False, (0, 0), (1920, 1080))
+                        static_streak = 0
+                        sig_off = (None, False, False, False, (0, 0), (1920, 1080))
+                        if last_emit_sig != sig_off:
+                            last_emit_sig = sig_off
+                            self._bridge.radar_update.emit(loc.last_pose, False, False, False, (0, 0), (1920, 1080))
                         time.sleep(0.45)
                         continue
                     gw = wins[0]
@@ -1064,14 +1097,19 @@ class MapRadarController(QObject):
                 if not is_fg:
                     f_was_down = False
                     stable_vis_streak = 0
-                    self._bridge.radar_update.emit(loc.last_pose, False, False, False, origin, csize)
-                    time.sleep(0.18)
+                    static_streak = 0
+                    sig_bg = (None, False, False, False, origin, csize)
+                    if last_emit_sig != sig_bg:
+                        last_emit_sig = sig_bg
+                        self._bridge.radar_update.emit(loc.last_pose, False, False, False, origin, csize)
+                    time.sleep(0.25)
                     continue
 
                 t_start = time.perf_counter()
                 in_hud = False
                 pose = None
                 cur_frame_img = None
+                prev_pose_obj = loc.last_pose
                 try:
                     frame = source.grab()
                     cur_frame_img = frame.image
@@ -1087,8 +1125,13 @@ class MapRadarController(QObject):
                 tracking_ok = in_hud and (pose is not None)
                 if tracking_ok:
                     stable_vis_streak = min(stable_vis_streak + 1, 300)
+                    if pose is prev_pose_obj:
+                        static_streak = min(static_streak + 1, 60)
+                    else:
+                        static_streak = 0
                 else:
                     stable_vis_streak = 0
+                    static_streak = 0
                 shown_pose = pose if pose is not None else loc.last_pose
 
                 f_down = is_vk_pressed(ord("F"))
@@ -1122,9 +1165,9 @@ class MapRadarController(QObject):
                         if words:
                             try:
                                 if lazy_ocr is None:
-                                    from svhp.vision import OcrEngine
+                                    from svhp.vision import get_default_ocr_engine
 
-                                    lazy_ocr = OcrEngine()
+                                    lazy_ocr = get_default_ocr_engine()
                                 probe_img = prev_frame_img if prev_frame_img is not None else cur_frame_img
                                 has_prompt = detect_interact_prompt(probe_img, lazy_ocr, words) or (
                                     probe_img is not cur_frame_img and detect_interact_prompt(cur_frame_img, lazy_ocr, words)
@@ -1158,9 +1201,9 @@ class MapRadarController(QObject):
                         last_obtained_probe_m = now_m
                         try:
                             if lazy_ocr is None:
-                                from svhp.vision import OcrEngine
+                                from svhp.vision import get_default_ocr_engine
 
-                                lazy_ocr = OcrEngine()
+                                lazy_ocr = get_default_ocr_engine()
                             if detect_lost_package_toast(cur_frame_img, lazy_ocr):
                                 last_lp_toast_id = lp_cand[0].id
                                 self._bridge.radar_auto_collect.emit(
@@ -1189,9 +1232,9 @@ class MapRadarController(QObject):
                         last_obtained_probe_m = now_m
                         try:
                             if lazy_ocr is None:
-                                from svhp.vision import OcrEngine
+                                from svhp.vision import get_default_ocr_engine
 
-                                lazy_ocr = OcrEngine()
+                                lazy_ocr = get_default_ocr_engine()
                             if detect_obtained_banner(cur_frame_img, lazy_ocr):
                                 last_obtained_id = obt_cand[0].id
                                 self._bridge.radar_auto_collect.emit(
@@ -1205,10 +1248,22 @@ class MapRadarController(QObject):
                 if cur_frame_img is not None:
                     prev_frame_img = cur_frame_img
 
-                self._bridge.radar_update.emit(shown_pose, tracking_ok, in_hud, True, origin, csize)
+                pose_sig = (
+                    None
+                    if shown_pose is None
+                    else (int(round(shown_pose.x)), int(round(shown_pose.y)), int(round(shown_pose.theta_deg)))
+                )
+                cur_emit_sig = (pose_sig, tracking_ok, in_hud, True, origin, csize)
+                if cur_emit_sig != last_emit_sig or static_streak <= 1:
+                    last_emit_sig = cur_emit_sig
+                    self._bridge.radar_update.emit(shown_pose, tracking_ok, in_hud, True, origin, csize)
                 elapsed = time.perf_counter() - t_start
                 track_dt = RADAR_FPS_TIERS.get(self._radar_fps_tier, ("", 0.0625))[1]
-                target_dt = track_dt if tracking_ok else (0.14 if in_hud else 0.25)
+                if tracking_ok:
+                    # 玩家站定不动 >8 帧时自动降频到 5 FPS，一发生移动立刻恢复设定档位
+                    target_dt = max(track_dt, 0.20) if static_streak >= 8 else track_dt
+                else:
+                    target_dt = 0.16 if in_hud else 0.30
                 wait_s = max(0.010, target_dt - elapsed)
                 time.sleep(wait_s)
         finally:
@@ -1311,34 +1366,52 @@ class MapRadarController(QObject):
             return
 
         lp = self._radar_last_pose
-        sync_cats = self._radar_enabled_cats if self._radar_sync_filter else None
-        sync_items = self._radar_enabled_item_ids if self._radar_sync_filter else None
-        preview_hit = None if dec.compact else pick_preview_marker(
-            lp,
-            self._radar_markers,
-            self._radar_progress.collected,
-            target_id=self._radar_target_id,
-            threshold_px=RADAR_PREVIEW_DIST_PX,
-            hide_indoor=(False if self._radar_indoor_floor is not None else self._radar_hide_indoor),
-            skipped_ids=self._radar_progress.skipped,
-            enabled_cats=sync_cats,
-            enabled_item_ids=sync_items,
-            include_explore=self._radar_sync_filter,
-        )
-        preview_id = preview_hit[0].id if preview_hit is not None else None
-        if preview_id is None and not dec.compact and self._radar_indoor_floor is None and self._radar_meta.indoor_scenes:
-            en_hit = pick_nearby_indoor_entry(
-                lp,
-                self._radar_meta.indoor_scenes,
-                self._radar_markers,
-                self._radar_progress.collected,
-                skipped_ids=self._radar_progress.skipped,
-                threshold_px=max(75.0, RADAR_PREVIEW_DIST_PX),
-            )
-            if en_hit is not None and en_hit[1].image_rel:
-                preview_id = f"entry:{en_hit[1].id}"
         pose_key = None if lp is None else (int(round(lp.x)), int(round(lp.y)), int(round(lp.theta_deg)))
         indoor_key = self._radar_indoor_floor.id if self._radar_indoor_floor is not None else ""
+        # 仅在玩家位移 >=2px 或筛选/收集状态变化时才全量扫 markers 算预览目标，避免主线程每帧空扫数千条
+        pose_bucket = None if lp is None else (int(round(lp.x / 2.0)), int(round(lp.y / 2.0)))
+        preview_key = (
+            pose_bucket,
+            dec.compact,
+            len(self._radar_progress.collected),
+            len(self._radar_progress.skipped),
+            self._radar_target_id,
+            self._radar_hide_indoor,
+            self._radar_sync_filter,
+            indoor_key,
+            len(self._radar_markers),
+        )
+        if preview_key == self._preview_cache_key:
+            preview_id = self._preview_cache_id
+        else:
+            sync_cats = self._radar_enabled_cats if self._radar_sync_filter else None
+            sync_items = self._radar_enabled_item_ids if self._radar_sync_filter else None
+            preview_hit = None if dec.compact else pick_preview_marker(
+                lp,
+                self._radar_markers,
+                self._radar_progress.collected,
+                target_id=self._radar_target_id,
+                threshold_px=RADAR_PREVIEW_DIST_PX,
+                hide_indoor=(False if self._radar_indoor_floor is not None else self._radar_hide_indoor),
+                skipped_ids=self._radar_progress.skipped,
+                enabled_cats=sync_cats,
+                enabled_item_ids=sync_items,
+                include_explore=self._radar_sync_filter,
+            )
+            preview_id = preview_hit[0].id if preview_hit is not None else None
+            if preview_id is None and not dec.compact and self._radar_indoor_floor is None and self._radar_meta.indoor_scenes:
+                en_hit = pick_nearby_indoor_entry(
+                    lp,
+                    self._radar_meta.indoor_scenes,
+                    self._radar_markers,
+                    self._radar_progress.collected,
+                    skipped_ids=self._radar_progress.skipped,
+                    threshold_px=max(75.0, RADAR_PREVIEW_DIST_PX),
+                )
+                if en_hit is not None and en_hit[1].image_rel:
+                    preview_id = f"entry:{en_hit[1].id}"
+            self._preview_cache_key = preview_key
+            self._preview_cache_id = preview_id
         rkey = (
             pose_key,
             tracking_ok,

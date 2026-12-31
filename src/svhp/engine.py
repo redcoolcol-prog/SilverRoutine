@@ -13,7 +13,7 @@ from svhp.capture import BlackFrameError, CapturedFrame, FrameSource
 from svhp.config import DEFAULT_CLICK_COOLDOWN_S, DEFAULT_POLL_INTERVAL_S, DEFAULT_WAIT_TIMEOUT_S, TEMPLATES_DIR
 from svhp.coords import NormBox
 from svhp.input import DryRunInput, InputBackend, is_stop_hotkey_pressed
-from svhp.vision import MatchResult, OcrBox, OcrEngine, find_text, match_template
+from svhp.vision import MatchResult, OcrBox, OcrEngine, find_text, get_default_ocr_engine, match_template
 
 log = logging.getLogger("svhp")
 T = TypeVar("T")
@@ -79,7 +79,7 @@ class BotContext:
         ensure_foreground: Callable[[], bool] | None = None,
     ) -> None:
         self.source = source
-        self.ocr = ocr or OcrEngine()
+        self.ocr = ocr or get_default_ocr_engine()
         self.dry_run = bool(dry_run)
         self.input: InputBackend = input_backend if input_backend is not None else DryRunInput()
         self._stop_check = stop_check or is_stop_hotkey_pressed

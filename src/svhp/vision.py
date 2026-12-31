@@ -15,6 +15,13 @@ import numpy as np
 
 from svhp.coords import NormBox, crop_roi
 
+# 限制 OpenCV 内部线程池规模，避免与 UE5 游戏争抢全部 CPU 核心导致风扇满转
+try:
+    if cv2.getNumThreads() > 2:
+        cv2.setNumThreads(2)
+except Exception:
+    pass
+
 _STRIP_RE = re.compile(r"[\s\W_]+", re.UNICODE)
 
 
@@ -160,12 +167,13 @@ class OcrEngine:
 
             # 关键性能优化：默认 limit_type='min'+736 会把小 ROI 暴放大到 3000+px，导致单次 OCR 耗时 5s。
             # 改为 limit_type='max'+960 并关闭用不到的方向分类器，小 ROI 热调用可从 5.0s 降至 ~0.11s（提速 >40 倍）。
+            # 同时将 intra_op 线程收敛至 2，减轻与 UE5 游戏争核及 ONNX Runtime 线程自旋带来的发热与风扇噪音。
             fast_params = {
                 "Global.use_cls": False,
                 "Global.log_level": "warning",
                 "Det.limit_type": "max",
                 "Det.limit_side_len": 960,
-                "EngineConfig.onnxruntime.intra_op_num_threads": 4,
+                "EngineConfig.onnxruntime.intra_op_num_threads": 2,
                 "EngineConfig.onnxruntime.inter_op_num_threads": 1,
             }
             try:
@@ -247,6 +255,20 @@ class OcrEngine:
                 while len(self._cache) > self.cache_size:
                     self._cache.popitem(last=False)
             return items
+
+
+_DEFAULT_OCR_LOCK = threading.Lock()
+_DEFAULT_OCR_ENGINE: OcrEngine | None = None
+
+
+def get_default_ocr_engine() -> OcrEngine:
+    """获取进程级共享默认 OcrEngine 单例（懒加载模型、内部带锁线程安全，避免多处重复建线程池与重复加载）。"""
+    global _DEFAULT_OCR_ENGINE
+    if _DEFAULT_OCR_ENGINE is None:
+        with _DEFAULT_OCR_LOCK:
+            if _DEFAULT_OCR_ENGINE is None:
+                _DEFAULT_OCR_ENGINE = OcrEngine()
+    return _DEFAULT_OCR_ENGINE
 
 
 def load_template(path: str | Path) -> np.ndarray:

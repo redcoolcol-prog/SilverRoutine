@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication,
@@ -176,6 +176,7 @@ from svhp.window import (
     close_window_gracefully,
     diagnose_window_geometry,
     enable_dpi_awareness,
+    fast_window_geometry,
     find_game_windows,
     get_foreground_window,
     is_admin,
@@ -302,6 +303,9 @@ class LauncherWindow(QMainWindow):
         self._run_started_at: float | None = None
         self._active_post_action: str = "none"
         self._last_stamina_warn_key: tuple[str, int] | None = None
+        self._cached_game_hwnd: int = 0
+        self._cached_auto_launcher: Path | None = None
+        self._auto_launcher_probe_ts: float = 0.0
         self._force_quit = False
         self._tray_hint_shown = False
         self._tray: QSystemTrayIcon | None = None
@@ -340,7 +344,7 @@ class LauncherWindow(QMainWindow):
         self._init_tray()
         self.refresh_status()
         self._timer = QTimer(self)
-        self._timer.setInterval(2000)
+        self._timer.setInterval(2500)
         self._timer.timeout.connect(self.refresh_status)
         self._timer.start()
         self._update_timer = QTimer(self)
@@ -1438,11 +1442,33 @@ class LauncherWindow(QMainWindow):
         return False
 
     # ---------- 状态与交互 ----------
+    def _sync_idle_power_mode(self) -> None:
+        """窗口隐藏/最小化时降低后台轮询频率并暂停装饰呼吸灯，切回前台立刻恢复。"""
+        active_ui = self.isVisible() and not self.isMinimized()
+        if hasattr(self, "_timer"):
+            target_ms = 2500 if active_ui else 15000
+            if self._timer.interval() != target_ms:
+                self._timer.setInterval(target_ms)
+        if hasattr(self, "step_cards"):
+            for card in self.step_cards.values():
+                if hasattr(card, "set_animation_paused"):
+                    card.set_animation_paused(not active_ui)
+
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._sync_idle_power_mode()
         if not self._update_check_scheduled:
             self._update_check_scheduled = True
             self._update_timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self._sync_idle_power_mode()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._sync_idle_power_mode()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -2291,8 +2317,10 @@ class LauncherWindow(QMainWindow):
             )
             return
         self._launcher_path = str(found)
+        self._cached_auto_launcher = found
+        self._auto_launcher_probe_ts = time.monotonic()
         self._on_prefs_changed()
-        self.refresh_status()
+        self.refresh_status(force_probe=True)
         self._append_log(f"已自动探查并绑定启动器：{found}")
 
     def pick_launcher_path(self) -> None:
@@ -2311,16 +2339,40 @@ class LauncherWindow(QMainWindow):
             return
         normalized = launcher_from_exe_path(chosen) or Path(chosen)
         self._launcher_path = str(normalized)
+        self._cached_auto_launcher = normalized
+        self._auto_launcher_probe_ts = time.monotonic()
         self._on_prefs_changed()
-        self.refresh_status()
+        self.refresh_status(force_probe=True)
         self._append_log(f"已手动绑定启动器：{normalized}")
 
-    def refresh_status(self) -> None:
+    def _resolve_launcher_cached(self, *, force: bool = False) -> Path | None:
+        """带缓存的启动器路径解析：避免未手动绑定时每 2 秒扫描全系统进程、注册表与磁盘。"""
+        if self._launcher_path:
+            # 仅做极轻量文件存在检查；配置失效时才回退节流探测
+            direct = launcher_from_exe_path(self._launcher_path)
+            if direct is not None and direct.is_file():
+                return direct
+        now = time.monotonic()
+        cached = self._cached_auto_launcher
+        if not force and cached is not None and cached.is_file():
+            return cached
+        if not force and self._auto_launcher_probe_ts > 0.0 and (now - self._auto_launcher_probe_ts) < 60.0:
+            return cached if (cached is not None and cached.is_file()) else None
+        self._auto_launcher_probe_ts = now
+        self._cached_auto_launcher = resolve_launcher_path(self._launcher_path or None)
+        return self._cached_auto_launcher
+
+    def refresh_status(self, *, force_probe: bool = False) -> None:
+        # 最小化或隐藏至托盘时仅更新精力推算与托盘提示，跳过所有不可见窗口枚举与 UI 刷新
+        if not force_probe and (self.isMinimized() or (not self.isVisible() and self._auto_launcher_probe_ts > 0.0)):
+            self.refresh_ledger_stats(reload=False)
+            return
+
         admin = is_admin()
         self.tile_admin.set_value("管理员 · 就绪" if admin else "普通用户 · 请提权", T.JADE if admin else T.AMBER)
         self.lbl_side_admin.setText("◇ 管理员权限" if admin else "◇ 普通权限")
 
-        resolved = resolve_launcher_path(self._launcher_path or None)
+        resolved = self._resolve_launcher_cached(force=force_probe)
         if resolved is not None:
             tag = "已绑定" if self._launcher_path else "自动就绪"
             self.tile_launcher.set_value(f"{tag} · {resolved.name}", T.JADE)
@@ -2336,24 +2388,38 @@ class LauncherWindow(QMainWindow):
                 self.lbl_launcher_path.setStyleSheet(f"color:{T.CRIMSON}; background: transparent;")
 
         self.refresh_ledger_stats(reload=False)
-        wins = find_game_windows(include_minimized=True)
-        if not wins:
-            self.tile_window.set_value("未启动 · 开始时自动拉起", "#E0A458")
-            self.tile_window.setToolTip("未检测到运行中的《白银之城》窗口，点击开始日常时将自动拉起官方启动器。")
-            return
-        w = wins[0]
-        if w.is_minimized:
+
+        # 优先复用已缓存游戏句柄做极轻量查询（~0.03ms），失效时才全系统枚举窗口
+        fast_geom = (
+            fast_window_geometry(self._cached_game_hwnd)
+            if (not force_probe and self._cached_game_hwnd)
+            else None
+        )
+        if fast_geom is not None:
+            is_min, is_fg, _rect, _origin, (cw, ch) = fast_geom
+        else:
+            wins = find_game_windows(include_minimized=True)
+            if not wins:
+                self._cached_game_hwnd = 0
+                self.tile_window.set_value("未启动 · 开始时自动拉起", "#E0A458")
+                self.tile_window.setToolTip("未检测到运行中的《白银之城》窗口，点击开始日常时将自动拉起官方启动器。")
+                return
+            w = wins[0]
+            self._cached_game_hwnd = w.hwnd
+            is_min, is_fg, cw, ch = w.is_minimized, w.is_foreground, w.client_width, w.client_height
+
+        if is_min:
             self.tile_window.set_value("已最小化 · 开始时自动恢复", "#E0A458")
             self.tile_window.setToolTip("游戏窗口已最小化，开始执行时会自动恢复至前台。")
             return
-        geom = diagnose_window_geometry(w.client_width, w.client_height)
+        geom = diagnose_window_geometry(cw, ch)
         if geom.ok:
             self.tile_window.set_value(
-                f"{w.client_width}×{w.client_height} · {'前台' if w.is_foreground else '后台'}",
+                f"{cw}×{ch} · {'前台' if is_fg else '后台'}",
                 T.JADE,
             )
         else:
-            self.tile_window.set_value(f"{w.client_width}×{w.client_height} · {geom.summary}", "#E0A458")
+            self.tile_window.set_value(f"{cw}×{ch} · {geom.summary}", "#E0A458")
         self.tile_window.setToolTip(geom.advice)
 
     def resize_game_window_to_16_9(self) -> tuple[bool, str]:

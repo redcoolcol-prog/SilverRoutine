@@ -26,7 +26,7 @@ from svhp.gui import theme as T
 from svhp.gui.prefs import DEFAULT_LOG_OVERLAY_MODE, normalize_log_overlay_mode
 from svhp.gui.theme import font, qc
 from svhp.gui.widgets import A, flags, paint_liquid_glass, paint_ornate_frame, paint_silver_frame
-from svhp.window import find_game_windows, window_info
+from svhp.window import fast_window_geometry, find_game_windows
 
 # Win32 防截屏隐身标志（Windows 10 2004+）：对人眼可见，对 BitBlt/mss/录屏完全隐身
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -187,6 +187,8 @@ class FloatingLogOverlay(QWidget):
         self._task_title = "自动化运行中"
         self._running = False
         self._win32_applied = False
+        self._cached_game_hwnd: int = 0
+        self._last_geom: tuple[int, int, int, int] | None = None
         self._is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
 
         self.setWindowFlags(
@@ -293,20 +295,35 @@ class FloatingLogOverlay(QWidget):
 
     def _sync_to_game_window(self) -> None:
         if self._mode == "off" or self._is_offscreen:
-            self.hide()
+            if self.isVisible():
+                self.hide()
             return
-        wins = find_game_windows(include_minimized=False)
-        if not wins:
-            # 游戏尚未拉起时保持隐藏，不干扰桌面
-            self.hide()
-            return
-        info = window_info(wins[0].hwnd)
-        if info is None or not info.is_visible or info.is_minimized or info.client_width <= 0:
-            self.hide()
+        geom = fast_window_geometry(self._cached_game_hwnd) if self._cached_game_hwnd else None
+        if geom is None or geom[0]:
+            wins = find_game_windows(include_minimized=False)
+            if not wins:
+                self._cached_game_hwnd = 0
+                if self.isVisible():
+                    self.hide()
+                return
+            w0 = wins[0]
+            self._cached_game_hwnd = w0.hwnd
+            is_min = w0.is_minimized
+            is_fg = w0.is_foreground
+            w_rect = w0.rect
+            c_origin = w0.client_origin
+            c_size = w0.client_size
+        else:
+            is_min, is_fg, w_rect, c_origin, c_size = geom
+
+        if is_min or c_size[0] <= 0 or c_size[1] <= 0:
+            if self.isVisible():
+                self.hide()
             return
         # 游戏不在前台且方案一为内浮时自动隐藏，避免盖住用户正在看的其它软件
-        if self._mode == "inside" and not info.is_foreground:
-            self.hide()
+        if self._mode == "inside" and not is_fg:
+            if self.isVisible():
+                self.hide()
             return
 
         screen = QGuiApplication.primaryScreen()
@@ -316,8 +333,8 @@ class FloatingLogOverlay(QWidget):
             g = screen.availableGeometry()
             s_rect = (g.x(), g.y(), g.width(), g.height())
             # 多屏场景下匹配游戏窗口中心所在的屏幕
-            cx_log = (info.client_origin[0] + info.client_width * 0.5) / max(0.5, dpr)
-            cy_log = (info.client_origin[1] + info.client_height * 0.5) / max(0.5, dpr)
+            cx_log = (c_origin[0] + c_size[0] * 0.5) / max(0.5, dpr)
+            cy_log = (c_origin[1] + c_size[1] * 0.5) / max(0.5, dpr)
             for sc in QGuiApplication.screens():
                 ag = sc.availableGeometry()
                 if ag.contains(int(cx_log), int(cy_log)):
@@ -326,18 +343,25 @@ class FloatingLogOverlay(QWidget):
                     break
 
         x, y, w, h = compute_log_overlay_geometry(
-            info.client_origin,
-            info.client_size,
+            c_origin,
+            c_size,
             mode=self._mode,
-            window_rect=info.rect,
+            window_rect=w_rect,
             dpr=dpr,
             screen_rect=s_rect,
         )
-        self.setGeometry(x, y, w, h)
+        new_geom = (x, y, w, h)
+        need_update = False
+        if self._last_geom != new_geom:
+            self._last_geom = new_geom
+            self.setGeometry(x, y, w, h)
+            need_update = True
         if not self.isVisible():
             self.show()
             self._ensure_win32_stealth()
-        self.update()
+            need_update = True
+        if need_update:
+            self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)

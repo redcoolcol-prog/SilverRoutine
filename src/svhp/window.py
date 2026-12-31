@@ -309,6 +309,41 @@ def window_info(hwnd: int) -> WindowInfo | None:
     )
 
 
+def fast_window_geometry(
+    hwnd: int,
+) -> tuple[bool, bool, tuple[int, int, int, int], tuple[int, int], tuple[int, int]] | None:
+    """极轻量查询已知窗口的 (is_minimized, is_foreground, rect, client_origin, client_size)。
+
+    窗口无效或不可见时返回 None；不枚举系统窗口、不调用 OpenProcess / DWM（耗时 ~0.03ms）。
+    """
+    if not _IS_WINDOWS or not hwnd or not is_window(hwnd):
+        return None
+    h = wintypes.HWND(hwnd)
+    if not user32.IsWindowVisible(h):
+        return None
+    is_min = bool(user32.IsIconic(h))
+    is_fg = get_foreground_window() == int(hwnd)
+    if is_min:
+        return True, is_fg, (0, 0, 0, 0), (0, 0), (0, 0)
+    rect = wintypes.RECT()
+    user32.GetWindowRect(h, ctypes.byref(rect))
+    crect = wintypes.RECT()
+    if not user32.GetClientRect(h, ctypes.byref(crect)):
+        return None
+    pt = wintypes.POINT(0, 0)
+    if not user32.ClientToScreen(h, ctypes.byref(pt)):
+        return None
+    cw = max(0, int(crect.right - crect.left))
+    ch = max(0, int(crect.bottom - crect.top))
+    return (
+        False,
+        is_fg,
+        (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
+        (int(pt.x), int(pt.y)),
+        (cw, ch),
+    )
+
+
 def fast_window_state(hwnd: int) -> tuple[bool, tuple[int, int], tuple[int, int]] | None:
     """极轻量查询已知窗口的 (is_foreground, client_origin, client_size)；无效/不可见/最小化返回 None。
 
@@ -343,15 +378,43 @@ def matches_game_window(info: WindowInfo) -> bool:
     return False
 
 
+def _cached_exe_name_for_hwnd(hwnd: int, pid_cache: dict[int, str]) -> str:
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+    pid_val = int(pid.value)
+    if pid_val <= 0:
+        return ""
+    cached = pid_cache.get(pid_val)
+    if cached is None:
+        cached = os.path.basename(_process_path(pid_val)).lower()
+        pid_cache[pid_val] = cached
+    return cached
+
+
 def find_game_windows(*, include_minimized: bool = True) -> list[WindowInfo]:
-    """枚举当前系统上所有匹配的游戏窗口（按可见/非最小化优先排序）。"""
+    """枚举当前系统上所有匹配的游戏窗口（先预过滤不可见窗口与同进程去重，按可见/非最小化优先排序）。"""
     if not _IS_WINDOWS:
         return []
     found: list[WindowInfo] = []
+    pid_exe_cache: dict[int, str] = {}
     enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     @enum_proc_t
     def _callback(hwnd: int, _lparam: int) -> bool:
+        h = wintypes.HWND(hwnd)
+        # 优先跳过 90%+ 不可见窗口，避免无谓 OpenProcess / GetWindowTextW / DWM 跨进程调用
+        if not user32.IsWindowVisible(h):
+            return True
+        if not include_minimized and user32.IsIconic(h):
+            return True
+        exe_name = _cached_exe_name_for_hwnd(int(hwnd), pid_exe_cache)
+        matched = exe_name in GAME_PROCESS_NAMES
+        if not matched:
+            title_low = _window_text(int(hwnd)).strip().lower()
+            if title_low and (title_low in GAME_TITLE_KEYWORDS or any(k in title_low for k in GAME_TITLE_KEYWORDS)):
+                matched = True
+        if not matched:
+            return True
         info = window_info(int(hwnd))
         if info is None or not info.is_visible:
             return True
@@ -372,17 +435,25 @@ def find_windows_by_exe(
     min_width: int = 300,
     include_minimized: bool = True,
 ) -> list[WindowInfo]:
-    """按进程名列表枚举可见窗口（用于定位官方启动器等辅助窗口）。"""
+    """按进程名列表枚举可见窗口（用于定位官方启动器等辅助窗口，带可见性与 PID 去重剪枝）。"""
     if not _IS_WINDOWS:
         return []
     targets = {str(name).strip().lower() for name in exe_names if str(name).strip()}
     if not targets:
         return []
     found: list[WindowInfo] = []
+    pid_exe_cache: dict[int, str] = {}
     enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     @enum_proc_t
     def _callback(hwnd: int, _lparam: int) -> bool:
+        h = wintypes.HWND(hwnd)
+        if not user32.IsWindowVisible(h):
+            return True
+        if not include_minimized and user32.IsIconic(h):
+            return True
+        if _cached_exe_name_for_hwnd(int(hwnd), pid_exe_cache) not in targets:
+            return True
         info = window_info(int(hwnd))
         if info is None or not info.is_visible:
             return True
