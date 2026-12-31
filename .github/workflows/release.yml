@@ -104,37 +104,13 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           $v = "${{ steps.ver.outputs.version }}"
-          $sums = (Get-Content -Raw -Encoding UTF8 "dist\SHA256SUMS.txt").Trim()
           $notesFile = "docs\RELEASE_v$v.md"
-          $extraNotes = ""
           if (Test-Path $notesFile) {
-            $extraNotes = (Get-Content -Raw -Encoding UTF8 $notesFile).Trim()
+            $body = (Get-Content -Raw -Encoding UTF8 $notesFile).Trim()
+          } else {
+            $body = "SilverRoutine v$v 正式发布。"
           }
-          $lines = @(
-            "## SilverRoutine v$v（Windows x64）",
-            "",
-            "> **本发行包由 GitHub Actions 从公开源码自动构建并生成校验值**。开源免费（MIT 协议），仅读取屏幕像素并模拟标准键鼠操作，全程支持 ``F8`` 全局急停。",
-            "",
-            "### 产物说明",
-            "- ``SilverRoutine-Setup-$v.exe``：**Windows 安装向导（推荐）**，内置完整 Python 运行时，开箱即用。",
-            "- ``SilverRoutine-Portable-$v.zip``：**绿色免安装便携包**，解压至非系统受保护目录后直接运行 ``SilverRoutine.exe``（从旧版升级请保留原有 ``data\`` 目录）。",
-            "- ``SHA256SUMS.txt``：官方 SHA-256 完整性校验文件。",
-            "",
-            "### 校验值（SHA-256）",
-            '```text',
-            $sums,
-            '```',
-            "",
-            "### 首次运行与排障提示",
-            "1. 未购买商业代码签名证书，Windows SmartScreen 首次拦截时请核对上述 SHA-256 后选择「更多信息 → 仍要运行」。",
-            "2. 推荐游戏保持 **16:9 比例**（最佳为 ``1920×1080`` 窗口化或无边框）；运行中随时按 ``F8`` 秒停。",
-            "3. 遇到异常可先点击软件 **「行动卷宗 → 一键环境体检」**，并对照 [错误代码速查手册（SR-xxxx）](https://github.com/redcoolcol-prog/SilverRoutine/blob/main/docs/ERROR_CODES.md) 快速排查。",
-            "4. 地图雷达为通用本机只读目录加载器，不内置、不分发任何第三方地图素材；第三方社区离线地图项目（如 <https://github.com/Mercynuonuo/gucia-library-map>）与本软件**无任何合作、隶属或授权关系**，请遵循原项目数据许可范围自行准备本地目录。"
-          )
-          if ($extraNotes) {
-            $lines += @("", "---", "", $extraNotes)
-          }
-          [System.IO.File]::WriteAllText("dist\RELEASE_BODY.md", ($lines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+          [System.IO.File]::WriteAllText("dist\RELEASE_BODY.md", $body + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
       - name: 创建并发布 GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -142,7 +118,7 @@ jobs:
         with:
           name: "SilverRoutine v${{ steps.ver.outputs.version }}"
           body_path: dist/RELEASE_BODY.md
-          generate_release_notes: true
+          generate_release_notes: false
           files: |
             dist/SilverRoutine-Setup-${{ steps.ver.outputs.version }}.exe
             dist/SilverRoutine-Portable-${{ steps.ver.outputs.version }}.zip
