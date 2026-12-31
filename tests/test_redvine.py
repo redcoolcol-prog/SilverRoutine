@@ -4772,6 +4772,273 @@ def test_role02_weak_low_pair_discards_and_locked_full_slots_no_forced_reroll():
     assert "allow_auto_sell=false" in hint and "饮品" in hint
 
 
+def test_all_four_suits_parsing_scoring_cards_and_cache_guard():
+    """问题 1 回归：本地精准识别四花色条件、按实际计分牌校验防止垫牌骗触发，且旧缓存不得覆盖结构化条件为 always。"""
+    from svhp.activities.redvine.ai_advisor import _apply_compiled_effect
+
+    boai = parse_informant_effect("博爱", "若打出的牌包含四种不同花色，×3可信度")
+    assert boai.condition_tag == "all_four_suits"
+    assert boai.conditional_uncertain is False
+    assert boai.mult_cred == pytest.approx(3.0)
+    assert boai.required_suit is None
+
+    boai_listed = parse_informant_effect("博爱", "包含八芒星、弯月、羽毛、蔷薇时×3可信度")
+    assert boai_listed.condition_tag == "all_four_suits"
+    assert boai_listed.required_suit is None
+
+    # 1) R9 实机复现：3 花色三二互补（缺弯月）不触发 ×3，4 花色三二互补精准触发 ×3
+    fh_3suits = [_c(6, "rose"), _c(6, "star"), _c(6, "feather"), _c(2, "rose"), _c(2, "star")]
+    fh_4suits = [_c(6, "rose"), _c(6, "star"), _c(6, "feather"), _c(2, "moon"), _c(2, "star")]
+    bd_3 = score_hand(fh_3suits, TableState(informants=[boai]))
+    bd_4 = score_hand(fh_4suits, TableState(informants=[boai]))
+    assert bd_3.mult_factor == pytest.approx(1.0)
+    assert bd_4.mult_factor == pytest.approx(3.0)
+    assert bd_4.total_score == bd_3.total_score * 3
+
+    # 2) 单花色同花绝不触发博爱
+    flush_1suit = [_c(13, "feather"), _c(11, "feather"), _c(10, "feather"), _c(8, "feather"), _c(2, "feather")]
+    assert score_hand(flush_1suit, TableState(informants=[boai])).mult_factor == pytest.approx(1.0)
+
+    # 3) 垫牌防骗触发：成对仅 2 张计分牌，即使顺手垫出另 2 种花色也不得触发四花色 ×3
+    padded_pair = [_c(14, "rose"), _c(14, "feather"), _c(5, "moon"), _c(4, "star")]
+    bd_pad = score_hand(padded_pair, TableState(informants=[boai]))
+    assert bd_pad.hand_type == "one_pair"
+    assert bd_pad.mult_factor == pytest.approx(1.0)
+
+    # 4) 缓存字段纠偏：若旧缓存误标为 always，绝不覆盖本地明确识别的 all_four_suits / last_play
+    corrupted = {"condition_tag": "always", "add_rumor": 0, "add_cred": 0.0, "mult_cred": 3.0, "trigger_scope": "hand"}
+    guarded_boai = _apply_compiled_effect(boai, corrupted)
+    assert guarded_boai.condition_tag == "all_four_suits"
+    last_stand = parse_informant_effect("最后一战", "本回合最后一次出牌时，×3可信度")
+    guarded_last = _apply_compiled_effect(last_stand, corrupted)
+    assert guarded_last.condition_tag == "last_play"
+
+
+def test_wax_seal_jiashuo_and_known_waxes_not_misclassified_as_informant():
+    """问题 2 回归：火漆印章「枷锁/升格/炼金/献礼」稳定归类为 wax，且不误伤留手/附魔知情者。"""
+    from svhp.activities.redvine.rules import classify_shop_offer_kind
+
+    assert classify_shop_offer_kind("枷锁", "为1张选定传闻添加挟持印记（回合结束时留在手牌之中获得3线索）") == "wax"
+    assert classify_shop_offer_kind("枷锁", "回合结束时留在手牌中获得3线索") == "wax"
+    assert classify_shop_offer_kind("升格", "选择一张牌永久+30传闻") == "wax"
+    assert classify_shop_offer_kind("炼金", "选择1张传闻，转化花色为任意花色") == "wax"
+    assert classify_shop_offer_kind("献礼", "选择2张牌复制1张并摧毁另一张") == "wax"
+    # 留手触发知情者与回合触发知情者仍必须归类为 informant
+    assert classify_shop_offer_kind("幕后君主", "留在手牌中的每张K提供×1.5可信度") == "informant"
+    assert classify_shop_offer_kind("白银生长", "每回合结束获得4线索") == "informant"
+    assert classify_shop_offer_kind("刺客", "回合开始时摧毁右侧知情者并永久获得其倍率") == "informant"
+
+
+def test_effect_cache_prevents_same_card_unmodeled_degradation(tmp_path):
+    """问题 3 回归：商店已编译出有效数值的知情者，牌桌弹窗 OCR 截断/混入品质词时命中保护缓存，绝不退化为 unmodeled +0。"""
+    import json as _json
+    from svhp.activities.redvine.ai_advisor import (
+        AISettings,
+        InformantEffectCache,
+        OpenAICompatClient,
+        enhance_informant_effect_with_ai,
+    )
+
+    cache = InformantEffectCache(tmp_path / "stable_cache.json")
+    cfg = AISettings(enabled=True, base_url="http://127.0.0.1:11434/v1", model="deepseek-chat", parse_effects=True)
+
+    calls = {"n": 0}
+
+    def _shop_then_degraded(_u, _h, _p, _t):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return 200, _json.dumps(
+                {"choices": [{"finish_reason": "stop", "message": {"content": '{"condition_tag":"always","add_rumor":0,"add_cred":10.0,"mult_cred":1.0}'}}]}
+            )
+        return 200, _json.dumps(
+            {"choices": [{"finish_reason": "stop", "message": {"content": '{"condition_tag":"unmodeled","add_rumor":0,"add_cred":0.0,"mult_cred":1.0}'}}]}
+        )
+
+    cli = OpenAICompatClient(cfg, transport=_shop_then_degraded)
+    shop_eff = parse_informant_effect("稳定结构", "若连续打出相同牌型则重置，当前+10可信度")
+    res_shop = enhance_informant_effect_with_ai(shop_eff, cfg, cache=cache, client=cli)
+    assert res_shop.condition_tag == "always"
+    assert res_shop.add_cred == pytest.approx(10.0)
+    assert calls["n"] == 1
+
+    # 牌桌弹窗 OCR 截断且混入品质词前缀 -> 0 次新请求直接复用有效缓存，绝不退化为 unmodeled +0
+    table_eff = parse_informant_effect("稳定结构", "罕见·若连续打出相同牌型")
+    res_table = enhance_informant_effect_with_ai(table_eff, cfg, cache=cache, client=cli)
+    assert calls["n"] == 1
+    assert res_table.condition_tag == "always"
+    assert res_table.add_cred == pytest.approx(10.0)
+
+    # 即使强行 put 一条 unmodeled 退化记录，也不得覆盖已有的有效缓存
+    cache.put("稳定结构", "罕见 截断文本", {"condition_tag": "unmodeled", "add_rumor": 0, "add_cred": 0.0, "mult_cred": 1.0})
+    hit_after = cache.get("稳定结构", "罕见 截断文本")
+    assert hit_after is not None and hit_after["add_cred"] == pytest.approx(10.0)
+
+    # 弹窗解析同样剥离粘在描述行首的品质词前缀
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    ocr = _FakeOcr({
+        _roi_key("informant_popup"): [
+            _ocr_box("稳定结构", 500, 220),
+            _ocr_box("罕见 若连续打出相同牌型", 500, 280),
+        ]
+    })
+    nm, rar, desc, _btn = parse_informant_popup(img, ocr, in_shop=False)
+    assert nm == "稳定结构" and rar == "罕见" and desc == "若连续打出相同牌型"
+
+
+def test_shop_ai_synergy_conflict_guard_and_no_sell_last_slots_protection():
+    """问题 4 回归：持有四花色核纠偏互斥同花指令；禁卖模式最后 2 槽且缺乘算时提醒并拦截纯经济/白板占死槽位。"""
+    import json as _json
+    from svhp.activities.redvine.ai_advisor import AISettings, OpenAICompatClient, plan_shop_with_ai
+
+    seen_payloads: list[dict] = []
+
+    def _mock_shop_ai(_u, _h, payload, _t):
+        seen_payloads.append(_json.loads(payload["messages"][1]["content"]))
+        return 200, _json.dumps(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": _json.dumps(
+                                {
+                                    "sell_owned_slots": [],
+                                    "buy_slots": [0, 1],
+                                    "should_reroll": False,
+                                    "strategy": {
+                                        "archetype": "同花/两对乘算核",
+                                        "target_hands": ["flush", "two_pair"],
+                                        "target_suit": "moon",
+                                        "wax_priority": "suit_convert",
+                                    },
+                                    "reason": "买白银生长与博爱",
+                                },
+                                ensure_ascii=False,
+                            )
+                        },
+                    }
+                ]
+            }
+        )
+
+    cfg = AISettings(
+        enabled=True,
+        base_url="http://127.0.0.1:11434/v1",
+        model="deepseek-v4-1-flash",
+        allow_auto_sell=False,
+        reasoning_effort="none",
+    )
+    owned = [
+        parse_informant_effect("三位之冠", "打出包含三条时，+50传闻"),
+        parse_informant_effect("辐射", "打出包含两对时，+30传闻"),
+        parse_informant_effect("偶数至上", "偶数牌计分时+4可信度"),
+        parse_informant_effect("稳定结构", "当前+10可信度"),
+    ]
+    offers = [
+        ShopOffer(0, "白银生长", "每回合结束获得4线索", price=4, kind="informant"),
+        ShopOffer(1, "博爱", "若打出的牌包含四种不同花色，×3可信度", price=7, kind="informant"),
+    ]
+    st_shop = TableState(
+        character_index=2,
+        round_index=5,
+        total_rounds=14,
+        clues=15,
+        informants_used=4,
+        informants_cap=6,
+    )
+    plan = plan_shop_with_ai(
+        cfg,
+        offers=offers,
+        clues=15,
+        state=st_shop,
+        owned_informants=owned,
+        reroll_cost=5,
+        client=OpenAICompatClient(cfg, transport=_mock_shop_ai),
+    )
+    assert plan is not None
+    # 槽 0 纯经济「白银生长」被禁卖最后 2 槽保护拦截，槽 1 独立乘算核「博爱」正常放行！
+    assert plan.buy_slots == (1,)
+    # 买入四花色核「博爱」后，互斥的 flush / moon / suit_convert 被自动纠偏剔除
+    assert "flush" not in plan.directive.target_hands
+    assert "two_pair" in plan.directive.target_hands
+    assert plan.directive.target_suit is None
+    assert plan.directive.wax_priority != "suit_convert"
+    # economy_hint 明确强提醒留槽给独立乘算核
+    hint = seen_payloads[0].get("economy_hint", "")
+    assert "禁卖模式仅剩最后2个珍贵空槽" in hint and "乘算核" in hint
+
+
+def test_solver_breaks_formed_flush_when_missing_four_suit_xmult_and_synergy_guides_discard():
+    """问题 5 回归：R10 生死局未触发博爱四花色的低分同花绝不短路送死；持有博爱时弃牌不再盲目冲同花。"""
+    from svhp.activities.redvine.rules import StrategyDirective
+
+    boai = parse_informant_effect("博爱", "若打出的牌包含四种不同花色，×3可信度")
+    even_sup = parse_informant_effect("偶数至上", "偶数牌计分时+4可信度")
+    three_crown = parse_informant_effect("三位之冠", "打出包含三条时，+50传闻")
+    infs = [three_crown, even_sup, boai]
+
+    # 1) 复现 R10 生死局：分 5695/10000（差额 4305），出 1 弃 2，手牌成单花色弯月同花但未触发博爱 ×3
+    hand_r10 = [
+        _c(14, "moon"),
+        _c(13, "rose"),
+        _c(12, "moon"),
+        _c(11, "moon"),
+        _c(6, "moon"),
+        _c(6, "rose"),
+        _c(3, "moon"),
+        _c(2, "rose"),
+    ]
+    st_r10 = TableState(
+        character_index=2,
+        round_index=10,
+        total_rounds=14,
+        my_score=5695,
+        target_score=10000,
+        plays_left=1,
+        discards_left=2,
+        informants=infs,
+    )
+    st_r10.hand_levels["full_house"] = 4
+    st_r10.hand_levels["straight"] = 4
+    st_r10.hand_levels["flush"] = 2
+    rec_r10 = recommend_action(hand_r10, DeckTracker(), st_r10)
+    assert rec_r10.action == "discard", f"R10 生死局未触发博爱的必死同花应弃牌拼翻盘，实际：{rec_r10}"
+    assert "同花" not in rec_r10.hand_name, f"持有博爱四花色核时不应再去冲单花色同花：{rec_r10}"
+
+    # 2) 复现 R9 起手：手牌 4 张羽毛 + 1 对 K，即便传入错误同花指令，在场博爱也应压制冲同花转向四花色/三二互补
+    hand_r9 = [
+        _c(14, "moon"),
+        _c(13, "rose"),
+        _c(13, "feather"),
+        _c(12, "moon"),
+        _c(10, "feather"),
+        _c(8, "rose"),
+        _c(5, "feather"),
+        _c(2, "feather"),
+    ]
+    st_r9 = TableState(
+        character_index=2,
+        round_index=9,
+        total_rounds=14,
+        my_score=0,
+        target_score=8000,
+        plays_left=3,
+        discards_left=3,
+        informants=infs,
+    )
+    st_r9.hand_levels["full_house"] = 3
+    st_r9.hand_levels["straight"] = 3
+    rec_r9 = recommend_action(
+        hand_r9,
+        DeckTracker(),
+        st_r9,
+        directive=StrategyDirective(archetype="误标同花", target_hands=("flush",)),
+    )
+    assert rec_r9.action == "discard"
+    assert "同花" not in rec_r9.hand_name, f"持有博爱四花色核时不应弃高牌/偶数去冲单花色同花：{rec_r9}"
+
+
+
 
 
 

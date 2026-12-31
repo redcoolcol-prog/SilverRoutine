@@ -980,10 +980,15 @@ _SHOP_SYSTEM_PROMPT = """你是肉鸽扑克构筑玩法「红藤秘弈」（传�
 
 核心规则：
 1. 得分=(传闻)×(可信度)×独立乘算。中后期(R4+)必须拿到≥2张常驻/成长独立乘算核([乘算核]/[成长乘算])并填满知情者槽位，否则必死于R10+！注意[末手乘算](仅最后1手×3)前3手不生效，仅算0.5张乘算！
-2. 严禁自杀换卡：绝不允许卖掉[乘算核]/[成长乘算](如火漆收藏家、博爱、加冕)去换[白板](如霜雪之冠、血蔷之冠、储君之冠)！满槽换购只允许卖[白板]/[经济]去换[乘算核]/[成长乘算]，且务必核对触发条件与主攻牌型一致。
-3. 策略与饮品：R1~R2立起步战力并守5/10/15/20/25利息(04边沁无利息)；优先买知情者填满槽位。当知情者已满槽或有超额线索(>25)时，遇到主攻高上限牌型(两对/三二互补/同花/顺子)的拉格汽水饮品应积极购入抬升基础等级(勿整局0饮品，但切勿无脑狂买低上限成对饮品)。
-4. 经济与刷新：参考economy_hint，只要超额线索>=刷新费(或战力危急/后期有效乘算<2.0)且本页无强核，必须设should_reroll=true去找乘算核，严禁囤积>25线索不刷！且should_reroll必须与reason一致。
-5. 免费与满槽硬规则：标注「免费」且非「已售罄」的商品为0线索白拿，有益且有槽(或可卖更弱白板)时优先购入！sell_owned_slots仅用于腾槽买更好的新知情者(informant)，绝不卖知情者买火漆/饮品；严禁买已售罄/超预算/满槽卡；严禁卖[宿命禁卖]卡；allow_auto_sell=false时sell_owned_slots必须为[]。
+2. 流派协同与互斥铁律：务必核对在场核心知情者的触发条件，严禁流派互斥与杂烩乱买！
+   - 持有四花色乘算核(如博爱)时，主攻四花色顺子/三二互补/两对，严禁走单花色同花(同花仅1花色，与四花色天然互斥，绝不买同花饮品或单色染色火漆)；
+   - 持有奇偶(如偶数至上)/人头(如加冕)/特定牌型(如三位之冠)知情者时，优先买同体系卡与对应高上限牌型饮品，切勿杂烩乱买无协同卡。
+3. 严禁自杀换卡与禁卖锁死槽位：
+   - 绝不允许卖掉[乘算核]/[成长乘算](如火漆收藏家、博爱、加冕)去换[白板](如霜雪之冠、血蔷之冠、储君之冠)！满槽换购只允许卖[白板]/[经济]去换[乘算核]/[成长乘算]；
+   - 当 allow_auto_sell=false 且仅剩最后 1~2 个珍贵空槽但有效乘算不足时，绝不再买普通[白板]或纯[经济]卡(如白银生长)占死最后槽位，剩余空槽必须留给独立乘算核([乘算核]/[成长乘算])！
+4. 策略与饮品：R1~R2立起步战力并守5/10/15/20/25利息(04边沁无利息)；优先买知情者填满槽位。当知情者已满槽或有超额线索(>25)时，遇到契合在场核心的主攻高上限牌型(两对/三二互补/同花/顺子)拉格汽水饮品应积极购入抬升基础等级(勿整局0饮品，但切勿无脑狂买低上限成对饮品或与核心互斥的饮品)。
+5. 经济与刷新：参考economy_hint，只要超额线索>=刷新费(或战力危急/后期有效乘算<2.0)且本页无强核，必须设should_reroll=true去找乘算核，严禁囤积>25线索不刷！
+6. 免费、满槽与一致性硬规则：标注「免费」且非「已售罄」的商品为0线索白拿，有益且不占死禁卖最后空槽时优先购入；sell_owned_slots仅用于腾槽买更好的新知情者(informant)，绝不卖知情者买火漆/饮品；严禁买已售罄/超预算/满槽卡；严禁卖[宿命禁卖]卡；allow_auto_sell=false时sell_owned_slots必须为[]；buy_slots/sell_owned_slots/should_reroll必须与reason严格一致(若reason说买某卡，必须把其0-based槽位写入buy_slots)。
 
 严格输出JSON：
 {"sell_owned_slots":[0-based槽位或空],"buy_slots":[按顺位0-based商品槽位或空],"should_reroll":false,"strategy":{"archetype":"流派简称","target_hands":["flush/full_house/straight/two_pair/one_pair/three_of_a_kind等"],"target_suit":"star/moon/feather/rose或null","prefer_ranks":[2..14],"hold_ranks":[2..14],"prefer_zero_discard":false,"wax_priority":"suit_convert/play_buff/hold_buff/destroy/copy/clue_double或空","preferred_order":["仅在存在复制相邻/上方/下方等位置联动卡时按名称从上到下列出，否则[]"]},"reason":"<=40字中文理由"}"""
@@ -1138,6 +1143,11 @@ def _validate_shop_plan(
     rem_clues = max(0, int(clues)) + est_sell_refund
     inf_used = max(0, int(state.informants_used) - len(sell_slots))
     wax_used = max(0, int(state.wax_used))
+    target_xmult = 2.5 if (int(state.character_index) == 2 and int(state.informants_cap) >= 6) else 2.0
+    sim_owned_infs: list[InformantEffect] = [
+        eff for idx, eff in enumerate(owned_informants) if idx not in sell_slots
+    ]
+    sim_xmult_eff = effective_xmult_score(sim_owned_infs)
 
     buy_slots: list[int] = []
     raw_buys = raw.get("buy_slots")
@@ -1154,8 +1164,37 @@ def _validate_shop_plan(
             if off.sold_out or off.price < 0 or off.price > rem_clues:
                 continue
             kind = off.kind if off.kind != "unknown" else classify_shop_offer_kind(off.name, off.text)
-            if kind == "informant" and inf_used >= state.informants_cap:
-                continue
+            if kind == "informant":
+                if inf_used >= state.informants_cap:
+                    continue
+                new_eff = parse_informant_effect(off.name, off.text)
+                new_tier = informant_order_priority(new_eff)[0]
+                new_role = informant_role_tag(new_eff)
+                # 禁卖模式温和防自杀保护：R4+ 且仅剩最后 1~2 个珍贵空槽、有效乘算仍不足时，
+                # 拦截把最后空槽填进纯经济或普通白板卡，确保留出空槽给后续独立乘算核！
+                if (
+                    not allow_auto_sell
+                    and int(state.round_index) >= 4
+                    and int(state.informants_cap) >= 3
+                    and inf_used >= max(1, int(state.informants_cap) - 2)
+                    and sim_xmult_eff < target_xmult
+                    and new_tier < 2
+                    and new_role in ("白板", "经济")
+                ):
+                    log.info(
+                        "[红藤·AI] 安全拦截：禁卖模式 R%d 仅剩最后 %d 槽(%d/%d)且有效乘算 %.1f<%.1f，拒绝买入%s「%s」占死槽位",
+                        int(state.round_index),
+                        int(state.informants_cap) - inf_used,
+                        inf_used,
+                        int(state.informants_cap),
+                        sim_xmult_eff,
+                        target_xmult,
+                        new_role,
+                        off.name,
+                    )
+                    continue
+                sim_owned_infs.append(new_eff)
+                sim_xmult_eff = effective_xmult_score(sim_owned_infs)
             if kind == "wax" and wax_used >= state.wax_cap:
                 continue
             buy_slots.append(slot)
@@ -1227,6 +1266,24 @@ def _validate_shop_plan(
     )
 
     directive = _parse_directive(raw.get("strategy"))
+    # 流派互斥纠偏：持有四花色乘算核（如博爱）且无同花乘算核时，严禁指令导向单花色同花
+    has_four_suits_core = any(e.condition_tag == "all_four_suits" and e.mult_cred > 1.0 for e in sim_owned_infs)
+    has_flush_core = any(e.required_hand == "flush" and e.mult_cred > 1.0 for e in sim_owned_infs)
+    if has_four_suits_core and not has_flush_core and directive.is_active:
+        cleaned_hands = tuple(h for h in directive.target_hands if h not in ("flush", "straight_flush", "flush_house", "flush_five"))
+        if cleaned_hands != directive.target_hands or directive.target_suit is not None:
+            fallback_hands = cleaned_hands or ("straight", "full_house", "two_pair")
+            directive = StrategyDirective(
+                archetype=directive.archetype,
+                target_hands=fallback_hands[:3],
+                target_suit=None,
+                prefer_ranks=directive.prefer_ranks,
+                hold_ranks=directive.hold_ranks,
+                prefer_zero_discard=directive.prefer_zero_discard,
+                wax_priority="" if directive.wax_priority == "suit_convert" else directive.wax_priority,
+                preferred_order=directive.preferred_order,
+                notes=directive.notes,
+            )
     reason = str(raw.get("reason") or "").strip()[:120]
     if not reason:
         if buy_slots:
@@ -1331,6 +1388,14 @@ def plan_shop_with_ai(
     free_clues = max(0, int(clues) - interest_cap)
     target_xmult = 2.5 if (int(state.character_index) == 2 and int(state.informants_cap) >= 6) else 2.0
     locked_full_slots = (not bool(cfg.allow_auto_sell)) and int(state.informants_used) >= int(state.informants_cap)
+    rem_inf_slots = max(0, int(state.informants_cap) - int(state.informants_used))
+    no_sell_last_slots = (
+        (not bool(cfg.allow_auto_sell))
+        and not locked_full_slots
+        and int(state.informants_cap) >= 3
+        and int(state.informants_used) >= max(1, int(state.informants_cap) - 2)
+        and xmult_eff < target_xmult
+    )
     economy_hint = ""
     late_lack_xmult = state.round_index >= max(7, int(round(state.total_rounds * 0.50))) and xmult_eff < target_xmult
     if locked_full_slots:
@@ -1349,6 +1414,32 @@ def plan_shop_with_ai(
     elif free_clues >= int(reroll_cost):
         economy_hint = f"超额{free_clues}线索可自由消费(主攻饮品/换更强核)或刷新不损满息"
 
+    if no_sell_last_slots:
+        slot_warn = (
+            f"禁卖模式仅剩最后{rem_inf_slots}个珍贵空槽({state.informants_used}/{state.informants_cap})且有效乘算{xmult_eff:g}<{target_xmult:g}!"
+            "绝不再买普通[白板]或纯[经济]卡(如白银生长)占死最后槽位,剩余空槽必须留给独立乘算核([乘算核]/[成长乘算])!"
+        )
+        economy_hint = f"{slot_warn} {economy_hint}".strip()
+
+    # 提炼在场核心知情者的显式触发协同与互斥约束，防止 AI 选卡与定调流派自相矛盾
+    synergy_notes: list[str] = []
+    if any(e.condition_tag == "all_four_suits" for e in owned_informants):
+        synergy_notes.append("持有四花色核(如博爱):主攻四花色顺子/三二互补/两对,严禁走单花色同花或买同花饮品")
+    if any(e.parity == "even" for e in owned_informants):
+        synergy_notes.append("持有偶数体系卡:优先选偶数相关卡与高上限牌型")
+    elif any(e.parity == "odd" for e in owned_informants):
+        synergy_notes.append("持有奇数体系卡:优先选奇数相关卡与高上限牌型")
+    if any(e.face_only or (e.required_ranks and any(r in (11, 12, 13) for r in e.required_ranks)) for e in owned_informants):
+        synergy_notes.append("持有人物/指定点数核:围绕核心点数构筑")
+    req_hand_names = [
+        HAND_TYPE_NAMES_ZH.get(e.required_hand, e.required_hand)
+        for e in owned_informants
+        if e.required_hand and (e.mult_cred > 1.0 or e.add_cred >= 8.0 or e.add_rumor >= 50)
+    ]
+    if req_hand_names:
+        uniq_hn = list(dict.fromkeys(req_hand_names))[:2]
+        synergy_notes.append(f"在场核心依赖牌型:{'/'.join(uniq_hn)},优先协同补强")
+
     user_payload: dict[str, Any] = {
         "character": CHARACTER_TRAITS_ZH.get(int(state.character_index), CHARACTER_TRAITS_ZH[0]),
         "difficulty": int(difficulty),
@@ -1365,6 +1456,8 @@ def plan_shop_with_ai(
     }
     if economy_hint:
         user_payload["economy_hint"] = economy_hint
+    if synergy_notes:
+        user_payload["synergy_hint"] = "; ".join(synergy_notes)
     if upgraded_summary:
         user_payload["upgraded_hands"] = upgraded_summary
     if suit_payload:
@@ -1431,17 +1524,49 @@ _EFFECT_SYSTEM_PROMPT = """你是扑克构筑游戏「红藤秘弈」的词条�
 
 
 _CURRENT_VALUE_RE = re.compile(r"(当前|目前|已有|已累计)([^。；\n]{0,24})")
+_RARITY_PREFIX_RE = re.compile(r"^(?:普通|罕见|稀有|至高|史诗|传说)[·•\s:：]*")
+
+
+def _clean_effect_raw_text(raw_text: str) -> str:
+    return _RARITY_PREFIX_RE.sub("", str(raw_text or "").strip())
+
+
+def _is_effective_compiled(compiled: Mapping[str, Any] | None) -> bool:
+    """判断一条编译结果是否包含明确可量化的有效增益（用于阻止残缺 OCR 文本覆盖已有有效缓存）。"""
+    if not isinstance(compiled, Mapping):
+        return False
+    tag = str(compiled.get("condition_tag") or "").strip()
+    if tag not in _VALID_CONDITION_TAGS or tag == "unmodeled":
+        return False
+    try:
+        add_r = int(round(float(compiled.get("add_rumor") or 0)))
+    except Exception:
+        add_r = 0
+    try:
+        add_c = float(compiled.get("add_cred") or 0.0)
+    except Exception:
+        add_c = 0.0
+    try:
+        mult_c = float(compiled.get("mult_cred") or 1.0)
+    except Exception:
+        mult_c = 1.0
+    try:
+        hold_m = float(compiled.get("hold_trigger_mult") or 1.0)
+    except Exception:
+        hold_m = 1.0
+    return add_r > 0 or add_c > 0.0 or mult_c > 1.0 or hold_m > 1.0
 
 
 def _effect_cache_key(name: str, raw_text: str) -> str:
-    norm = re.sub(r"\s+", "", f"{name or ''}|{raw_text or ''}")
+    clean_text = _clean_effect_raw_text(raw_text)
+    norm = re.sub(r"\s+", "", f"{name or ''}|{clean_text}")
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
 
 
 def _effect_template_cache_key(name: str, raw_text: str) -> str | None:
     """对含「当前/目前/已有/已累计」成长动态数值的词条做去噪与数字归一化，避免同一成长卡在商店与牌桌间重复编译。"""
     clean_name = re.sub(r"[\s·•\-_—:：,，.。!！?？()（）【】\[\]\"'“”]+", "", str(name or ""))
-    clean_text = re.sub(r"^(?:普通|罕见|稀有|至高|史诗|传说)[·•\s:：]*", "", str(raw_text or "").strip())
+    clean_text = _clean_effect_raw_text(raw_text)
     norm = re.sub(r"[\s,，.。!！?？;；:：·•\"'“”]+", "", f"{clean_name}|{clean_text}")
     if not _CURRENT_VALUE_RE.search(norm):
         return None
@@ -1453,9 +1578,7 @@ def _effect_template_cache_key(name: str, raw_text: str) -> str | None:
 
 
 def _effect_name_cache_key(name: str, raw_text: str) -> str | None:
-    """对非成长固定词条按规范化卡名生成二级缓存键，避免商店 OCR 与牌桌弹窗细微标点/前缀差异导致重复编译。"""
-    if _effect_template_cache_key(name, raw_text) is not None:
-        return None
+    """按规范化卡名生成二级缓存键（覆盖固定词条与成长卡兜底），避免商店 OCR 与牌桌弹窗差异导致重编或退化。"""
     clean_name = re.sub(r"[\s·•\-_—:：,，.。!！?？()（）【】\[\]\"'“”]+", "", str(name or ""))
     if len(clean_name) < 2 or not str(raw_text or "").strip():
         return None
@@ -1546,38 +1669,77 @@ class InformantEffectCache:
     def get(self, name: str, raw_text: str) -> dict[str, Any] | None:
         with self._lock:
             data = self._ensure_loaded()
+            tkey = _effect_template_cache_key(name, raw_text)
+            nkey = _effect_name_cache_key(name, raw_text)
+            name_hit = data.get(nkey) if nkey is not None else None
+            name_effective = _is_effective_compiled(name_hit)
+
+            def _maybe_refresh(hit: Mapping[str, Any]) -> dict[str, Any]:
+                if tkey is not None or bool(hit.get("_is_scaling")):
+                    return _refresh_scaling_live_values(hit, raw_text)
+                return dict(hit)
+
             exact = data.get(_effect_cache_key(name, raw_text))
             if exact is not None:
-                return exact
-            tkey = _effect_template_cache_key(name, raw_text)
+                # 若精准键曾因残缺文本被写入 unmodeled，而同名键已有明确有效编译结果，优先采用有效结果
+                if (not _is_effective_compiled(exact)) and name_effective and name_hit is not None:
+                    return _maybe_refresh(name_hit)
+                return _maybe_refresh(exact)
+
             if tkey is not None:
                 tmpl_hit = data.get(tkey)
                 if tmpl_hit is not None:
+                    if (not _is_effective_compiled(tmpl_hit)) and name_effective and name_hit is not None:
+                        return _refresh_scaling_live_values(name_hit, raw_text)
                     return _refresh_scaling_live_values(tmpl_hit, raw_text)
-            nkey = _effect_name_cache_key(name, raw_text)
-            if nkey is not None:
-                name_hit = data.get(nkey)
-                if name_hit is not None:
-                    # 若上次仅由过短截断文本(<10字)编出 unmodeled，而本次拿到更完整文本(>=15字)，允许升级重编一次
-                    prev_len = int(name_hit.get("_src_len", 99) or 99)
-                    cur_len = len(re.sub(r"\s+", "", str(raw_text or "")))
-                    if not (name_hit.get("condition_tag") == "unmodeled" and prev_len < 10 and cur_len >= 15):
-                        return name_hit
+
+            if name_hit is not None:
+                # 若上次仅由过短截断文本(<10字)编出 unmodeled，而本次拿到更完整文本(>=15字)，允许升级重编一次
+                prev_len = int(name_hit.get("_src_len", 99) or 99)
+                cur_len = len(re.sub(r"\s+", "", _clean_effect_raw_text(raw_text)))
+                if not (name_hit.get("condition_tag") == "unmodeled" and prev_len < 10 and cur_len >= 15):
+                    return _maybe_refresh(name_hit)
             return None
+
+    def get_effective_by_name(self, name: str, raw_text: str) -> dict[str, Any] | None:
+        """按规范化卡名获取已有有效编译结果（用于阻止同卡退化为 unmodeled +0）。"""
+        with self._lock:
+            nkey = _effect_name_cache_key(name, raw_text)
+            if nkey is None:
+                return None
+            hit = self._ensure_loaded().get(nkey)
+            if not _is_effective_compiled(hit) or hit is None:
+                return None
+            if _effect_template_cache_key(name, raw_text) is not None or bool(hit.get("_is_scaling")):
+                return _refresh_scaling_live_values(hit, raw_text)
+            return dict(hit)
 
     def put(self, name: str, raw_text: str, compiled: Mapping[str, Any]) -> None:
         with self._lock:
             data = self._ensure_loaded()
             val = dict(compiled)
-            data[_effect_cache_key(name, raw_text)] = val
+            new_effective = _is_effective_compiled(val)
+            ekey = _effect_cache_key(name, raw_text)
             tkey = _effect_template_cache_key(name, raw_text)
+            nkey = _effect_name_cache_key(name, raw_text)
+            existing_name = data.get(nkey) if nkey is not None else None
+            has_existing_name_effective = _is_effective_compiled(existing_name)
+
+            # 保护策略：若同名卡已有明确有效编译结果，拒绝用残缺文本产出的 unmodeled/+0 反向覆盖或写入污染条目
+            if (not new_effective) and has_existing_name_effective:
+                return
+
+            if new_effective or not _is_effective_compiled(data.get(ekey)):
+                data[ekey] = val
             if tkey is not None:
-                data[tkey] = val
-            else:
-                nkey = _effect_name_cache_key(name, raw_text)
-                if nkey is not None:
+                if new_effective or not _is_effective_compiled(data.get(tkey)):
+                    data[tkey] = val
+            if nkey is not None:
+                if new_effective or not has_existing_name_effective:
                     name_val = dict(val)
-                    name_val["_src_len"] = len(re.sub(r"\s+", "", str(raw_text or "")))
+                    name_val["_src_len"] = len(re.sub(r"\s+", "", _clean_effect_raw_text(raw_text)))
+                    if tkey is not None:
+                        name_val["_is_scaling"] = True
                     data[nkey] = name_val
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -1589,10 +1751,16 @@ class InformantEffectCache:
                 log.warning("[红藤·AI] 写入词条缓存失败：%s", exc)
 
 
+_STRICT_LOCAL_CONDITION_TAGS: frozenset[str] = frozenset({"all_four_suits", "last_play", "zero_discards"})
+
+
 def _apply_compiled_effect(base: InformantEffect, compiled: Mapping[str, Any]) -> InformantEffect:
     tag = str(compiled.get("condition_tag") or "").strip()
     if tag not in _VALID_CONDITION_TAGS or tag == "unmodeled":
         return base
+    # 字段纠偏保护：若本地正则已明确识别结构化条件（如四花色/末手/零弃牌），严禁旧缓存或 AI 误将其降级覆盖为 always！
+    if base.condition_tag in _STRICT_LOCAL_CONDITION_TAGS and tag in ("always", ""):
+        tag = base.condition_tag
 
     def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
         try:
@@ -1659,11 +1827,19 @@ def enhance_informant_effect_with_ai(
     cache: InformantEffectCache | None = None,
     client: OpenAICompatClient | None = None,
 ) -> InformantEffect:
-    """对正则标记为 conditional_uncertain 的知情者调用 AI 编译并持久化缓存，消除算牌盲区。"""
-    if not effect.conditional_uncertain or not effect.raw_text.strip():
+    """对正则标记为 conditional_uncertain（或 OCR 截断未识别到数值）的知情者复用缓存/调用 AI 编译，消除算牌盲区。"""
+    if not effect.raw_text.strip():
         return effect
 
     eff_cache = cache or InformantEffectCache()
+    # 若本地正则未提取到任何有效数值（如牌桌弹窗 OCR 截断），先尝试命中同名有效缓存恢复（绝不发网络请求）
+    if not effect.conditional_uncertain:
+        if not effect.is_recognized:
+            fallback_eff = eff_cache.get_effective_by_name(effect.name, effect.raw_text)
+            if fallback_eff is not None:
+                return _apply_compiled_effect(effect, fallback_eff)
+        return effect
+
     cached = eff_cache.get(effect.name, effect.raw_text)
     if cached is not None:
         return _apply_compiled_effect(effect, cached)
@@ -1680,6 +1856,11 @@ def enhance_informant_effect_with_ai(
             temperature=0.1,
             max_tokens=3072,
         )
+        # 若残缺文本编出 unmodeled/+0 但缓存中已有同名有效结果，优先保留既有有效编译结果
+        if not _is_effective_compiled(raw):
+            prev_effective = eff_cache.get_effective_by_name(effect.name, effect.raw_text)
+            if prev_effective is not None:
+                return _apply_compiled_effect(effect, prev_effective)
         eff_cache.put(effect.name, effect.raw_text, raw)
         enhanced = _apply_compiled_effect(effect, raw)
         log.info(

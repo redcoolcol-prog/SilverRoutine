@@ -1526,7 +1526,13 @@ def parse_informant_popup(
         if t in ("普通", "罕见", "稀有", "至高", "史诗", "传说"):
             rarity = t
         else:
-            desc_parts.append(t)
+            m_rar = re.match(r"^(普通|罕见|稀有|至高|史诗|传说)[·•\s:：]+(.+)$", t)
+            if m_rar:
+                if not rarity:
+                    rarity = m_rar.group(1)
+                desc_parts.append(m_rar.group(2).strip())
+            else:
+                desc_parts.append(t)
     desc = " ".join(desc_parts)
 
     if in_shop:

@@ -1909,7 +1909,7 @@ def run_redvine(
     actions_taken = 0
 
     def _enhance_effect_if_needed(eff: InformantEffect) -> InformantEffect:
-        if not eff.conditional_uncertain:
+        if not eff.conditional_uncertain and eff.is_recognized:
             return eff
         if not (ai_live_allowed and ai_cfg.parse_effects):
             return eff

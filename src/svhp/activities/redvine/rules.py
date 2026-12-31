@@ -364,7 +364,7 @@ class InformantEffect:
         return True
 
     def matches_state(self, state: TableState, cards: Sequence[Card]) -> bool:
-        """校验由 AI 词条编译出的对局状态前置条件（如剩余弃牌为0、最后1手、包含四花色）。"""
+        """校验对局状态与计分牌前置条件（如剩余弃牌为0、最后1手、计分牌包含全部四花色）。"""
         tag = self.condition_tag
         if not tag or tag in ("always", "scaling"):
             return True
@@ -428,21 +428,54 @@ def _normalize_effect_text(text: str) -> str:
     return s
 
 
+def _match_hand_keyword(text: str) -> str | None:
+    """从文本中匹配扑克牌型关键词，防止「不同花色 / 相同花色 / 同花色」误命中牌型「同花」(flush)。"""
+    for kw, htype in _HAND_KEYWORDS:
+        if kw == "同花":
+            if re.search(r"(?<![不相])同花(?!色)", text):
+                return htype
+            continue
+        if kw in text:
+            return htype
+    return None
+
+
 def parse_informant_effect(name: str, text: str) -> InformantEffect:
     """用通用正则从 OCR 效果描述中提取条件与数值加成。"""
     norm = _normalize_effect_text(text)
 
-    required_hand: str | None = None
-    for kw, htype in _HAND_KEYWORDS:
-        if kw in norm:
-            required_hand = htype
-            break
+    required_hand: str | None = _match_hand_keyword(norm)
+
+    matched_suits = {suit for kw, suit in _SUIT_KEYWORDS if kw in norm}
+    is_all_four_suits_cond = (
+        len(matched_suits) >= 4
+        or any(
+            kw in norm
+            for kw in (
+                "全部花色",
+                "四种花色",
+                "4种花色",
+                "所有花色",
+                "四种不同花色",
+                "4种不同花色",
+                "全部四种",
+                "全部4种",
+                "所有四种",
+                "所有4种",
+                "四花色",
+                "4花色",
+            )
+        )
+    )
 
     required_suit: str | None = None
-    for kw, suit in _SUIT_KEYWORDS:
-        if kw in norm:
-            required_suit = suit
-            break
+    if is_all_four_suits_cond and required_hand == "flush":
+        required_hand = None
+    if not is_all_four_suits_cond:
+        for kw, suit in _SUIT_KEYWORDS:
+            if kw in norm:
+                required_suit = suit
+                break
 
     # 判断触发粒度：每张符合条件的计分牌 vs 整手牌
     per_card = any(tok in norm for tok in ("每张", "打出的每", "计分的每", "逐张"))
@@ -499,8 +532,9 @@ def parse_informant_effect(name: str, text: str) -> InformantEffect:
             "比完整牌组少",
         )
     )
-    # 标注已识别的状态前置条件标签（供有效乘算统计与角色标签精准区分「末手/零弃牌限定乘算」），
-    # 同时保留 conditional_uncertain=True（未启用 AI 词条编译时纯本地保守不虚高，启用 AI 后自动编译解锁）
+    # 标注已识别的状态前置条件标签（供有效乘算统计、算牌器协同与角色标签精准区分）：
+    # - last_play / zero_discards 保留 conditional_uncertain=True（未启用 AI 词条编译时保守不虚高，启用 AI 编译解锁）；
+    # - all_four_suits（如「博爱」）已在本地 score_hand 按计分牌精确校验四花色，若无其他未建模条件则直接生效。
     is_last_play_cond = any(kw in norm for kw in ("最后一次出牌", "最后1次出牌", "最后一次", "最后1次", "剩余出牌为1", "仅剩1次出牌"))
     is_zero_disc_cond = any(
         kw in norm
@@ -511,49 +545,48 @@ def parse_informant_effect(name: str, text: str) -> InformantEffect:
         condition_tag = "last_play"
     elif is_zero_disc_cond:
         condition_tag = "zero_discards"
+    elif is_all_four_suits_cond:
+        condition_tag = "all_four_suits"
 
-    has_uncertain_cond = is_last_play_cond or is_zero_disc_cond or any(
-        kw in norm
-        for kw in (
-            "概率",
-            "几率",
-            "随机",
-            "首次打出",
-            "第一次打出",
-            "未弃牌",
-            "全部花色",
-            "四种花色",
-            "4种花色",
-            "所有花色",
-            "每有一个空",
-            "每个空",
-            "空知情者",
-            "空槽",
-            "牌组中每",
-            "若",
-            "如果",
-            "仅当",
-            "只有",
-            "连续",
-            "不重复",
-            "不同牌型",
-            "相同牌型",
-            "恰好",
-            "正好",
-            "留在手牌",
-            "手牌中",
-            "未使用",
-            "最左侧",
-            "最右侧",
-            "第一张",
-            "最后一张",
-            "出售",
-            "购买",
-            "商店",
-            "跳过",
-            "自毁",
-        )
-    ) or bool(re.search(r"\d+/\d+概率|\d+/\d+几率", norm))
+    extra_uncertain_kws = (
+        "概率",
+        "几率",
+        "随机",
+        "首次打出",
+        "第一次打出",
+        "未弃牌",
+        "每有一个空",
+        "每个空",
+        "空知情者",
+        "空槽",
+        "牌组中每",
+        "连续",
+        "不重复",
+        "不同牌型",
+        "相同牌型",
+        "恰好",
+        "正好",
+        "留在手牌",
+        "手牌中",
+        "未使用",
+        "最左侧",
+        "最右侧",
+        "第一张",
+        "最后一张",
+        "出售",
+        "购买",
+        "商店",
+        "跳过",
+        "自毁",
+    )
+    generic_if_kws = ("若", "如果", "仅当", "只有")
+    has_uncertain_cond = (
+        is_last_play_cond
+        or is_zero_disc_cond
+        or any(kw in norm for kw in extra_uncertain_kws)
+        or (not is_all_four_suits_cond and any(kw in norm for kw in generic_if_kws))
+        or bool(re.search(r"\d+/\d+概率|\d+/\d+几率", norm))
+    )
     conditional_uncertain = has_uncertain_cond or (is_scaling_rule and cur_match is None)
 
     add_rumor = 0
@@ -750,7 +783,7 @@ def score_hand(
         eff
         for eff in inf_list
         if not eff.conditional_uncertain
-        and eff.matches_state(st, cards)
+        and eff.matches_state(st, ev.scoring_cards)
         and eff.matches_hand(ev.hand_type, cards)
     ]
     per_card_infs = [e for e in active_infs if e.trigger_scope == "per_card"]
@@ -1387,11 +1420,7 @@ def score_owned_informant(effect: InformantEffect, *, rarity_text: str = "") -> 
 def parse_drink_upgrade(name: str, text: str) -> tuple[str | None, int, float]:
     """解析商店饮品升级的目标牌型与具体增量（例如 '提升连环等级，+30传闻+3可信度' -> ('straight', 30, 3.0)）。"""
     norm = _normalize_effect_text(f"{name} {text}")
-    htype: str | None = None
-    for kw, ht in _HAND_KEYWORDS:
-        if kw in norm:
-            htype = ht
-            break
+    htype = _match_hand_keyword(norm)
     if htype is None:
         return None, 0, 0.0
     eff = parse_informant_effect(name, text)
@@ -1400,7 +1429,7 @@ def parse_drink_upgrade(name: str, text: str) -> tuple[str | None, int, float]:
 
 _WAX_EXACT_NAMES: frozenset[str] = frozenset(
     {
-        "熄迹", "赋权", "献礼", "取悦", "升格", "威慑", "生息", "趋光",
+        "枷锁", "熄迹", "赋权", "献礼", "取悦", "升格", "威慑", "生息", "趋光",
         "振翅", "炼金", "衰变", "嬗变", "机遇", "溢流", "矫饰", "裂变",
     }
 )
@@ -1409,9 +1438,11 @@ _WAX_EXACT_NAMES: frozenset[str] = frozenset(
 def classify_shop_offer_kind(name: str, text: str) -> str:
     """根据商品名称与描述文字精准区分品类：知情者 / 饮品(拉格汽水) / 火漆印章。
 
-    关键防误判原则：高阶知情者（如「刺客」「互斥集」「镜中之冠」「加冕」）常附带
-    「恐惧：+60传闻」「愉悦：×1.5可信度」「狡猾：+10可信度」「宿命」「摧毁相邻知情者」等附魔或效果词条，
-    绝不能因命中这些附魔关键词就误判为火漆印章（wax）导致满槽绕过拦截去盲买！
+    关键防误判原则：
+    - 高阶知情者（如「刺客」「互斥集」「镜中之冠」「加冕」）常附带「恐惧/愉悦/狡猾/宿命/摧毁相邻知情者」词条，
+      绝不能误判为火漆印章（wax）导致满槽盲买；
+    - 火漆印章（如「枷锁」含“回合结束时留在手牌之中获得3线索”）常包含“回合结束/留在手牌”等效果说明，
+      绝不能因“回合结束”压过明确火漆名称与选牌施法表述而被误判成知情者。
     """
     clean_name = str(name or "").strip()
     clean_text = str(text or "").strip()
@@ -1419,34 +1450,36 @@ def classify_shop_offer_kind(name: str, text: str) -> str:
 
     # 1) 饮品（拉格汽水/特调升级牌型）
     if any(kw in combo for kw in ("拉格", "汽水", "饮品", "鸡尾酒", "咖啡", "红茶", "特调")):
-        if any(kw in combo for kw, _ in _HAND_KEYWORDS) or any(tok in combo for tok in ("等级", "提升", "升级", "传闻")):
+        if _match_hand_keyword(combo) is not None or any(tok in combo for tok in ("等级", "提升", "升级", "传闻")):
             return "drink"
-    if any(kw in combo for kw in ("等级", "提升", "升级")) and any(kw in combo for kw, _ in _HAND_KEYWORDS):
+    if any(kw in combo for kw in ("等级", "提升", "升级")) and _match_hand_keyword(combo) is not None:
         if not any(tok in combo for tok in ("概率", "每打出", "这名知情者", "等级总和", "宿命")):
             return "drink"
 
-    # 2) 强知情者主体信号（绝不会出现在火漆说明中，防止带附魔/摧毁词条的知情者被错判成火漆）
-    has_strong_informant_cue = (
+    # 2) 知情者独占主体信号（绝不会出现在任何火漆说明中，防止带附魔/摧毁/留手触发词条的知情者被错判成火漆）
+    has_exclusive_informant_cue = (
         clean_name.endswith("之冠")
         or any(
             tok in combo
             for tok in (
                 "这名知情者", "知情者", "宿命", "无法卖出",
-                "回合开始", "回合结束", "牌组中", "打出的传闻", "打出包含",
-                "剩余出牌", "剩余弃牌", "每次打出", "每回合",
+                "牌组中", "打出的传闻", "打出包含",
+                "剩余出牌", "剩余弃牌", "每次打出", "每回合", "每张",
                 "每使用", "每摧毁", "每打出", "每弃", "每成功", "每向",
                 "当前可信度", "当前传闻", "相邻", "左侧", "右侧",
             )
         )
     )
 
-    # 3) 火漆印章（一次性消耗品：必须含明确选牌施法/改花色/线索翻倍/火漆名，绝不凭附魔词「恐惧/愉悦/狡猾」误判）
-    if not has_strong_informant_cue:
+    # 3) 火漆印章（一次性消耗品：已知火漆名或明确选牌施法/印记/改花色/线索翻倍表述）
+    if not has_exclusive_informant_cue:
         has_wax_action = any(
             kw in combo
             for kw in (
-                "火漆", "印章", "选定传闻", "选定牌", "选中的牌",
-                "转换为", "线索数量加倍", "线索加倍", "线索翻倍",
+                "火漆", "印章", "挟持印记", "蛰伏印记", "印记",
+                "选定传闻", "选定牌", "选中的牌",
+                "选择一张", "选择1张", "选择2张", "选择3张",
+                "转换为", "转化花色", "线索数量加倍", "线索加倍", "线索翻倍",
                 "赋予", "添加", "将最多", "选择最多", "摧毁最多",
                 "复制1张", "复制一张", "为1张", "为2张", "为3张",
             )
@@ -1454,10 +1487,13 @@ def classify_shop_offer_kind(name: str, text: str) -> str:
         if has_wax_action or clean_name in _WAX_EXACT_NAMES:
             return "wax"
 
-    # 4) 知情者（含常规增益、附魔、成长、规则破壁与摧毁/复制类知情者）
-    if has_strong_informant_cue or any(
+    # 4) 知情者（含常规增益、回合触发、附魔、成长、规则破壁与摧毁/复制类知情者）
+    if has_exclusive_informant_cue or any(
         kw in combo
-        for kw in ("知情者", "传闻", "可信度", "倍率", "×", "x", "触发", "回合", "出牌", "弃牌", "线索", "花色", "牌组", "+", "摧毁", "复制")
+        for kw in (
+            "回合开始", "回合结束", "知情者", "传闻", "可信度", "倍率",
+            "×", "x", "触发", "回合", "出牌", "弃牌", "线索", "花色", "牌组", "+", "摧毁", "复制",
+        )
     ):
         return "informant"
     return "unknown"
