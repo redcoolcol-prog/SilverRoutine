@@ -1262,25 +1262,38 @@ def parse_shop_offers(image: np.ndarray, ocr: OcrEngine) -> tuple[list[ShopOffer
         joined = " ".join(texts)
         sold_out = any(tok in joined for tok in ("已售罄", "已购买", "售罄", "暂无道具", "暂无商品", "暂无"))
 
-        buy_hit = find_text(lines, ["购买", "免费"], min_confidence=0.55)
-        buy_center = buy_hit.center if buy_hit is not None else ((card_rect[0] + card_rect[2]) // 2, int(round(card_rect[3] - (card_rect[3] - card_rect[1]) * 0.14)))
+        card_h = max(1, card_rect[3] - card_rect[1])
+        bottom_band_y = card_rect[3] - card_h * 0.36
+        bottom_lines = [b for b in lines if b.center[1] >= bottom_band_y]
 
-        # 提取价格（严格限定在「购买」按钮同行或卡片最底 28% 价格条带，绝不从上方描述正文如「当前可信度 x1」错抓价格！）
-        price: int | None = None
-        is_free_offer = (
-            (buy_hit is not None and "免费" in str(buy_hit.label or ""))
-            or any("免费" in str(b.text or "") and b.center[1] >= card_rect[3] - max(1, card_rect[3] - card_rect[1]) * 0.32 for b in lines)
+        # 优先在卡片底部按钮区匹配「购买」；绝不把上方效果正文里的「免费刷新」误当成底部购买按钮！
+        buy_hit = find_text(bottom_lines, ["购买"], min_confidence=0.55) or find_text(lines, ["购买"], min_confidence=0.55)
+        free_candidates = [
+            b
+            for b in bottom_lines
+            if "免费" in str(b.text or "")
+            and not any(bad in str(b.text or "") for bad in ("刷新", "更换", "次数", "商店", "每回合", "获得"))
+        ]
+        free_btn_hit = find_text(free_candidates, ["免费"], min_confidence=0.55) if free_candidates else None
+        if buy_hit is None and free_btn_hit is not None:
+            buy_hit = free_btn_hit
+        buy_center = (
+            buy_hit.center
+            if buy_hit is not None
+            else ((card_rect[0] + card_rect[2]) // 2, int(round(card_rect[3] - card_h * 0.14)))
         )
-        if is_free_offer:
-            price = 0
-        elif buy_hit is not None:
-            price = parse_first_int(buy_hit.label)
+
+        # 提取价格（严格限定在「购买」按钮同行或卡片最底 36% 价格条带，绝不从上方描述正文错抓，也绝不把漏识价格误标为 0/免费！）
+        price: int | None = None
+        if buy_hit is not None:
+            p_hit = parse_first_int(buy_hit.label)
+            if p_hit is not None and 1 <= p_hit <= 99:
+                price = p_hit
         if price is None:
-            card_h = max(1, card_rect[3] - card_rect[1])
-            bottom_floor_y = card_rect[3] - card_h * 0.28
+            bottom_floor_y = card_rect[3] - card_h * 0.34
             for b in reversed(lines):
                 by = b.center[1]
-                near_buy_row = (buy_hit is not None and abs(by - buy_hit.center[1]) <= 28) or (by >= bottom_floor_y)
+                near_buy_row = (buy_hit is not None and abs(by - buy_hit.center[1]) <= 32) or (by >= bottom_floor_y)
                 if not near_buy_row:
                     continue
                 txt_b = str(b.text or "").strip()
@@ -1288,16 +1301,20 @@ def parse_shop_offers(image: np.ndarray, ocr: OcrEngine) -> tuple[list[ShopOffer
                 if any(tok in txt_b for tok in ("可信", "传闻", "倍率", "×", "x", "X", "+")):
                     continue
                 p = parse_first_int(txt_b)
-                if p is not None and 0 <= p <= 99:
+                if p is not None and 1 <= p <= 99:
                     price = p
                     break
-        if price is None:
+        if price is None and free_btn_hit is not None:
             price = 0
 
         name = texts[0]
         desc_parts = [t for t in texts[1:] if "购买" not in t and "售罄" not in t]
         desc = " ".join(desc_parts)
         kind = classify_shop_offer_kind(name, desc)
+        # 仅当底部按钮确实识别为「免费」时才允许 price==0；OCR 漏识价格数字时按品类赋予保守估价，
+        # 彻底根治角色 02 低线索下把买不起的商品误标成「免费白拿」导致狂点购买却入不了槽的 Bug！
+        if price is None:
+            price = {"informant": 6, "drink": 4, "wax": 3}.get(kind, 5)
         offers.append(
             ShopOffer(
                 slot_index=idx,

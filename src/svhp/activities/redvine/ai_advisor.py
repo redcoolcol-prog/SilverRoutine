@@ -66,7 +66,7 @@ AI_PROVIDER_PRESETS: tuple[tuple[str, str, str], ...] = (
 CHARACTER_TRAITS_ZH: dict[int, str] = {
     0: "通用(52牌,每5线索+1息,25满息)",
     1: "01红蔷薇(52牌,25满息,8关)",
-    2: "02阿芙(52牌,多槽位,25满息,3关)",
+    2: "02阿芙(52牌,仅3出牌单手压力大,6知情者槽需凑2-3乘算核,开局低线索,25满息)",
     3: "03劳伦(无JQK共40牌,禁买人物卡,25满息)",
     4: "04边沁(无利息!别攒25,剩出弃换钱)",
     5: "05尔阁(手牌+2,槽位-1需严选核心)",
@@ -1209,7 +1209,15 @@ def _validate_shop_plan(
         == "informant"
     )
     # 防囤钱暴毙：战力危急且未买到乘算核、手头仍有充裕线索(>=刷新费+15)时，强制补刷寻找乘算核
-    if not want_reroll and urgent_reroll and not bought_xmult_final and rem_clues >= int(reroll_cost) + 15:
+    # 若用户关闭 allow_auto_sell 且知情者已满槽，无法买新知情者，绝不强制空刷烧线索！
+    can_add_informant = allow_auto_sell or inf_used < state.informants_cap
+    if (
+        not want_reroll
+        and urgent_reroll
+        and can_add_informant
+        and not bought_xmult_final
+        and rem_clues >= int(reroll_cost) + 15
+    ):
         want_reroll = True
     min_after_reroll = 2 if urgent_reroll else 4
     can_reroll = (
@@ -1321,14 +1329,22 @@ def plan_shop_with_ai(
     xmult_eff = effective_xmult_score(owned_informants)
     interest_cap = 0 if int(state.character_index) == 4 else 25
     free_clues = max(0, int(clues) - interest_cap)
+    target_xmult = 2.5 if (int(state.character_index) == 2 and int(state.informants_cap) >= 6) else 2.0
+    locked_full_slots = (not bool(cfg.allow_auto_sell)) and int(state.informants_used) >= int(state.informants_cap)
     economy_hint = ""
-    late_lack_xmult = state.round_index >= max(7, int(round(state.total_rounds * 0.50))) and xmult_eff < 2.0
-    if urgent_power_gap:
+    late_lack_xmult = state.round_index >= max(7, int(round(state.total_rounds * 0.50))) and xmult_eff < target_xmult
+    if locked_full_slots:
+        extra_prefix = f"超额{free_clues}线索," if free_clues >= int(reroll_cost) else ""
+        economy_hint = (
+            f"{extra_prefix}allow_auto_sell=false且知情者已满槽({state.informants_used}/{state.informants_cap}),无法卖旧买新知情者!"
+            "切勿把线索浪费在刷知情者上,优先购买主攻高上限牌型饮品与倍率火漆转化战力"
+        )
+    elif urgent_power_gap:
         economy_hint = f"战力危急!当前有效乘算{xmult_eff:g}张,立即破息买乘算核/主攻饮品或刷新找×可信度乘算(满槽卖非宿命白板)"
     elif late_lack_xmult and int(clues) >= int(reroll_cost) + 4:
         extra_tag = f"超额{free_clues}线索" if free_clues >= int(reroll_cost) else f"余{int(clues)}线索"
         economy_hint = f"已到后期R{state.round_index}/{state.total_rounds}却仅{xmult_eff:g}张有效乘算!{extra_tag}务必刷新并卖非宿命白板找第2张常驻×可信度乘算核"
-    elif state.round_index >= 5 and xmult_eff < 2.0 and free_clues >= int(reroll_cost):
+    elif state.round_index >= 5 and xmult_eff < target_xmult and free_clues >= int(reroll_cost):
         economy_hint = f"有效乘算仅{xmult_eff:g}张!超额{free_clues}线索可免费买/刷不损满息"
     elif free_clues >= int(reroll_cost):
         economy_hint = f"超额{free_clues}线索可自由消费(主攻饮品/换更强核)或刷新不损满息"

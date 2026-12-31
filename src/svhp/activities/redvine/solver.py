@@ -767,21 +767,30 @@ def recommend_action(
             )
         # 1) 最后 1 次出牌且当前手牌打不穿目标分：只要还有免费弃牌，拼大牌翻盘（绝不打烂牌自杀）
         last_chance_draw = st.plays_left == 1 and gap > 0 and eff_best_score < gap and (exp_after > eff_best_score or bd.hand_type in ("high_card", "one_pair"))
-        # 2) 仅剩垃圾单牌且明显低于均需分：坚决弃掉杂牌换牌，绝不白白浪费出牌次数打 1 张单牌
+        # 2) 仅剩垃圾单牌或远低于均需(<45%)的弱成对且有充裕弃牌：坚决弃杂牌换大牌，绝不白白浪费仅 3 次的珍贵出牌！
         weak_high_card = bd.hand_type == "high_card" and gap > 0 and eff_best_score < needed_per_play
+        weak_low_pair = (
+            bd.hand_type == "one_pair"
+            and gap > 0
+            and st.discards_left >= 2
+            and eff_best_score < needed_per_play * 0.45
+            and exp_after > eff_best_score * 1.05
+        )
         # 3) 常规期望显著提升或追分压力大（若持有剩余弃牌为0触发类知情者，积极清空弃牌触发乘算）
         eff_ratio = 1.02 if want_zero_discard else discard_gain_ratio
         strong_ev = exp_after >= eff_best_score * eff_ratio and prob >= (0.18 if want_zero_discard else 0.25)
         urgent_draw = eff_best_score < needed_per_play * 0.85 and exp_after > eff_best_score * 1.08 and prob >= 0.22
         zero_disc_push = want_zero_discard and gap > 0 and eff_best_score < gap and exp_after >= eff_best_score * 0.92
-        if last_chance_draw or weak_high_card or strong_ev or urgent_draw or zero_disc_push:
+        if last_chance_draw or weak_high_card or weak_low_pair or strong_ev or urgent_draw or zero_disc_push:
             disc_cards = tuple(hand[i] for i in disc_idxs)
             if last_chance_draw:
                 reason = f"仅剩 1 次出牌且当前 {eff_best_score} < 差额 {gap}，利用免费弃牌{disc_label}拼翻盘"
-            elif zero_disc_push and not (weak_high_card or strong_ev or urgent_draw):
+            elif zero_disc_push and not (weak_high_card or weak_low_pair or strong_ev or urgent_draw):
                 reason = f"消耗剩余弃牌触发零弃牌知情者，同时{disc_label}（预期 {int(round(exp_after))} 分）"
             elif weak_high_card:
                 reason = f"当前仅单牌 {eff_best_score} 分（均需 {int(needed_per_play)}），优先弃牌{disc_label}"
+            elif weak_low_pair and not (strong_ev or urgent_draw):
+                reason = f"当前弱成对仅 {eff_best_score} 分（远低于均需 {int(needed_per_play)}），趁弃牌充裕先{disc_label}"
             else:
                 reason = f"{disc_label}成牌率 {int(round(prob * 100))}%，预期 {int(round(exp_after))} 分 > 当前 {eff_best_score} 分"
             return ActionRecommendation(

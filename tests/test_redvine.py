@@ -4294,14 +4294,22 @@ def test_calibrator_anti_inversion_shop_empty_slot_and_observed_scores():
         seen_sh.append(_json.loads(payload["messages"][1]["content"]))
         return 200, '{"choices":[{"finish_reason":"stop","message":{"content":"{\\"sell_owned_slots\\":[],\\"buy_slots\\":[],\\"should_reroll\\":true,\\"strategy\\":{\\"archetype\\":\\"同花\\"},\\"reason\\":\\"找第2张乘算\\"}"}}]}'
 
+    cfg_shop_sell = AISettings(
+        enabled=True,
+        base_url="http://127.0.0.1:11434/v1",
+        model="deepseek-v4-1-flash",
+        allow_auto_sell=True,
+        table_mode="always",
+        reasoning_effort="none",
+    )
     plan_shop_with_ai(
-        cfg,
+        cfg_shop_sell,
         offers=[ShopOffer(0, "杂货商", "散证+10传闻", price=4, kind="informant")],
         clues=15,
         state=TableState(round_index=10, total_rounds=14, clues=15, informants_used=5, informants_cap=5),
         owned_informants=[parse_informant_effect("加冕", "触发x2.5可信度")],
         reroll_cost=5,
-        client=OpenAICompatClient(cfg, transport=_sh_t),
+        client=OpenAICompatClient(cfg_shop_sell, transport=_sh_t),
     )
     assert "第2张" in seen_sh[0].get("economy_hint", "")
 
@@ -4627,6 +4635,142 @@ def test_raised_enlarged_card_disables_occluded_br_and_tightens_top_edge(monkeyp
     assert len(rects) == 8
     for i in range(1, 6):
         assert rects[i][1] >= 4, f"弹起牌 slot {i+1} 顶边不应被闭运算拉回 y=0 混入上方黑边，实际 ly0={rects[i][1]}"
+
+
+def test_shop_missing_price_no_fake_free_and_free_text_in_desc_guard():
+    """回归角色 02 商店漏识价格 Bug：无价格且非「免费」按钮绝不兜底成 0；正文含「免费刷新」不误判免费；真免费仍为 0。"""
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    r0 = tuple(round(float(v), 4) for v in SHOP_CARD_ROIS[0])
+    r1 = tuple(round(float(v), 4) for v in SHOP_CARD_ROIS[1])
+    r2 = tuple(round(float(v), 4) for v in SHOP_CARD_ROIS[2])
+    r3 = tuple(round(float(v), 4) for v in SHOP_CARD_ROIS[3])
+    # 卡片 0/1/2/3 的 Y 范围（1080p）：顶部卡约 y=254~535，底部卡约 y=580~860
+    ocr = _FakeOcr({
+        _roi_key("shop_clues"): [_ocr_box("4", 365, 58)],
+        # 槽 0：知情者 OCR 漏掉价格数字，只有「购买」按钮 -> 保守估价 6（严禁 0）
+        r0: [
+            _ocr_box("背叛者", 520, 300),
+            _ocr_box("同花时可信度翻倍", 520, 370),
+            _ocr_box("购买", 520, 470),
+        ],
+        # 槽 1：正文包含「每回合免费刷新1次」，底部是无数字「购买」 -> 严禁把正文「免费」当免费商品
+        r1: [
+            _ocr_box("特权", 980, 300),
+            _ocr_box("每回合可免费刷新商店1次", 980, 370),
+            _ocr_box("购买", 980, 470),
+        ],
+        # 槽 2：饮品漏识价格 -> 保守估价 4
+        r2: [
+            _ocr_box("四彩拉格", 520, 620),
+            _ocr_box("提升同花等级", 520, 700),
+            _ocr_box("购买", 520, 810),
+        ],
+        # 槽 3：底部按钮真正显示「免费」 -> 正常识别 price=0
+        r3: [
+            _ocr_box("赠礼火漆", 980, 620),
+            _ocr_box("火漆印章：转化花色", 980, 700),
+            _ocr_box("免费", 980, 810),
+        ],
+    })
+    offers, clues = parse_shop_offers(img, ocr)
+    assert clues == 4
+    by_slot = {o.slot_index: o for o in offers}
+    assert by_slot[0].price == 6
+    assert by_slot[1].price == 6
+    assert by_slot[2].price == 4
+    assert by_slot[3].price == 0
+
+
+def test_role02_weak_low_pair_discards_and_locked_full_slots_no_forced_reroll():
+    """回归角色 02：仅 3 出牌低分弱成对不白交出牌；关闭自动卖卡且 6/6 满槽时禁止强刷知情者。"""
+    import json as _json
+    from svhp.activities.redvine.ai_advisor import (
+        AISettings,
+        CHARACTER_TRAITS_ZH,
+        OpenAICompatClient,
+        plan_shop_with_ai,
+    )
+
+    # 1) 复现角色 02 R6（出2 弃3、差额 2320、均需 1160/手、手牌仅弱成对 ~236 分）：应弃牌追大牌而非交成对
+    hand = [
+        Card(13, "star"),
+        Card(11, "moon"),
+        Card(9, "moon"),
+        Card(7, "feather"),
+        Card(6, "moon"),
+        Card(5, "rose"),
+        Card(4, "star"),
+        Card(4, "rose"),
+    ]
+    st = TableState(
+        character_index=2,
+        round_index=6,
+        total_rounds=14,
+        my_score=0,
+        target_score=2320,
+        plays_left=2,
+        discards_left=3,
+        informants_cap=6,
+    )
+    rec = recommend_action(hand, DeckTracker(), st)
+    assert rec.action == "discard", f"弱成对远低于均需且弃牌充裕应弃牌追大牌，实际：{rec}"
+
+    # 2) 角色 02 特性描述应包含 3 出牌与 6 知情者槽提示
+    assert "3出牌" in CHARACTER_TRAITS_ZH[2] and "6知情者槽" in CHARACTER_TRAITS_ZH[2]
+
+    # 3) allow_auto_sell=False 且 6/6 满槽、战力危急且有 40 线索：
+    #    economy_hint 提醒不要空刷知情者，且即使 AI 返回 should_reroll=False 也不得强制改成 True！
+    seen_payloads: list[dict] = []
+
+    def _shop_t(_u, _h, payload, _t):
+        seen_payloads.append(_json.loads(payload["messages"][1]["content"]))
+        return 200, _json.dumps(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": '{"sell_owned_slots":[],"buy_slots":[],"should_reroll":false,"strategy":{"archetype":"同花"},"reason":"满槽禁卖，不空刷知情者"}'
+                        },
+                    }
+                ]
+            }
+        )
+
+    cfg = AISettings(
+        enabled=True,
+        base_url="http://127.0.0.1:11434/v1",
+        model="deepseek-v4-1-flash",
+        allow_auto_sell=False,
+        reasoning_effort="none",
+    )
+    st_shop = TableState(
+        character_index=2,
+        round_index=12,
+        total_rounds=14,
+        clues=40,
+        informants_used=6,
+        informants_cap=6,
+    )
+    owned = [
+        parse_informant_effect("霜雪之冠", "打出成对时+15传闻"),
+        parse_informant_effect("博爱", "触发x2.0可信度"),
+    ]
+    plan = plan_shop_with_ai(
+        cfg,
+        offers=[ShopOffer(0, "蛰伏者", "留手触发x2可信度", price=6, kind="informant")],
+        clues=40,
+        state=st_shop,
+        owned_informants=owned,
+        urgent_power_gap=True,
+        reroll_cost=5,
+        client=OpenAICompatClient(cfg, transport=_shop_t),
+    )
+    assert plan is not None
+    assert plan.should_reroll is False, "关闭自动卖卡且满槽时严禁强行触发空刷找知情者！"
+    hint = seen_payloads[0].get("economy_hint", "")
+    assert "allow_auto_sell=false" in hint and "饮品" in hint
+
 
 
 
