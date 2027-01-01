@@ -54,6 +54,29 @@ CATEGORY_LABELS: tuple[tuple[str, str], ...] = (
     ("gather", "采集"),
 )
 
+ICON_SCALE_PRESETS: tuple[tuple[str, float], ...] = (
+    ("图标：紧凑", 0.82),
+    ("图标：标准", 1.0),
+    ("图标：大号", 1.25),
+    ("图标：超大", 1.5),
+)
+
+
+def compute_marker_badge_metrics(
+    category: str,
+    *,
+    is_focus: bool = False,
+    icon_scale: float = 1.0,
+    map_scale: float = 0.55,
+) -> tuple[int, int]:
+    """计算交互大地图点位的 (徽章外径px, 内部图标px)，确保在高亮底图与高分屏上清晰醒目。"""
+    base_badge = 36.0 if is_focus else (30.0 if category == "chest" else (24.0 if category == "gather" else 27.0))
+    zoom_boost = 1.0 + max(0.0, min(0.18, (float(map_scale) - 0.65) * 0.16))
+    scale = max(0.65, min(1.8, float(icon_scale))) * zoom_boost
+    badge_px = max(18, int(round(base_badge * scale)))
+    icon_px = max(12, int(round(badge_px * 0.66)))
+    return badge_px, icon_px
+
 
 def _format_rewards_text(marker: MapMarker) -> str:
     parts: list[str] = []
@@ -145,19 +168,19 @@ def create_big_map_window(
 
     _COLORS = {
         "chest": QColor(255, 208, 72),
-        "collect": QColor(110, 232, 178),
-        "explore": QColor(122, 198, 255),
-        "errand": QColor(255, 158, 118),
-        "anecdote": QColor(210, 156, 255),
-        "gather": QColor(186, 196, 214),
+        "collect": QColor(76, 232, 168),
+        "explore": QColor(86, 194, 255),
+        "errand": QColor(255, 142, 82),
+        "anecdote": QColor(200, 130, 255),
+        "gather": QColor(139, 232, 94),
     }
     _SUB_COLORS = {
-        "chest_white": QColor(235, 235, 224),
-        "Chest_Medium": QColor(120, 204, 255),
+        "chest_white": QColor(242, 232, 196),
+        "Chest_Medium": QColor(90, 198, 255),
         "chest_gold": QColor(255, 208, 72),
-        "chest_safe": QColor(255, 170, 84),
-        "MailBox": QColor(246, 158, 184),
-        "chest_sky": QColor(182, 234, 255),
+        "chest_safe": QColor(255, 152, 64),
+        "MailBox": QColor(255, 128, 172),
+        "chest_sky": QColor(124, 224, 255),
     }
 
     def _load_image_as_qimage(path: Path, *, keep_alpha: bool = False) -> QImage | None:
@@ -291,6 +314,7 @@ def create_big_map_window(
             self._cx = 3072.0
             self._cy = 2048.0
             self._scale = 0.55
+            self._icon_scale = 1.0
             self._dragging = False
             self._drag_moved = False
             self._drag_start = QPointF()
@@ -538,9 +562,15 @@ def create_big_map_window(
                 if was_click:
                     self._pick_at(event.position().x(), event.position().y())
 
+        def set_icon_scale(self, scale: float) -> None:
+            val = max(0.65, min(1.8, float(scale)))
+            if abs(val - self._icon_scale) > 1e-3:
+                self._icon_scale = val
+                self.update()
+
         def _pick_at(self, sx: float, sy: float) -> None:
             best: tuple[float, MapMarker] | None = None
-            hit_r = 16.0
+            hit_r = max(18.0, 19.0 * self._icon_scale)
             for m in self._markers:
                 if not self._is_marker_visible(m):
                     continue
@@ -579,18 +609,39 @@ def create_big_map_window(
                     self._on_pick_entry(best_en[1], best_en[2])
                     self.update()
 
-        def _draw_fallback_shape(self, p: QPainter, m: MapMarker, mx: float, my: float, is_col: bool, is_skip: bool) -> None:
+        def _marker_accent_color(self, m: MapMarker) -> QColor:
             if m.category == "chest":
-                base_col = QColor(_SUB_COLORS.get(m.item_id, m.sub_color or _COLORS["chest"]))
-                if not base_col.isValid():
-                    base_col = QColor(_COLORS["chest"])
+                col = QColor(_SUB_COLORS.get(m.item_id, m.sub_color or _COLORS["chest"]))
+                return col if col.isValid() else QColor(_COLORS["chest"])
+            if m.sub_color:
+                sc = QColor(m.sub_color)
+                # 避免纯白/过浅灰的 sub_color 在浅色地图底图上失真隐身，自动回退到高对比大类色
+                if sc.isValid() and sc.saturation() >= 45:
+                    return sc
+            return QColor(_COLORS.get(m.category, QColor(120, 204, 255)))
+
+        def _draw_fallback_shape(self, p: QPainter, m: MapMarker, mx: float, my: float, is_col: bool, is_skip: bool) -> None:
+            is_focus = m.id == self._selected_id or m.id == self._target_id
+            accent = self._marker_accent_color(m)
+            scale = self._icon_scale
+            if m.category == "chest":
+                base_col = QColor(accent)
                 if is_col:
-                    base_col.setAlpha(85)
+                    base_col.setAlpha(95)
                 elif is_skip:
-                    base_col = QColor(140, 148, 162, 160)
-                r = 7.4 if (m.id == self._selected_id or m.id == self._target_id) else 5.8
+                    base_col = QColor(140, 148, 162, 165)
+                r = (11.5 if is_focus else 9.0) * scale
+                # 外层暗色投影 + 高对比深边框菱形
+                p.setBrush(QColor(10, 14, 22, 180 if not is_col else 70))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawPolygon(QPolygonF([
+                    QPointF(mx, my - r - 2.0),
+                    QPointF(mx + r + 2.0, my),
+                    QPointF(mx, my + r + 2.0),
+                    QPointF(mx - r - 2.0, my),
+                ]))
                 p.setBrush(base_col)
-                p.setPen(QPen(QColor(55, 32, 0), 1.2, Qt.PenStyle.DashLine if is_skip else Qt.PenStyle.SolidLine))
+                p.setPen(QPen(QColor(28, 16, 4), 1.8, Qt.PenStyle.DashLine if is_skip else Qt.PenStyle.SolidLine))
                 p.drawPolygon(QPolygonF([
                     QPointF(mx, my - r),
                     QPointF(mx + r, my),
@@ -598,14 +649,17 @@ def create_big_map_window(
                     QPointF(mx - r, my),
                 ]))
                 return
-            col = QColor(m.sub_color) if (m.sub_color and QColor(m.sub_color).isValid()) else QColor(_COLORS.get(m.category, QColor(180, 200, 220)))
+            col = QColor(accent)
             if is_col:
-                col.setAlpha(85)
+                col.setAlpha(95)
             elif is_skip:
-                col = QColor(140, 148, 162, 160)
+                col = QColor(140, 148, 162, 165)
+            r = (9.0 if is_focus else (6.5 if m.category == "gather" else 7.4)) * scale
+            p.setBrush(QColor(10, 14, 22, 185 if not is_col else 75))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(QPointF(mx, my), r + 2.0, r + 2.0)
             p.setBrush(col)
-            p.setPen(QPen(QColor(20, 24, 34), 1.0, Qt.PenStyle.DashLine if is_skip else Qt.PenStyle.SolidLine))
-            r = 4.6 if m.category != "gather" else 3.2
+            p.setPen(QPen(QColor(16, 20, 30), 1.8, Qt.PenStyle.DashLine if is_skip else Qt.PenStyle.SolidLine))
             p.drawEllipse(QPointF(mx, my), r, r)
 
         def paintEvent(self, _event) -> None:  # noqa: N802
@@ -703,29 +757,48 @@ def create_big_map_window(
                     is_col = m.id in self._collected
                     is_skip = (m.id in self._skipped) and (not is_col)
                     is_focus = m.id == self._selected_id or m.id == self._target_id
-                    icon_sz = 24 if is_focus else (20 if m.category == "chest" else 18)
+                    badge_sz, icon_sz = compute_marker_badge_metrics(
+                        m.category,
+                        is_focus=is_focus,
+                        icon_scale=self._icon_scale,
+                        map_scale=self._scale,
+                    )
                     pm = self._icon_cache.get(m.icon_rel, icon_sz)
                     if pm is not None:
+                        accent = self._marker_accent_color(m)
+                        badge_r = badge_sz * 0.5
                         p.save()
                         if is_col:
-                            p.setOpacity(0.35)
+                            p.setOpacity(0.42)
                         elif is_skip:
-                            p.setOpacity(0.55)
+                            p.setOpacity(0.62)
+                        # 深墨蓝圆底徽章 + 高对比分类彩色边框（彻底解决纯白小图标在亮底银城地图上看不清的问题）
+                        p.setPen(Qt.PenStyle.NoPen)
+                        p.setBrush(QColor(6, 10, 18, 175))
+                        p.drawEllipse(QPointF(mx, my + 1.0), badge_r + 1.6, badge_r + 1.6)
+                        fill_col = QColor(28, 22, 12, 238) if m.category == "chest" else QColor(14, 22, 36, 236)
+                        if is_skip:
+                            fill_col = QColor(36, 40, 50, 210)
+                        border_col = QColor(170, 178, 194) if is_skip else accent
+                        p.setBrush(fill_col)
+                        p.setPen(
+                            QPen(
+                                border_col,
+                                2.4 if (is_focus or m.category == "chest") else 2.0,
+                                Qt.PenStyle.DashLine if is_skip else Qt.PenStyle.SolidLine,
+                            )
+                        )
+                        p.drawEllipse(QPointF(mx, my), badge_r, badge_r)
                         p.drawPixmap(int(round(mx - pm.width() * 0.5)), int(round(my - pm.height() * 0.5)), pm)
                         p.restore()
-                        if is_skip:
-                            p.setBrush(Qt.BrushStyle.NoBrush)
-                            p.setPen(QPen(QColor(180, 188, 204, 210), 1.4, Qt.PenStyle.DashLine))
-                            r_s = icon_sz * 0.58
-                            p.drawRect(QRectF(mx - r_s, my - r_s, r_s * 2, r_s * 2))
                     else:
                         self._draw_fallback_shape(p, m, mx, my, is_col, is_skip)
 
                     if is_focus:
                         p.setBrush(Qt.BrushStyle.NoBrush)
                         ring_col = QColor(255, 240, 140) if m.id == self._target_id else QColor(122, 224, 255)
-                        p.setPen(QPen(ring_col, 2.2))
-                        r_ring = (icon_sz * 0.55 + 3.0) if pm is not None else 11.0
+                        p.setPen(QPen(ring_col, 2.6))
+                        r_ring = (badge_sz * 0.5 + 4.0) if pm is not None else (13.0 * self._icon_scale)
                         p.drawEllipse(QPointF(mx, my), r_ring, r_ring)
 
             # 路线站号徽章（画在点位上层，仅视口内绘制）
@@ -906,6 +979,15 @@ def create_big_map_window(
             self.btn_focus_target.setToolTip("直接居中放大到当前追踪目标并打开右侧高清实景截图")
             self.btn_focus_target.clicked.connect(self.focus_current_target)
             top.addWidget(self.btn_focus_target)
+            self.combo_icon_scale = QComboBox()
+            self.combo_icon_scale.setToolTip("调节大地图资源图标徽章大小，适配 1080p / 2K / 4K 不同显示器")
+            for lbl_sz, sc_val in ICON_SCALE_PRESETS:
+                self.combo_icon_scale.addItem(lbl_sz, sc_val)
+            self.combo_icon_scale.setCurrentIndex(1)  # 默认「标准」（已显著放大并带高对比彩色徽章）
+            self.combo_icon_scale.currentIndexChanged.connect(
+                lambda _i=0: self.canvas.set_icon_scale(float(self.combo_icon_scale.currentData() or 1.0))
+            )
+            top.addWidget(self.combo_icon_scale)
             btn_me = QPushButton("定位到我")
             btn_me.clicked.connect(self.canvas_center_me)
             top.addWidget(btn_me)

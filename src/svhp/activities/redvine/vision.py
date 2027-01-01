@@ -365,14 +365,19 @@ def _recognize_rank_rec_only(ocr: OcrEngine, corner_bgr: np.ndarray) -> tuple[in
         return None, 0.0
 
     # 仅保留左上/右下角中性黑字点数：将紧邻数字下方的彩色花色小图标（深蓝星/暗红玫瑰/青绿羽等）涂白，
-    # 防止其与 Q/K/J 粘连导致单字符识别置信度暴跌或漏识
+    # 防止其与 Q/K/J 粘连导致单字符识别置信度暴跌或漏识；
+    # 对开启了护眼暖屏/低亮度的画面使用相对牌底亮度的自适应墨迹阈值，避免暗白底被误判为整片黑墨。
     hsv = cv2.cvtColor(corner_bgr, cv2.COLOR_BGR2HSV)
     clean = corner_bgr.copy()
-    color_icon = (hsv[:, :, 1] >= 65) & (hsv[:, :, 2] < 220)
+    bg_s_med = float(np.median(hsv[:, :, 1]))
+    color_s_thresh = max(65, int(round(bg_s_med + 42)))
+    color_icon = (hsv[:, :, 1] >= color_s_thresh) & (hsv[:, :, 2] < 220)
     clean[color_icon] = (248, 248, 248)
 
     gray = cv2.cvtColor(clean, cv2.COLOR_BGR2GRAY)
-    ink = gray < 155
+    bg_p85 = float(np.percentile(gray, 85))
+    ink_thresh = 155 if bg_p85 >= 210.0 else max(95, min(155, int(round(bg_p85 * 0.75))))
+    ink = gray < ink_thresh
     if not np.any(ink):
         return None, 0.0
 
@@ -506,6 +511,16 @@ def recognize_rank(
         return br_rank, br_conf
     boxes = ocr.read(patch, use_cache=False)
     if not boxes:
+        # 暗屏/低对比兜底：灰度对比度自适应拉伸 + 放大后重识一次，降低单张漏识率
+        try:
+            g = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+            clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4))
+            enh = cv2.cvtColor(clahe.apply(g), cv2.COLOR_GRAY2BGR)
+            enh_big = cv2.resize(enh, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+            boxes = ocr.read(enh_big, use_cache=False)
+        except Exception:
+            boxes = []
+    if not boxes:
         return None, 0.0
     best_rank: int | None = None
     best_conf = 0.0
@@ -605,24 +620,17 @@ def _split_shingled_span(sx0: int, sx1: int, count: int, nominal_w: float, min_s
     return out
 
 
-def _segment_white_cards(
+def _segment_white_cards_pass(
     hand_bgr: np.ndarray,
+    hsv: np.ndarray,
     *,
     expected_count: int | None = None,
+    s_max: int = 58,
+    v_min: int = 200,
 ) -> list[tuple[int, int, int, int]]:
-    """在手牌区 ROI 中基于纯白底低饱和度特征分割出任意张数（1~24 张）竖牌的局部矩形。
-
-    通用适配策略：
-    - 少牌散排（存在空白间隙）：按空白列直接切分；
-    - <=8 张紧挨无缝：按物理单卡宽 [0.89, 1.13]×nominal_w 校验后均匀等分；
-    - >=9 张叠瓦重叠（如 9/9、10/10、12/12+）：前 N-1 张等距露出 pitch=(total_w-W_card)/(N-1)，
-      最后 1 张露出完整牌宽 W_card，彻底防止多牌扩容后切偏点数与花色。
-    """
-    if hand_bgr is None or hand_bgr.size == 0:
-        return []
+    """按指定白底饱和度/亮度阈值执行单轮手牌分割。"""
     rh, rw = hand_bgr.shape[:2]
-    hsv = cv2.cvtColor(hand_bgr, cv2.COLOR_BGR2HSV)
-    white_mask = ((hsv[:, :, 1] < 58) & (hsv[:, :, 2] >= 200)).astype(np.uint8) * 255
+    white_mask = ((hsv[:, :, 1] < s_max) & (hsv[:, :, 2] >= v_min)).astype(np.uint8) * 255
 
     # 闭运算填平牌面内部花色与黑字空洞
     k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 17))
@@ -834,6 +842,59 @@ def _segment_white_cards(
         rects.append((sx0, sy0, sx1, sy1))
     rects.sort(key=lambda r: r[0])
     return rects
+
+
+def _segment_white_cards(
+    hand_bgr: np.ndarray,
+    *,
+    expected_count: int | None = None,
+) -> list[tuple[int, int, int, int]]:
+    """在手牌区 ROI 中基于白底低饱和度特征分割出任意张数（1~24 张）竖牌的局部矩形。
+
+    支持两段式自适应亮度/色温兜底：
+    - 第 1 档使用高精度默认阈值（S<58, V>=200），对标准画面零退化；
+    - 若因低亮度、HDR、夜间护眼暖屏或强化牌导致识别张数不足，自动依据画面亮部高分位下调 V 阈值、
+      放宽 S 阈值重试，彻底解决普通玩家环境下“一直显示手牌不完整”的问题。
+    """
+    if hand_bgr is None or hand_bgr.size == 0:
+        return []
+    hsv = cv2.cvtColor(hand_bgr, cv2.COLOR_BGR2HSV)
+    primary = _segment_white_cards_pass(hand_bgr, hsv, expected_count=expected_count, s_max=58, v_min=200)
+
+    # 判断第 1 档是否已经完整覆盖预期手牌数
+    need_fallback = (
+        (expected_count is not None and expected_count >= 1 and len(primary) < expected_count)
+        or (expected_count is None and len(primary) < 5)
+    )
+    if not need_fallback:
+        return primary
+
+    p92_v = float(np.percentile(hsv[:, :, 2], 92))
+    # 画面整体很暗（例如过场黑屏）时不强行放大噪声
+    if p92_v < 115.0:
+        return primary
+
+    candidates: list[list[tuple[int, int, int, int]]] = [primary]
+    for s_lim, v_lim in (
+        (88, max(145, min(192, int(round(p92_v - 34))))),
+        (115, max(122, min(176, int(round(p92_v - 50))))),
+    ):
+        alt = _segment_white_cards_pass(hand_bgr, hsv, expected_count=expected_count, s_max=s_lim, v_min=v_lim)
+        if alt:
+            candidates.append(alt)
+            if expected_count is not None and len(alt) == expected_count:
+                return alt
+
+    def _score(rects: list[tuple[int, int, int, int]]) -> tuple[int, int]:
+        n = len(rects)
+        if expected_count is not None and expected_count > 0:
+            # 精确命中 expected_count 最高分；其次接近且不超切，再次看张数
+            exact = 1 if n == expected_count else 0
+            dist = -abs(n - expected_count)
+            return (exact, dist)
+        return (0, n)
+
+    return max(candidates, key=_score)
 
 
 def parse_hand_count(image: np.ndarray, ocr: OcrEngine | None) -> int | None:

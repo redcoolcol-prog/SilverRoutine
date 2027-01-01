@@ -1622,3 +1622,58 @@ def test_subpage_generalized_start_simplified_guard_and_failure_attribution(monk
     assert classify_error("检测到补充精力/购买提示，已硬拦截并安全停止", task_id="pipeline_hilbert").code == "SR-5005"
     assert classify_error("希尔伯特旅馆：补充精力硬拦截", task_id="daily").code == "SR-5005"
     assert classify_error("检测到补充精力/购买提示", task_id="pipeline_stamina").code == "SR-4002"
+
+
+def test_floor1_farm_settle_confirm_popup_clicks_confirm_and_full_run_clicks_cancel():
+    """实机反馈回归：仅刷第 1 关点「退出战斗」后弹出「客房寻珍 · 当前进度可获得以上奖励，是否结算?」必须点确认继续结算。"""
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+
+    settle_items = [
+        ("客房寻珍", _box(320, 220), 0.99),
+        ("当前进度可获得以上奖励，是否结算?", _box(960, 620), 0.99),
+        ("取消", _box(740, 845), 0.99),
+        ("确认", _box(1180, 845), 0.99),
+    ]
+    ocr.entries = settle_items
+    # 即使在 fast_in_run=True 局内剪枝模式下也必须稳定识别为 settle_confirm
+    st = detect_hilbert_page(img, ocr, fast_in_run=True)
+    assert st.page == "settle_confirm"
+
+    # 1) floor1_farm 速刷模式：自动点击右侧「确认」(1180, 845)，绝不点「取消」(740, 845)
+    backend_f1 = DryRunInput()
+    steps_f1 = [
+        (img, [("暂停中", _box(120, 64), 0.99), ("退出战斗", _box(190, 960), 0.99)]),
+        (img, settle_items),
+        (img, [("住宿中止", _box(960, 80), 0.99), ("重新挑战", _box(1150, 988), 0.99), ("退出", _box(760, 988), 0.99)]),
+    ]
+    ctx_f1 = BotContext(
+        _SequenceSource(steps_f1, ocr),
+        ocr=ocr,
+        input_backend=backend_f1,
+        dry_run=True,
+        **_fast_time_kwargs(),
+    )
+    run_hilbert(ctx_f1, HilbertConfig(start_mode="in_game", play_mode="floor1_farm", max_rounds=1), max_loops=6)
+    clicks_f1 = [(a["x"], a["y"]) for a in backend_f1.actions if a["kind"] == "click"]
+    assert (190, 960) in clicks_f1
+    assert (1180, 845) in clicks_f1
+    assert (740, 845) not in clicks_f1
+
+    # 2) full_run 非主动退本状态下意外看到「是否结算?」弹窗：安全点击左侧「取消」(740, 845)
+    backend_full = DryRunInput()
+    steps_full = [
+        (img, settle_items),
+        (img, [("补充精力", _box(960, 480), 0.99)]),
+    ]
+    ctx_full = BotContext(
+        _SequenceSource(steps_full, ocr),
+        ocr=ocr,
+        input_backend=backend_full,
+        dry_run=True,
+        **_fast_time_kwargs(),
+    )
+    run_hilbert(ctx_full, HilbertConfig(start_mode="in_game", play_mode="full_run", max_rounds=1), max_loops=4)
+    clicks_full = [(a["x"], a["y"]) for a in backend_full.actions if a["kind"] == "click"]
+    assert (740, 845) in clicks_full
+    assert (1180, 845) not in clicks_full

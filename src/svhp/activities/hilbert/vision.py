@@ -27,6 +27,7 @@ HilbertPage = Literal[
     "obtained",
     "item_detail",
     "incentive_popup",
+    "settle_confirm",
     "result_summary",
     "pause_menu",
     "recommend_popup",
@@ -231,9 +232,10 @@ class HilbertLayout:
     roi_gold_door_scan: NormBox = (0.12, 0.22, 0.88, 0.66)       # 远距纯视觉金光门洞检测区
     roi_incentive_buttons: NormBox = (0.22, 0.64, 0.78, 0.76)    # 住宿激励底部：放弃 / 单倍领取 / 双倍领取
 
-    # ---------- 暂停菜单 & 总战报结算页 ----------
+    # ---------- 暂停菜单 & 结算确认弹窗 & 总战报结算页 ----------
     roi_pause_buttons: NormBox = (0.02, 0.70, 0.22, 0.96)        # 暂停左下：继续 / 保留进度 / 退出战斗
     roi_pause_unstuck: NormBox = (0.86, 0.87, 0.98, 0.96)        # 暂停右下：脱离卡死
+    roi_settle_buttons: NormBox = (0.20, 0.62, 0.80, 0.92)       # 客房寻珍「是否结算?」底部：取消 / 确认
     roi_result_buttons: NormBox = (0.30, 0.87, 0.70, 0.96)       # 退房离店 / 住宿中止底部：退出 / 重新挑战
 
 
@@ -1442,8 +1444,9 @@ def detect_hilbert_page(
     if image is None or image.size == 0:
         return PageStatus("unknown", "空图像")
 
-    # 0. 最高优先级硬红线：补充精力/充值/消费风险弹窗立刻拦截
-    if has_refill_risk(image, ocr, layout=layout):
+    # 0. 最高优先级硬红线：补充精力/充值/消费风险弹窗立刻拦截（复用 center_lines 供后续结算确认弹窗零额外开销检测）
+    center_lines = ocr.read(image, roi=layout.roi_center_popup)
+    if find_text(center_lines, _REFILL_BLOCK_WORDS, min_confidence=0.70) is not None:
         return PageStatus("refill_blocked", "检测到补充精力/购买风险弹窗，已触发硬拦截", ("refill_blocked",))
 
     # 1. 通用教程/引导弹窗（希尔伯特旅馆-xxx + 底部居中「确定」）
@@ -1462,6 +1465,12 @@ def detect_hilbert_page(
     inc_btns = ocr.read(image, roi=layout.roi_incentive_buttons)
     if find_text(inc_btns, ["单倍领取", "双倍领取"], min_confidence=0.70) is not None:
         return PageStatus("incentive_popup", "检测到住宿激励消耗精力弹窗", ("住宿激励",))
+
+    # 3.5 中途退出战斗后的「客房寻珍 · 当前进度可获得以上奖励，是否结算?」确认弹窗
+    if find_text(center_lines, ["是否结算", "当前进度可获得以上奖励", "当前进度可获得"], min_confidence=0.65) is not None:
+        settle_btns = ocr.read(image, roi=layout.roi_settle_buttons)
+        if find_text(settle_btns, ["确认"], min_confidence=0.68) is not None:
+            return PageStatus("settle_confirm", "检测到退本结算确认弹窗（是否结算）", ("是否结算", "确认"))
 
     # 4. 顶部居中强特征页（退房离店 / 住宿中止总战报）
     top_center = ocr.read(image, roi=layout.roi_top_center)

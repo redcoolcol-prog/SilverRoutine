@@ -22,6 +22,7 @@ BACKUP_META_NAME = "svhp_backup_meta.json"
 BACKUP_FORMAT_VERSION = 1
 _ALLOWED_EXTS = frozenset({".json", ".jsonl"})
 _LOG_EXTS = frozenset({".log", ".txt"})
+_SENSITIVE_EXCLUDES = frozenset({"notifier.json"})
 _MAX_SINGLE_FILE_BYTES = 32 * 1024 * 1024  # 单文件上限 32 MB，防异常超大文件撑爆备份
 
 
@@ -74,8 +75,13 @@ def _normalize_arc_rel(arc_name: str, *, allow_logs: bool = False) -> Path | Non
     return rel
 
 
-def collect_backup_files(data_dir: Path, *, include_logs: bool = False) -> list[tuple[Path, str]]:
-    """收集 data/ 目录下可备份的相对路径文件列表。"""
+def collect_backup_files(
+    data_dir: Path,
+    *,
+    include_logs: bool = False,
+    include_sensitive: bool = False,
+) -> list[tuple[Path, str]]:
+    """收集 data/ 目录下可备份的相对路径文件列表（默认排除 logs/ 与 notifier.json 等敏感密钥文件）。"""
     root = Path(data_dir)
     if not root.is_dir():
         return []
@@ -93,6 +99,8 @@ def collect_backup_files(data_dir: Path, *, include_logs: bool = False) -> list[
         if any(p.startswith(".restore_bak_") for p in parts):
             continue
         if not include_logs and parts[0].lower() == "logs":
+            continue
+        if not include_sensitive and rel.name.lower() in _SENSITIVE_EXCLUDES:
             continue
         arc_name = rel.as_posix()
         if _normalize_arc_rel(arc_name, allow_logs=include_logs) is None:
@@ -112,12 +120,13 @@ def export_data_backup(
     *,
     app_version: str = __version__,
     include_logs: bool = False,
+    include_sensitive: bool = False,
 ) -> BackupResult:
-    """将 data/ 配置与进度打包为标准 ZIP 备份文件，并附带脱敏元信息。"""
+    """将 data/ 配置与进度打包为标准 ZIP 备份文件，并附带脱敏元信息（默认不包含远程推送密钥）。"""
     root = Path(data_dir)
     out = Path(zip_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    items = collect_backup_files(root, include_logs=include_logs)
+    items = collect_backup_files(root, include_logs=include_logs, include_sensitive=include_sensitive)
 
     arc_names: list[str] = []
     total_bytes = 0

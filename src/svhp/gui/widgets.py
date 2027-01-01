@@ -448,6 +448,20 @@ def paint_feature_icon(
         p.setBrush(color)
         p.drawPath(star_path(cx, cy - 0.5 * u, 3.8 * u, 1.3 * u))
 
+    elif key == "gift":
+        # 每日送礼：缎带礼盒与顶部蝴蝶结
+        p.setPen(pen)
+        p.setBrush(fill_soft)
+        p.drawRoundedRect(QRectF(cx - 7.4 * u, cy - 3.0 * u, 14.8 * u, 3.8 * u), 1.4 * u, 1.4 * u)
+        p.drawRoundedRect(QRectF(cx - 6.4 * u, cy + 0.8 * u, 12.8 * u, 7.2 * u), 1.4 * u, 1.4 * u)
+        p.setBrush(_NOBRUSH)
+        p.drawLine(pt(0, -3.0), pt(0, 8.0))
+        bow = QPainterPath()
+        bow.moveTo(pt(0, -3.0))
+        bow.cubicTo(pt(-4.8, -8.6), pt(-6.4, -3.6), pt(0, -3.0))
+        bow.cubicTo(pt(6.4, -3.6), pt(4.8, -8.6), pt(0, -3.0))
+        p.drawPath(bow)
+
     elif key == "todo":
         # 待办事项：卷纸清单与勾选对勾
         p.setPen(pen)

@@ -6,7 +6,7 @@ import json
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from svhp.config import DAILY_PROGRESS_PATH
@@ -14,8 +14,26 @@ from svhp.config import DAILY_PROGRESS_PATH
 log = logging.getLogger("svhp")
 
 
-def _today_str() -> str:
-    return date.today().isoformat()
+def logical_date_str(now: datetime | None = None, *, reset_hour: int = 0) -> str:
+    """按指定跨日刷新时刻返回逻辑日期字符串（YYYY-MM-DD）。
+
+    默认 reset_hour=0 等价于自然日，确保历史调用与单测 100% 向后兼容；
+    传入 reset_hour=4 时，凌晨 00:00~03:59 归属前一日。
+    """
+    dt = now if now is not None else datetime.now()
+    try:
+        rh = max(0, min(23, int(reset_hour)))
+    except (TypeError, ValueError):
+        rh = 0
+    if rh > 0 and dt.hour < rh:
+        return (dt - timedelta(days=1)).date().isoformat()
+    return dt.date().isoformat()
+
+
+def _today_str(*, reset_hour: int = 0) -> str:
+    if int(reset_hour or 0) <= 0:
+        return date.today().isoformat()
+    return logical_date_str(reset_hour=reset_hour)
 
 
 @dataclass
@@ -26,9 +44,14 @@ class DailyProgress:
     updated_at: str = ""
 
 
-def load_daily_progress(path: Path = DAILY_PROGRESS_PATH, *, today: str | None = None) -> DailyProgress:
+def load_daily_progress(
+    path: Path = DAILY_PROGRESS_PATH,
+    *,
+    today: str | None = None,
+    reset_hour: int = 0,
+) -> DailyProgress:
     """读取当天日常进度；跨日或文件损坏时自动返回空进度。"""
-    cur_date = today or _today_str()
+    cur_date = today or _today_str(reset_hour=reset_hour)
     try:
         if not path.exists():
             return DailyProgress(date=cur_date)
@@ -71,8 +94,9 @@ def record_step_progress(
     path: Path = DAILY_PROGRESS_PATH,
     *,
     today: str | None = None,
+    reset_hour: int = 0,
 ) -> DailyProgress:
-    prog = load_daily_progress(path, today=today)
+    prog = load_daily_progress(path, today=today, reset_hour=reset_hour)
     if status in ("done", "failed"):
         prog.steps[str(step_id)] = status
         if status == "failed":
@@ -84,8 +108,13 @@ def record_step_progress(
     return prog
 
 
-def reset_daily_progress(path: Path = DAILY_PROGRESS_PATH, *, today: str | None = None) -> None:
-    save_daily_progress(DailyProgress(date=today or _today_str()), path)
+def reset_daily_progress(
+    path: Path = DAILY_PROGRESS_PATH,
+    *,
+    today: str | None = None,
+    reset_hour: int = 0,
+) -> None:
+    save_daily_progress(DailyProgress(date=today or _today_str(reset_hour=reset_hour)), path)
 
 
 def filter_remaining_steps(step_ids: Sequence[str], progress: DailyProgress) -> list[str]:

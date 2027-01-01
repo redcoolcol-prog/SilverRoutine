@@ -37,7 +37,7 @@ def test_gui_prefs_persistence_and_fallback():
     with tempfile.TemporaryDirectory() as td:
         prefs = Path(td) / "launcher_prefs.json"
         valid = [s.id for s in DAILY_STEPS]
-        assert valid == ["stamina", "estate", "battle_pass", "todo"]
+        assert valid == ["stamina", "estate", "battle_pass", "gift", "todo"]
         # 缺失文件回退全选、不自动关游戏
         loaded0 = load_launcher_prefs(valid, prefs)
         assert loaded0.selected_steps == valid
@@ -87,9 +87,9 @@ def test_gui_window_constructs_offscreen():
             assert win._simplified_combat_checked is False
             assert win.selected_stamina_target() == "实战锻炼"
             assert not win.resume_bar.isVisible()
-            assert len(win.step_cards) == 4
-            # 待办事项已排在最后 04 号位，确保清体力与领地产后再统一收满活跃度
-            assert win.step_cards["todo"].index == 4
+            assert len(win.step_cards) == 5
+            # 待办事项已排在最后 05 号位，确保清体力、领地产与送礼后再统一收满活跃度
+            assert win.step_cards["todo"].index == 5
             assert win.selected_step_ids()[-1] == "todo"
 
             # 模拟当天中断失败 -> 显示断点续跑提示条

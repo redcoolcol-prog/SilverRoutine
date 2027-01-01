@@ -355,3 +355,59 @@ def test_enter_game_world_never_clicks_monthly_card_with_payment_risk():
     ]
     stage, hit = inspect_monthly_card_popup(risk_lines)
     assert stage == "risk" and hit is not None
+
+
+def test_enter_game_world_extends_timeout_during_in_game_update():
+    """游戏内资源校验/下载解压更新超过基础 120s 时应自动延长等待，更新完成后正常进入大世界。"""
+    s_fn, c_fn = _fast_clock()
+
+    class _UpdatingOcr:
+        def read(self, image, *, roi=None):
+            now = c_fn()
+            # 前 130 秒模拟「资源下载并解压中」，130~250 秒模拟「正在编译着色器」
+            if now < 130.0:
+                if roi == ROI_TITLE_BOTTOM:
+                    return [
+                        OcrBox("资源下载并解压中...", 0.99, ((860, 880), (1060, 880), (1060, 910), (860, 910))),
+                        OcrBox("24.16%", 0.99, ((920, 915), (1000, 915), (1000, 940), (920, 940))),
+                    ]
+                return []
+            if now < 250.0:
+                if roi == ROI_TITLE_BOTTOM:
+                    return [
+                        OcrBox("正在编译着色器,请耐心等待", 0.99, ((820, 880), (1100, 880), (1100, 910), (820, 910))),
+                        OcrBox("49.92%", 0.99, ((920, 915), (1000, 915), (1000, 940), (920, 940))),
+                    ]
+                return []
+            # 250 秒后进入大世界 HUD
+            if roi == ROI_HUD_KEYS:
+                return [
+                    OcrBox("跳跃", 1.0, ((1770, 898), (1822, 898), (1822, 922), (1770, 922))),
+                    OcrBox("功能轮盘", 1.0, ((1740, 1024), (1816, 1024), (1816, 1048), (1740, 1048))),
+                ]
+            return []
+
+    inp = DryRunInput()
+    ctx = BotContext(_FakeSource(), ocr=_UpdatingOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    # 若没有更新自动延时，60s 就会抛出 TaskTimeoutError；有延时后可平稳等到 250s 进入大世界
+    assert enter_game_world(ctx, timeout_s=60.0, max_update_wait_s=600.0) == "hud"
+    assert c_fn() >= 250.0
+    assert inp.actions == []
+
+
+def test_enter_game_world_respects_max_update_wait_hard_cap():
+    """即使一直停在更新页，超过 max_update_wait_s 硬上限也必须超时退出，绝不死循环。"""
+    from svhp.engine import TaskTimeoutError
+
+    s_fn, c_fn = _fast_clock()
+
+    class _ForeverUpdatingOcr:
+        def read(self, image, *, roi=None):
+            if roi == ROI_TITLE_BOTTOM:
+                return [OcrBox("正在检查资源完整性 32.11%", 0.99, ((860, 880), (1060, 880), (1060, 910), (860, 910)))]
+            return []
+
+    ctx = BotContext(_FakeSource(), ocr=_ForeverUpdatingOcr(), input_backend=DryRunInput(), dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    with pytest.raises(TaskTimeoutError):
+        enter_game_world(ctx, timeout_s=20.0, max_update_wait_s=90.0)
+    assert c_fn() >= 90.0

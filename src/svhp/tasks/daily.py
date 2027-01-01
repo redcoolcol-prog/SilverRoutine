@@ -23,6 +23,8 @@ from svhp.progress import filter_remaining_steps, load_daily_progress, record_st
 from svhp.vision import OcrEngine
 from svhp.tasks.battle_pass import is_battle_pass_ready, run_battle_pass
 from svhp.tasks.estate import inspect_estate_page, run_estate
+from svhp.tasks.gift import is_companion_page, run_gift
+from svhp.tasks.gift_data import GiftConfig
 from svhp.tasks.nav import (
     back_to_hud,
     click_menu_entry,
@@ -71,6 +73,7 @@ DAILY_STEPS: tuple[DailyStep, ...] = (
     DailyStep("stamina", "历练清体力", "待办事项", None, _is_todo_or_lilian, run_stamina),
     DailyStep("estate", "城市地产收益", "地产", None, _is_ready(inspect_estate_page), run_estate),
     DailyStep("battle_pass", "侦探行令检查", "侦探行令", None, is_battle_pass_ready, run_battle_pass),
+    DailyStep("gift", "每日送礼", "同谋", None, is_companion_page, run_gift),
     DailyStep("todo", "待办事项", "待办事项", None, _is_ready(inspect_todo_page), run_todo),
 )
 _STEP_MAP: dict[str, DailyStep] = {s.id: s for s in DAILY_STEPS}
@@ -120,22 +123,25 @@ def run_daily_steps(
     step_ids: Sequence[str] | None = None,
     *,
     on_step: StepCallback | None = None,
+    on_world_ready: Callable[[str], None] | None = None,
     auto_enter_world: bool = False,
     stamina_target: str = DEFAULT_STAMINA_TARGET,
     stamina_queue: Sequence[StaminaPlanItem] | None = None,
     combat_config: CombatConfig | None = None,
+    gift_config: GiftConfig | None = None,
     progress_path: Path | None = None,
     ledger_path: Path | None = None,
     resume: bool = False,
     ensure_simplified_setup: bool = False,
     on_simplified_checked: Callable[[], None] | None = None,
     retry_failed_step: bool = False,
+    daily_reset_hour: int = 0,
 ) -> str:
     """执行选定的日常步骤列表（同时供 CLI 与 GUI 复用；on_step 用于界面进度联动）。"""
     steps = _resolve_steps(step_ids)
     notify: StepCallback = on_step or (lambda *_: None)
     if resume and progress_path is not None:
-        prog = load_daily_progress(progress_path)
+        prog = load_daily_progress(progress_path, reset_hour=daily_reset_hour)
         for s in steps:
             if prog.steps.get(s.id) == "done":
                 notify(s.id, "done", "今日已完成（断点跳过）")
@@ -159,6 +165,11 @@ def run_daily_steps(
             start = detect_page(frame.image, ctx.ocr)
     if start.page not in ("hud", "menu"):
         raise RuntimeError(f"请先停在大世界主界面或 Esc 菜单页再启动日常一条龙（当前：{start.reason}）")
+    if not ctx.dry_run and callable(on_world_ready):
+        try:
+            on_world_ready(start.reason)
+        except Exception:  # noqa: BLE001
+            pass
 
     if ctx.dry_run:
         names = " -> ".join(s.name for s in steps)
@@ -259,6 +270,8 @@ def run_daily_steps(
                     if plan_queue
                     else run_stamina_target(ctx, stamina_target, combat_config=combat_config)
                 )
+            elif s.id == "gift":
+                step_msg = run_gift(ctx, gift_config=gift_config)
             else:
                 step_msg = s.runner(ctx)
             back_to_hud(ctx, max_esc=5)
@@ -299,7 +312,7 @@ def run_daily_steps(
         except BaseException as exc:
             notify(s.id, "failed", str(exc))
             if progress_path is not None and not ctx.dry_run:
-                record_step_progress(s.id, "failed", progress_path)
+                record_step_progress(s.id, "failed", progress_path, reset_hour=daily_reset_hour)
             if not ctx.dry_run:
                 stats = ctx.ocr.cache_stats() if hasattr(ctx.ocr, "cache_stats") else None
                 snap = save_failure_snapshot("daily", exc, ctx.last_frame, step_id=s.id, ocr_stats=stats)
@@ -307,7 +320,7 @@ def run_daily_steps(
                     log.info("已保存脱敏诊断快照：%s", snap)
             raise
         if progress_path is not None and not ctx.dry_run:
-            record_step_progress(s.id, "done", progress_path)
+            record_step_progress(s.id, "done", progress_path, reset_hour=daily_reset_hour)
         if ledger_path is not None and not ctx.dry_run:
             entry = record_ledger_entry(
                 s.id,

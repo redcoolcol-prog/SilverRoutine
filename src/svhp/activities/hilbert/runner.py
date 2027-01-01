@@ -1412,6 +1412,28 @@ def run_hilbert(
                     ctx.press("ESC", cooldown_s=0.45 if not ctx.dry_run else 0.0)
             continue
 
+        if page == "settle_confirm":
+            settle_btns = ctx.read_ocr(frame, roi=layout.roi_settle_buttons)
+            if want_abort_run or cfg.play_mode == "floor1_farm":
+                confirm_btn = find_text(settle_btns, ["确认"], min_confidence=0.68)
+                log.info("希尔伯特旅馆：检测到「是否结算」确认弹窗，点击「确认」完成退本结算")
+                if confirm_btn is not None:
+                    ctx.click_match(confirm_btn, frame, cooldown_s=0.9 if not ctx.dry_run else 0.0)
+                else:
+                    # 仅在右半侧确认按钮区域安全兜底，绝不误点左侧取消
+                    _click_ref(ctx, 1180, 845, cooldown_s=0.9 if not ctx.dry_run else 0.0)
+                if ctx.dry_run:
+                    stats.stop_reason = "演练确认结算"
+                    break
+            else:
+                cancel_btn = find_text(settle_btns, ["取消"], min_confidence=0.68)
+                log.info("希尔伯特旅馆：非主动退本状态下检测到结算确认弹窗，点击「取消」返回")
+                if cancel_btn is not None:
+                    ctx.click_match(cancel_btn, frame, cooldown_s=0.5 if not ctx.dry_run else 0.0)
+                else:
+                    ctx.press("ESC", cooldown_s=0.5 if not ctx.dry_run else 0.0)
+            continue
+
         if page == "result_summary":
             in_run = False
             act = _handle_result_summary(ctx, frame, cfg, layout, stats, already_counted=round_counted)

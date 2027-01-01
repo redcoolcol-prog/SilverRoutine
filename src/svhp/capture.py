@@ -19,6 +19,7 @@ from typing import Protocol
 import cv2
 import numpy as np
 
+from svhp.config import DATA_DIR
 from svhp.coords import CanvasTransform, crop_to_client
 from svhp.window import (
     WindowInfo,
@@ -433,21 +434,95 @@ class WgcWindowSource:
                 pass
 
 
+_WGC_INFLIGHT_FILE = ".wgc_probe_inflight"
+_WGC_DISABLED_FILE = ".wgc_auto_disabled"
+
+
+def consume_wgc_crash_sentinel(data_dir: Path | None = None) -> bool:
+    """检查并消费上次未正常完成的 WGC 启动哨兵；若命中则自动标记禁用 WGC 以防循环闪退。"""
+    root = Path(data_dir) if data_dir is not None else DATA_DIR
+    inflight = root / _WGC_INFLIGHT_FILE
+    disabled = root / _WGC_DISABLED_FILE
+    if not inflight.exists():
+        return False
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        disabled.write_text(
+            f"auto_disabled_at={time.strftime('%Y-%m-%d %H:%M:%S')}\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    try:
+        inflight.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return True
+
+
+def is_wgc_auto_disabled(data_dir: Path | None = None) -> bool:
+    """判断本机是否因历史 WGC 原生闪退被自动切换为 mss 兼容捕获模式。"""
+    root = Path(data_dir) if data_dir is not None else DATA_DIR
+    consume_wgc_crash_sentinel(root)
+    return (root / _WGC_DISABLED_FILE).exists()
+
+
+def reset_wgc_crash_guard(data_dir: Path | None = None) -> None:
+    """清除 WGC 自动禁用标记（用户手动切回自动 WGC 模式时调用）。"""
+    root = Path(data_dir) if data_dir is not None else DATA_DIR
+    for name in (_WGC_INFLIGHT_FILE, _WGC_DISABLED_FILE):
+        try:
+            (root / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def open_window_source(
     hwnd: int,
     *,
     prefer: str = "wgc",
     fallback_mss: bool = True,
+    guard_dir: Path | None = None,
 ) -> FrameSource:
-    """按偏好打开窗口捕获源（默认优先 WGC；若 WGC 后端初始化失败则自动回退 mss 前台捕获）。"""
+    """按偏好打开窗口捕获源（默认优先 WGC；若 WGC 初始化失败或曾发生原生闪退，自动回退 mss 前台捕获）。"""
     if prefer == "mss":
         return MssClientSource(hwnd)
     if prefer == "wgc":
+        root = Path(guard_dir) if guard_dir is not None else DATA_DIR
+        if fallback_mss and is_wgc_auto_disabled(root):
+            log.warning(
+                "检测到上次 WGC 原生捕获曾发生异常退出，已自动降级为兼容模式（mss 前台抓图）防闪退；"
+                "可在「设置 → 画面捕获模式」中手动重新启用自动 WGC。"
+            )
+            return MssClientSource(hwnd)
+
+        inflight = root / _WGC_INFLIGHT_FILE
         try:
-            return WgcWindowSource(hwnd)
+            root.mkdir(parents=True, exist_ok=True)
+            inflight.write_text(f"pid={sys.version_info[:2]} ts={time.time():.3f}\n", encoding="utf-8")
+        except OSError:
+            inflight = None  # type: ignore[assignment]
+
+        try:
+            src = WgcWindowSource(hwnd)
+            # 确认至少能安全拿到首帧（原生 Rust 驱动崩溃常发生在首帧到达瞬间），成功后再撤除哨兵
+            if not src._event.wait(timeout=min(2.5, src.first_frame_timeout_s)):
+                src.close()
+                raise WgcInitError("WGC 启动后等待首帧超时")
+            if src._closed:
+                src.close()
+                raise WgcInitError("WGC 捕获会话在首帧阶段即关闭")
+            return src
         except WgcInitError as exc:
             if not fallback_mss:
                 raise
             log.warning("WGC 捕获不可用（%s），自动回退到 mss 前台捕获", exc)
             return MssClientSource(hwnd)
+        finally:
+            # 只要进程未在原生层闪退（无论成功、降级或抛出常规 CaptureError），均立即清除哨兵
+            if inflight is not None:
+                try:
+                    inflight.unlink(missing_ok=True)
+                except OSError:
+                    pass
     raise ValueError(f"未知捕获源类型: {prefer}")

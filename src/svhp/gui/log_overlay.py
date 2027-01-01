@@ -61,10 +61,14 @@ def apply_exclude_from_capture(hwnd: int) -> bool:
     if os.name != "nt" or not hwnd:
         return False
     import ctypes
+    from ctypes import wintypes
 
     try:
         user32 = ctypes.windll.user32
-        return bool(user32.SetWindowDisplayAffinity(int(hwnd), WDA_EXCLUDEFROMCAPTURE))
+        fn = user32.SetWindowDisplayAffinity
+        fn.argtypes = [wintypes.HWND, wintypes.DWORD]
+        fn.restype = wintypes.BOOL
+        return bool(fn(wintypes.HWND(int(hwnd)), wintypes.DWORD(WDA_EXCLUDEFROMCAPTURE)))
     except Exception:
         return False
 
@@ -242,8 +246,11 @@ class FloatingLogOverlay(QWidget):
             self.hide()
             return
         if not self._is_offscreen:
-            self._sync_to_game_window()
-            self._dock_timer.start()
+            try:
+                self._sync_to_game_window()
+                self._dock_timer.start()
+            except Exception:  # noqa: BLE001 - 悬浮窗异常绝不能拖垮主程序
+                self.hide()
         self.update()
 
     def end_session(self, ok: bool, summary: str = "") -> None:

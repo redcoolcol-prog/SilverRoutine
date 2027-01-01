@@ -360,7 +360,7 @@ def test_run_pipeline_standard_daily_resume_progress(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(pl, "_safe_return_to_hud", lambda ctx, max_esc=8: None)
     ran: list[str] = []
-    for sid in ("stamina", "estate", "battle_pass", "todo"):
+    for sid in ("stamina", "estate", "battle_pass", "gift", "todo"):
         orig = pl._DAILY_STEP_MAP[sid]
         monkeypatch.setitem(
             pl._DAILY_STEP_MAP,
@@ -374,6 +374,7 @@ def test_run_pipeline_standard_daily_resume_progress(tmp_path: Path, monkeypatch
                 runner=lambda _ctx, s=sid: (ran.append(s), f"{s}_ok")[1],
             ),
         )
+    monkeypatch.setattr(pl, "run_gift", lambda _ctx, gift_config=None: (ran.append("gift"), "gift_ok")[1])
     prog_p = tmp_path / "daily_progress.json"
     record_step_progress("stamina", "done", prog_p)
     record_step_progress("estate", "done", prog_p)
@@ -387,9 +388,9 @@ def test_run_pipeline_standard_daily_resume_progress(tmp_path: Path, monkeypatch
         resume=True,
         combat_config=CombatConfig(auto_night_time=False),
     )
-    assert ran == ["battle_pass", "todo"]
+    assert ran == ["battle_pass", "gift", "todo"]
     prog = load_daily_progress(prog_p)
-    assert prog.steps["battle_pass"] == "done" and prog.steps["todo"] == "done"
+    assert prog.steps["battle_pass"] == "done" and prog.steps["gift"] == "done" and prog.steps["todo"] == "done"
 
 
 # ---------- 3. GUI 自由组合编排器与主窗口完整集成 ----------
@@ -415,7 +416,7 @@ def test_gui_pipeline_panel_and_launcher_integration(tmp_path: Path):
 
         panel = win.pipeline_panel
         assert panel.active_profile().id == "default_daily"
-        assert [it.task_id for it in panel.current_items()] == ["stamina", "estate", "battle_pass", "todo"]
+        assert [it.task_id for it in panel.current_items()] == ["stamina", "estate", "battle_pass", "gift", "todo"]
 
         # 1) 新建自定义方案并从任务库自由组合多个小任务（含重复同类任务与独立参数覆盖）
         prof = panel.create_profile("我的自由连刷", items=())

@@ -82,20 +82,28 @@ def cycle_overlay_mode(current: str) -> str:
 
 
 def apply_win32_clickthrough(hwnd: int, *, enabled: bool) -> bool:
-    """为浮窗切换 Win32 鼠标穿透 + 不抢焦点 + 置顶扩展样式。"""
+    """为浮窗切换 Win32 鼠标穿透 + 不抢焦点 + 置顶扩展样式（64 位安全 ctypes 声明）。"""
     if os.name != "nt" or not hwnd:
         return False
     import ctypes
+    from ctypes import wintypes
 
     try:
         user32 = ctypes.windll.user32
-        style = user32.GetWindowLongW(int(hwnd), GWL_EXSTYLE)
+        get_long = user32.GetWindowLongW
+        get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_long.restype = ctypes.c_long
+        set_long = user32.SetWindowLongW
+        set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        set_long.restype = ctypes.c_long
+        h = wintypes.HWND(int(hwnd))
+        style = int(get_long(h, GWL_EXSTYLE))
         base = style | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST
         if enabled:
             new_style = base | WS_EX_TRANSPARENT
         else:
             new_style = base & ~WS_EX_TRANSPARENT
-        user32.SetWindowLongW(int(hwnd), GWL_EXSTYLE, new_style)
+        set_long(h, GWL_EXSTYLE, ctypes.c_long(new_style))
         return True
     except Exception:
         return False

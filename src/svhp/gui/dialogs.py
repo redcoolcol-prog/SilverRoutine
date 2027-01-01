@@ -11,7 +11,9 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -1073,3 +1075,140 @@ class UpdateDownloadDialog(QDialog):
         if self._running:
             self._cancel_event.set()
         super().closeEvent(event)
+
+
+class WeeklyScheduleDialog(QDialog):
+    """周一~周日历练排班预设映射配置弹窗（与主界面液银古铜 / 液态玻璃主题统一）。"""
+
+    def __init__(
+        self,
+        *,
+        preset_names: Sequence[str],
+        weekly_map: dict[str, str],
+        reset_hour: int = 4,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        from svhp.tasks.stamina_data import (
+            WEEKDAY_CODES,
+            WEEKDAY_LABELS_ZH,
+            normalize_daily_reset_hour,
+            normalize_weekly_preset_map,
+            resolve_logical_weekday,
+        )
+
+        self._preset_names = [str(n).strip() for n in preset_names if str(n).strip()]
+        self._initial_map = normalize_weekly_preset_map(weekly_map)
+        self._reset_hour = normalize_daily_reset_hour(reset_hour)
+        self._today_code = resolve_logical_weekday(reset_hour=self._reset_hour)
+
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setModal(True)
+        self.setWindowTitle("SilverRoutine · 周历自动排班映射")
+        app_icon = load_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+        self.setStyleSheet(T.stylesheet())
+        self.setWindowOpacity(0.96 if T.is_liquid_glass() else 1.0)
+        self.setFixedWidth(520)
+
+        root_lay = QVBoxLayout(self)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        bg = Backdrop()
+        root_lay.addWidget(bg)
+        outer = QVBoxLayout(bg)
+        outer.setContentsMargins(1, 1, 1, 1)
+        outer.setSpacing(0)
+
+        title_bar = TitleBar("SILVER ROUTINE  ·  WEEKLY  SCHEDULE")
+        title_bar.btn_min.hide()
+        title_bar.btn_close.clicked.connect(self.reject)
+        outer.addWidget(title_bar)
+
+        vl = QVBoxLayout()
+        vl.setContentsMargins(20, 14, 20, 16)
+        vl.setSpacing(12)
+        outer.addLayout(vl)
+
+        card = OrnateCard(notch=False, alpha=182, variant="gold")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(18, 14, 18, 14)
+        cl.setSpacing(10)
+
+        cl.addWidget(_label("周一～周日自动排班对应表", "serif", 11.4, T.GOLD_HI, bold=True))
+        today_zh = WEEKDAY_LABELS_ZH.get(self._today_code, self._today_code)
+        tip = _label(
+            f"按每天 {self._reset_hour:02d}:00 刷新计算，今天归属「{today_zh}」。"
+            "未指定预设的星期会沿用当前手动排班；如果对应预设之后被删除，也会自动回到手动排班。",
+            "sans",
+            8.6,
+            T.SILVER,
+        )
+        tip.setWordWrap(True)
+        cl.addWidget(tip)
+
+        if not self._preset_names:
+            empty_tip = _label(
+                "提示：您尚未保存任何命名排班预设，可先在排班区点击「存为预设」后再来绑定周历。",
+                "sans",
+                8.6,
+                T.AMBER,
+            )
+            empty_tip.setWordWrap(True)
+            cl.addWidget(empty_tip)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(8)
+        self.day_combos: dict[str, QComboBox] = {}
+        for row_idx, code in enumerate(WEEKDAY_CODES):
+            zh = WEEKDAY_LABELS_ZH[code]
+            is_today = code == self._today_code
+            day_lbl = _label(
+                f"{zh}（今日）" if is_today else zh,
+                "sans",
+                9.2,
+                T.GOLD_HI if is_today else T.IVORY,
+                bold=is_today,
+            )
+            combo = QComboBox()
+            combo.addItem("跟随当前手动排班（不自动切换）", "")
+            for pname in self._preset_names:
+                combo.addItem(pname, pname)
+            saved_val = self._initial_map.get(code, "")
+            if saved_val:
+                idx = combo.findData(saved_val)
+                if idx < 0:
+                    combo.addItem(f"{saved_val}（预设已缺失）", saved_val)
+                    idx = combo.count() - 1
+                combo.setCurrentIndex(idx)
+            self.day_combos[code] = combo
+            grid.addWidget(day_lbl, row_idx, 0)
+            grid.addWidget(combo, row_idx, 1)
+        grid.setColumnStretch(1, 1)
+        cl.addLayout(grid)
+        vl.addWidget(card)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        self.btn_clear_all = GoldButton("全部清空", compact=True)
+        self.btn_clear_all.setMinimumWidth(92)
+        self.btn_clear_all.clicked.connect(self._clear_all)
+        self.btn_cancel = GoldButton("取 消", compact=True)
+        self.btn_cancel.setMinimumWidth(84)
+        self.btn_cancel.clicked.connect(self.reject)
+        self.btn_save = GoldButton("保存设置", primary=True, compact=True)
+        self.btn_save.setMinimumWidth(120)
+        self.btn_save.clicked.connect(self.accept)
+        btn_row.addWidget(self.btn_clear_all)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.btn_cancel)
+        btn_row.addWidget(self.btn_save)
+        vl.addLayout(btn_row)
+
+    def _clear_all(self) -> None:
+        for combo in self.day_combos.values():
+            combo.setCurrentIndex(0)
+
+    def result_map(self) -> dict[str, str]:
+        return {code: str(combo.currentData() or "") for code, combo in self.day_combos.items()}

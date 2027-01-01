@@ -17,12 +17,29 @@ from svhp.activities import discover_activities
 
 discover_activities()
 from svhp.capture import CaptureError, FrameSource, ImageFileSource, open_window_source
-from svhp.config import DAILY_LEDGER_PATH, DAILY_PROGRESS_PATH, REF_HEIGHT, REF_WIDTH, SAMPLES_DIR
+from svhp.config import (
+    DAILY_LEDGER_PATH,
+    DAILY_PROGRESS_PATH,
+    DATA_DIR,
+    LAUNCHER_PREFS_PATH,
+    PIPELINES_PATH,
+    REF_HEIGHT,
+    REF_WIDTH,
+    SAMPLES_DIR,
+)
 from svhp.diagnostics import detect_display_scale_percent, run_samples_check, save_failure_snapshot
 from svhp.engine import BotContext, StopRequested, TaskTimeoutError, get_task, list_tasks
 from svhp.errors import format_error_message
 from svhp.input import DryRunInput, Win32Input
 from svhp.launcher import ensure_game_running
+from svhp.scheduler import (
+    EXIT_BAD_ARGS,
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_USER_STOP,
+    add_gui_launch_arguments,
+    launch_options_from_namespace,
+)
 from svhp.vision import OcrEngine
 from svhp.window import (
     bring_to_foreground,
@@ -130,10 +147,14 @@ def _cmd_list(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_gui(_args: argparse.Namespace) -> int:
+def _cmd_gui(args: argparse.Namespace) -> int:
     from svhp.gui import launch_gui
 
-    return launch_gui()
+    opts = launch_options_from_namespace(args)
+    if opts.parse_error:
+        print(opts.parse_error, file=sys.stderr)
+        return EXIT_BAD_ARGS
+    return launch_gui(launch_options=opts)
 
 
 def _cmd_check_samples(args: argparse.Namespace) -> int:
@@ -163,7 +184,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     from svhp.tasks.stamina_data import apply_stamina_target_overrides
 
     apply_stamina_target_overrides()
-    spec = get_task(args.task)
+    is_pipeline = args.task == "pipeline"
+    spec = None if is_pipeline else get_task(args.task)
     dry_run = bool(args.image)
     if not dry_run and not is_admin():
         print("警告：当前未以管理员运行，《白银之城》官方启动器与游戏本体为管理员权限，模拟输入可能被系统拦截。", file=sys.stderr)
@@ -188,31 +210,100 @@ def _cmd_run(args: argparse.Namespace) -> int:
     ctx = BotContext(source, input_backend=backend, dry_run=dry_run, ensure_foreground=ensure_fg)
 
     try:
-        if args.task == "daily":
-            from svhp.tasks.daily import run_daily_steps
+        if is_pipeline:
+            from svhp.gui.prefs import load_launcher_prefs
+            from svhp.pipeline import load_pipeline_store, run_pipeline
+            from svhp.tasks.daily import DAILY_STEPS
+            from svhp.tasks.stamina_data import resolve_weekly_stamina_queue
 
+            prefs = load_launcher_prefs([s.id for s in DAILY_STEPS], LAUNCHER_PREFS_PATH)
+            store = load_pipeline_store(PIPELINES_PATH, legacy_selected_steps=prefs.selected_steps)
+            req_name = str(getattr(args, "pipeline", "") or "").strip()
+            profile = store.find_profile(req_name) if req_name else store.active_profile()
+            if profile is None:
+                available = "、".join(p.name for p in store.profiles)
+                raise RuntimeError(f"未找到名为「{req_name}」的任务编排方案（当前可用：{available}）")
+            items = profile.enabled_items()
+            if not items:
+                raise RuntimeError(f"任务编排方案「{profile.name}」未勾选任何小任务")
+            eff_queue = None
+            if prefs.stamina_schedule_enabled:
+                q_resolved, _pname, _wday, _src = resolve_weekly_stamina_queue(
+                    prefs,
+                    prefs.stamina_presets,
+                    prefs.stamina_queue,
+                    reset_hour=prefs.daily_reset_hour,
+                )
+                eff_queue = q_resolved or None
+            summary = run_pipeline(
+                ctx,
+                items,
+                profile_name=profile.name,
+                auto_enter_world=not dry_run,
+                stamina_target=prefs.stamina_target,
+                stamina_queue=eff_queue,
+                combat_config=prefs.combat,
+                gift_config=prefs.gift,
+                progress_path=DAILY_PROGRESS_PATH if not dry_run else None,
+                ledger_path=DAILY_LEDGER_PATH if not dry_run else None,
+                data_dir=DATA_DIR,
+                resume=bool(getattr(args, "resume", False)),
+                retry_failed_step=not dry_run,
+                daily_reset_hour=prefs.daily_reset_hour,
+            )
+        elif args.task == "daily":
+            from svhp.gui.prefs import load_launcher_prefs
+            from svhp.tasks.daily import DAILY_STEPS, run_daily_steps
+            from svhp.tasks.stamina_data import resolve_weekly_stamina_queue
+
+            prefs = load_launcher_prefs([s.id for s in DAILY_STEPS], LAUNCHER_PREFS_PATH)
+            eff_queue = None
+            if prefs.stamina_schedule_enabled:
+                q_resolved, _pname, _wday, _src = resolve_weekly_stamina_queue(
+                    prefs,
+                    prefs.stamina_presets,
+                    prefs.stamina_queue,
+                    reset_hour=prefs.daily_reset_hour,
+                )
+                eff_queue = q_resolved or None
             summary = run_daily_steps(
                 ctx,
                 auto_enter_world=not dry_run,
+                stamina_target=prefs.stamina_target,
+                stamina_queue=eff_queue,
+                combat_config=prefs.combat,
+                gift_config=prefs.gift,
                 progress_path=DAILY_PROGRESS_PATH if not dry_run else None,
                 ledger_path=DAILY_LEDGER_PATH if not dry_run else None,
                 resume=bool(getattr(args, "resume", False)),
                 retry_failed_step=not dry_run,
+                daily_reset_hour=prefs.daily_reset_hour,
             )
+        elif args.task == "gift":
+            from svhp.gui.prefs import load_launcher_prefs
+            from svhp.tasks.daily import DAILY_STEPS
+            from svhp.tasks.gift import run_gift
+
+            prefs = load_launcher_prefs([s.id for s in DAILY_STEPS], LAUNCHER_PREFS_PATH)
+            summary = run_gift(ctx, gift_config=prefs.gift)
         else:
+            assert spec is not None
             summary = spec.fn(ctx)
         print(summary)
         if isinstance(backend, DryRunInput) and backend.actions:
             print(f"离线回放计划动作（未发送）：{json.dumps(backend.actions, ensure_ascii=False)}")
-        return 0
-    except (StopRequested, TaskTimeoutError, CaptureError, RuntimeError) as exc:
-        if not dry_run and isinstance(exc, (TaskTimeoutError, RuntimeError)) and not isinstance(exc, StopRequested):
+        return EXIT_OK
+    except StopRequested as exc:
+        print(f"已停止: {format_error_message(exc, task_id=args.task)}", file=sys.stderr)
+        return EXIT_USER_STOP
+    except (TaskTimeoutError, CaptureError, RuntimeError) as exc:
+        if not dry_run and isinstance(exc, (TaskTimeoutError, RuntimeError)):
             stats = ctx.ocr.cache_stats() if hasattr(ctx.ocr, "cache_stats") else None
             snap = save_failure_snapshot(args.task, exc, ctx.last_frame, ocr_stats=stats)
             if snap is not None:
                 print(f"已保存脱敏诊断快照: {snap}", file=sys.stderr)
         print(f"已停止: {format_error_message(exc, task_id=args.task)}", file=sys.stderr)
-        return 1
+        return EXIT_ERROR
     finally:
         source.close()
         if orig_fg and hwnd and orig_fg != hwnd:
@@ -226,7 +317,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("doctor", help="检查 Python 环境、权限与依赖")
     sub.add_parser("windows", help="列出当前检测到的《白银之城》窗口")
     sub.add_parser("list", help="列出已注册的自动化任务")
-    sub.add_parser("gui", help="启动极简 PySide6 单窗口日常启动器")
+    p_gui = sub.add_parser("gui", help="启动极简 PySide6 单窗口日常启动器（支持命令行自动触发参数）")
+    add_gui_launch_arguments(p_gui)
 
     p_shot = sub.add_parser("shot", help="捕获游戏客户区截图（默认归一化到 1920×1080）")
     p_shot.add_argument("--source", choices=("wgc", "mss"), default="wgc")
@@ -238,8 +330,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ocr.add_argument("--image", required=True)
     p_ocr.add_argument("--roi", nargs=4, type=float, metavar=("X0", "Y0", "X1", "Y1"))
 
-    p_run = sub.add_parser("run", help="运行指定任务（未开游戏时自动拉起启动器；--image 仅离线调试）")
-    p_run.add_argument("task", help="任务 ID（见 svhp list）")
+    p_run = sub.add_parser("run", help="运行指定任务（daily / pipeline / 单步任务 ID；--image 仅离线调试）")
+    p_run.add_argument("task", help="任务 ID（见 svhp list，或传入 pipeline 运行编排方案）")
+    p_run.add_argument("--pipeline", default=None, help="仅针对 pipeline：指定要运行的编排方案名称或 ID（留空使用当前激活方案）")
     p_run.add_argument("--image", default=None, help="离线图片路径（回放调试，不发送真实键鼠）")
     p_run.add_argument("--source", choices=("wgc", "mss"), default="wgc")
     p_run.add_argument("--hwnd", type=int, default=None)

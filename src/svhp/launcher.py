@@ -41,7 +41,7 @@ log = logging.getLogger("svhp")
 
 # 识别关键词（避开左下角 UID 与左上角 OSD）
 ROI_LAUNCHER_START = (0.65, 0.65, 0.99, 0.98)
-ROI_TITLE_BOTTOM = (0.15, 0.50, 0.85, 0.92)
+ROI_TITLE_BOTTOM = (0.15, 0.50, 0.85, 0.95)
 ROI_SAFE_CENTER = (0.08, 0.08, 0.92, 0.90)
 ROI_SUBPAGE_TITLE = (0.02, 0.03, 0.35, 0.14)  # 子界面左上角页头（避开 OSD 与 UID）
 
@@ -117,6 +117,8 @@ LOADING_WAIT_WORDS = (
     "正在检查",
     "正在初始化",
     "初始化",
+    "编译着色器",
+    "着色器",
     "连接服务器",
     "正在进入",
     "健康游戏忠告",
@@ -124,7 +126,26 @@ LOADING_WAIT_WORDS = (
     "适度游戏益脑",
 )
 _LOADING_PERCENT_RE = re.compile(r"\d{1,3}(?:\.\d{1,2})?\s*%")
+_UPDATE_SPEED_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:KB|MB|GB)/s", re.IGNORECASE)
 _POST_CLICK_LOADING_GRACE_S = 35.0
+IN_GAME_UPDATE_WORDS = (
+    "资源下载",
+    "下载并解压",
+    "检查资源",
+    "资源完整性",
+    "解压中",
+    "下载中",
+    "更新中",
+    "校验中",
+    "正在更新",
+    "正在下载",
+    "正在校验",
+    "正在解压",
+    "资源更新",
+    "下载资源",
+    "编译着色器",
+    "着色器",
+)
 
 
 def _is_loading_screen(lines) -> bool:
@@ -133,6 +154,25 @@ def _is_loading_screen(lines) -> bool:
         return True
     for box in lines:
         if box.confidence >= 0.55 and _LOADING_PERCENT_RE.search(box.text):
+            return True
+    return False
+
+
+def _is_in_game_update_screen(lines) -> bool:
+    """判断当前是否处于游戏内大体积资源校验 / 下载 / 解压更新画面（用于自动延长进游等待上限）。"""
+    if find_text(lines, IN_GAME_UPDATE_WORDS, min_confidence=0.50) is not None:
+        return True
+    has_pct = False
+    has_speed = False
+    for box in lines:
+        if box.confidence < 0.50:
+            continue
+        txt = box.text
+        if not has_pct and _LOADING_PERCENT_RE.search(txt):
+            has_pct = True
+        if not has_speed and _UPDATE_SPEED_RE.search(txt):
+            has_speed = True
+        if has_pct and has_speed:
             return True
     return False
 
@@ -399,11 +439,15 @@ def enter_game_world(
     ctx: BotContext,
     *,
     timeout_s: float = 120.0,
+    max_update_wait_s: float = 1800.0,
     max_esc_attempts: int = 5,
     max_unknown_esc: int = 2,
 ) -> str:
-    """从冷启动/标题页自动进入大世界主界面；若已停在游戏内子界面或陌生非加载界面则安全按 ESC 回退。"""
-    deadline = ctx._clock() + max(5.0, float(timeout_s))
+    """从冷启动/标题页自动进入大世界主界面；若遇游戏内资源校验/下载更新会自动延长等待上限（默认最长 30 分钟）。"""
+    base_timeout = max(5.0, float(timeout_s))
+    start_ts = ctx._clock()
+    deadline = start_ts + base_timeout
+    hard_deadline = start_ts + max(base_timeout, float(max_update_wait_s))
     last_click_at = -1e9
     last_diag_at = -1e9
     last_esc_at = -1e9
@@ -414,11 +458,13 @@ def enter_game_world(
     unknown_streak = 0
     unknown_esc_attempts = 0
     black_logged = False
+    update_extended_logged = False
 
     while True:
         ctx.check_stop()
         if ctx._clock() >= deadline:
-            raise TaskTimeoutError(f"等待进入大世界主界面超时（{timeout_s:.0f}s）")
+            waited = int(round(ctx._clock() - start_ts))
+            raise TaskTimeoutError(f"等待进入大世界主界面超时（已等待 {waited}s）")
 
         try:
             frame = ctx.grab()
@@ -557,7 +603,19 @@ def enter_game_world(
         if hit_enter is None and hit_brand is None and hit_subpage is None:
             all_lines = (*bottom_lines, *center_lines)
             in_post_click_grace = (now - last_click_at) < _POST_CLICK_LOADING_GRACE_S
-            is_loading = _is_loading_screen(all_lines) or in_post_click_grace
+            is_updating = _is_in_game_update_screen(all_lines)
+            if is_updating:
+                new_deadline = min(hard_deadline, max(deadline, now + base_timeout))
+                if new_deadline > deadline:
+                    deadline = new_deadline
+                if not update_extended_logged:
+                    max_mins = max(1, int(round((hard_deadline - start_ts) / 60.0)))
+                    log.info(
+                        "检测到游戏内正在校验或下载更新资源，已自动延长等待上限（最长 %d 分钟），更新完成后将继续进入游戏...",
+                        max_mins,
+                    )
+                    update_extended_logged = True
+            is_loading = is_updating or _is_loading_screen(all_lines) or in_post_click_grace
             if is_loading:
                 unknown_streak = 0
                 unknown_esc_attempts = 0

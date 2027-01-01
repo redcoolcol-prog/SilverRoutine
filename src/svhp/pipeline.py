@@ -26,6 +26,12 @@ from svhp.engine import BotContext, StopRequested, TaskTimeoutError
 from svhp.ledger import record_ledger_entry
 from svhp.progress import filter_remaining_steps, load_daily_progress, record_step_progress
 from svhp.tasks.daily import DAILY_STEPS, is_retryable_step_error
+from svhp.tasks.gift import run_gift
+from svhp.tasks.gift_data import (
+    GiftConfig,
+    format_gift_config_summary,
+    normalize_gift_config,
+)
 from svhp.tasks.nav import (
     back_to_hud,
     click_menu_entry,
@@ -99,6 +105,14 @@ PIPELINE_CATALOG: tuple[PipelineTaskSpec, ...] = (
         description="领取纪事周经验与行录免费升级奖励（严禁点击付费升级）",
         icon_id="battle_pass",
         configurable=False,
+    ),
+    PipelineTaskSpec(
+        id="gift",
+        name="每日送礼",
+        category="daily",
+        description="前往同谋页为角色赠送背包礼物（优先偏好与专属，不消耗古董币）",
+        icon_id="gift",
+        configurable=True,
     ),
     PipelineTaskSpec(
         id="todo",
@@ -189,6 +203,15 @@ def normalize_item_params(task_id: str, raw: object) -> dict[str, Any]:
             "target": target,
             "rounds": rounds,
             "stage_tier": stage_tier,
+        }
+
+    if tid == "gift":
+        if str(raw.get("mode") or "global").strip() != "custom":
+            return {}
+        gcfg = normalize_gift_config(raw)
+        return {
+            "mode": "custom",
+            **gcfg.to_dict(),
         }
 
     if tid == "coffee":
@@ -370,6 +393,23 @@ class PipelineStore:
                 return p
         return None
 
+    def find_profile(self, query: str) -> PipelineProfile | None:
+        """按方案 ID 或方案名称（优先精确，次选忽略大小写）查找方案。"""
+        q = str(query or "").strip()
+        if not q:
+            return None
+        for p in self.profiles:
+            if p.id == q:
+                return p
+        for p in self.profiles:
+            if p.name == q:
+                return p
+        ql = q.lower()
+        for p in self.profiles:
+            if p.id.lower() == ql or p.name.lower() == ql:
+                return p
+        return None
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": PIPELINE_SCHEMA_VERSION,
@@ -397,6 +437,7 @@ def build_default_profiles(selected_daily_steps: Sequence[str] | None = None) ->
         PipelineItem(uid="combo_stamina", task_id="stamina", enabled=True),
         PipelineItem(uid="combo_estate", task_id="estate", enabled=True),
         PipelineItem(uid="combo_bp", task_id="battle_pass", enabled=True),
+        PipelineItem(uid="combo_gift", task_id="gift", enabled=True),
         PipelineItem(uid="combo_todo", task_id="todo", enabled=True),
         PipelineItem(uid="combo_coffee", task_id="coffee", enabled=True),
         PipelineItem(uid="combo_hilbert", task_id="hilbert", enabled=False),
@@ -518,6 +559,10 @@ def format_item_summary(
         return "收取地产收益 · 自动续派 · 流动沙龙巡检"
     if tid == "battle_pass":
         return "纪事收周经验 · 行录领免费奖励"
+    if tid == "gift":
+        if params.get("mode") == "custom":
+            return "独立指定：" + format_gift_config_summary(normalize_gift_config(params))
+        return "跟随「今日行程」送礼偏好 · 仅用背包礼物"
     if tid == "todo":
         return "领取活跃度任务与阶段礼盒"
     spec = _CATALOG_MAP.get(tid)
@@ -640,10 +685,12 @@ def run_pipeline(
     *,
     profile_name: str = "自定义方案",
     on_item: ItemCallback | None = None,
+    on_world_ready: Callable[[str], None] | None = None,
     auto_enter_world: bool = False,
     stamina_target: str = DEFAULT_STAMINA_TARGET,
     stamina_queue: Sequence[StaminaPlanItem] | None = None,
     combat_config: CombatConfig | None = None,
+    gift_config: GiftConfig | None = None,
     progress_path: Path | None = None,
     ledger_path: Path | None = None,
     data_dir: Path = DATA_DIR,
@@ -651,6 +698,7 @@ def run_pipeline(
     ensure_simplified_setup: bool = False,
     on_simplified_checked: Callable[[], None] | None = None,
     retry_failed_step: bool = False,
+    daily_reset_hour: int = 0,
 ) -> str:
     """按顺序执行自由组合任务队列（支持日常 4 项、三大城中玩法与调深夜串联）。"""
     active_items = [it for it in items if it.enabled]
@@ -661,7 +709,7 @@ def run_pipeline(
     use_daily_progress = is_standard_daily_sequence(active_items)
 
     if resume and use_daily_progress and progress_path is not None:
-        prog = load_daily_progress(progress_path)
+        prog = load_daily_progress(progress_path, reset_hour=daily_reset_hour)
         for it in active_items:
             if prog.steps.get(it.task_id) == "done":
                 notify(it.uid, it.task_id, "done", "今日已完成（断点跳过）")
@@ -685,6 +733,11 @@ def run_pipeline(
             start = detect_page(frame.image, ctx.ocr)
     if start.page not in ("hud", "menu"):
         raise RuntimeError(f"请先停在大世界主界面或 Esc 菜单页再启动方案（当前：{start.reason}）")
+    if not ctx.dry_run and callable(on_world_ready):
+        try:
+            on_world_ready(start.reason)
+        except Exception:  # noqa: BLE001
+            pass
 
     # 离线演练模式：严禁发真输入，仅输出完整计划串联与菜单入口校验
     if ctx.dry_run:
@@ -795,6 +848,13 @@ def run_pipeline(
                             if global_queue
                             else run_stamina_target(ctx, stamina_target, combat_config=base_combat)
                         )
+                elif tid == "gift":
+                    eff_gift = (
+                        normalize_gift_config(params)
+                        if params.get("mode") == "custom"
+                        else normalize_gift_config(gift_config)
+                    )
+                    step_msg = run_gift(ctx, gift_config=eff_gift)
                 else:
                     step_msg = dstep.runner(ctx)
                 _safe_return_to_hud(ctx, max_esc=5)
@@ -849,7 +909,7 @@ def run_pipeline(
         except BaseException as exc:
             notify(it.uid, it.task_id, "failed", str(exc))
             if use_daily_progress and progress_path is not None:
-                record_step_progress(it.task_id, "failed", progress_path)
+                record_step_progress(it.task_id, "failed", progress_path, reset_hour=daily_reset_hour)
             if isinstance(exc, (TaskTimeoutError, RuntimeError)) and not isinstance(exc, StopRequested):
                 stats = ctx.ocr.cache_stats() if hasattr(ctx.ocr, "cache_stats") else None
                 snap = save_failure_snapshot(f"pipeline_{it.task_id}", exc, ctx.last_frame, ocr_stats=stats)
@@ -859,7 +919,7 @@ def run_pipeline(
 
         notify(it.uid, it.task_id, "done", msg)
         if use_daily_progress and progress_path is not None:
-            record_step_progress(it.task_id, "done", progress_path)
+            record_step_progress(it.task_id, "done", progress_path, reset_hour=daily_reset_hour)
         if ledger_path is not None:
             record_ledger_entry(
                 it.task_id,

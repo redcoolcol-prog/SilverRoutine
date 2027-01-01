@@ -98,4 +98,4 @@ def _load_launch_gui():
 
 
 if __name__ == "__main__":
-    raise SystemExit(_load_launch_gui()())
+    raise SystemExit(_load_launch_gui()(sys.argv[1:]))

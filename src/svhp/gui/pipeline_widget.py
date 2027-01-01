@@ -58,6 +58,14 @@ from svhp.pipeline import (
     normalize_item_params,
     save_pipeline_store,
 )
+from svhp.tasks.gift_data import (
+    BUY_PRIORITIES,
+    DAILY_PERSON_LIMIT,
+    MAX_COIN_VALUE,
+    MAX_GIFT_PEOPLE,
+    normalize_gift_config,
+    parse_name_list,
+)
 from svhp.tasks.stamina_data import (
     DEFAULT_STAMINA_TARGET,
     MAX_ROUNDS_SAFE,
@@ -458,6 +466,95 @@ class PipelineItemRow(QFrame):
             combo_tier.currentIndexChanged.connect(self._emit_form_params)
             self._sync_custom_enable_state(is_custom)
 
+        elif self.task_id == "gift":
+            is_custom = params.get("mode") == "custom"
+            gcfg = normalize_gift_config(params) if is_custom else normalize_gift_config(None)
+            combo_mode = _fit_combo(QComboBox())
+            combo_mode.addItem("跟随「今日行程」送礼偏好", "global")
+            combo_mode.addItem("本条独立指定送礼策略", "custom")
+            combo_mode.setCurrentIndex(1 if is_custom else 0)
+            self._form_widgets["mode"] = combo_mode
+
+            spin_people = QSpinBox()
+            spin_people.setRange(1, MAX_GIFT_PEOPLE)
+            spin_people.setSuffix(" 人")
+            spin_people.setValue(gcfg.max_people)
+            self._form_widgets["max_people"] = spin_people
+
+            spin_each = QSpinBox()
+            spin_each.setRange(1, DAILY_PERSON_LIMIT)
+            spin_each.setSuffix(" 件")
+            spin_each.setValue(gcfg.each_count)
+            self._form_widgets["each_count"] = spin_each
+
+            cb_normal = QCheckBox("喜欢/专属不足时用普通礼物补齐")
+            cb_normal.setChecked(gcfg.allow_normal_gift)
+            self._form_widgets["allow_normal_gift"] = cb_normal
+
+            edit_targets = QLineEdit("、".join(gcfg.target_names))
+            edit_targets.setPlaceholderText("留空按同谋顺序（逗号或顿号分隔，如：阿芙、厄什栗）")
+            self._form_widgets["target_names"] = edit_targets
+
+            edit_skips = QLineEdit("、".join(gcfg.skip_names))
+            edit_skips.setPlaceholderText("可选：永不送礼的角色名")
+            self._form_widgets["skip_names"] = edit_skips
+
+            cb_auto_buy = QCheckBox("缺喜欢礼物时去内幕交换买")
+            cb_auto_buy.setChecked(gcfg.auto_buy)
+            self._form_widgets["auto_buy"] = cb_auto_buy
+
+            combo_prio = _fit_combo(QComboBox(), min_chars=8)
+            for pkey, plbl in BUY_PRIORITIES:
+                combo_prio.addItem(plbl, pkey)
+            pidx = combo_prio.findData(gcfg.buy_priority)
+            if pidx >= 0:
+                combo_prio.setCurrentIndex(pidx)
+            self._form_widgets["buy_priority"] = combo_prio
+
+            spin_reserve = QSpinBox()
+            spin_reserve.setRange(0, MAX_COIN_VALUE)
+            spin_reserve.setSingleStep(10000)
+            spin_reserve.setSpecialValueText("不留")
+            spin_reserve.setValue(gcfg.coin_reserve)
+            self._form_widgets["coin_reserve"] = spin_reserve
+
+            spin_limit = QSpinBox()
+            spin_limit.setRange(0, MAX_COIN_VALUE)
+            spin_limit.setSingleStep(10000)
+            spin_limit.setSpecialValueText("不限")
+            spin_limit.setValue(gcfg.coin_limit)
+            self._form_widgets["coin_limit"] = spin_limit
+
+            lay.addWidget(_lbl("执行方式", "sans", 8.6, T.MIST), 0, 0)
+            lay.addWidget(combo_mode, 0, 1, 1, 3)
+            lay.addWidget(_lbl("每日人数", "sans", 8.6, T.MIST), 1, 0)
+            lay.addWidget(spin_people, 1, 1)
+            lay.addWidget(_lbl("每人件数", "sans", 8.6, T.MIST), 1, 2)
+            lay.addWidget(spin_each, 1, 3)
+            lay.addWidget(cb_normal, 2, 1, 1, 3)
+            lay.addWidget(_lbl("指定对象", "sans", 8.6, T.MIST), 3, 0)
+            lay.addWidget(edit_targets, 3, 1, 1, 3)
+            lay.addWidget(_lbl("跳过对象", "sans", 8.6, T.MIST), 4, 0)
+            lay.addWidget(edit_skips, 4, 1, 1, 3)
+            lay.addWidget(cb_auto_buy, 5, 0, 1, 2)
+            lay.addWidget(combo_prio, 5, 2, 1, 2)
+            lay.addWidget(_lbl("古董币留存", "sans", 8.6, T.MIST), 6, 0)
+            lay.addWidget(spin_reserve, 6, 1)
+            lay.addWidget(_lbl("单次限额", "sans", 8.6, T.MIST), 6, 2)
+            lay.addWidget(spin_limit, 6, 3)
+
+            combo_mode.currentIndexChanged.connect(self._emit_form_params)
+            spin_people.valueChanged.connect(self._emit_form_params)
+            spin_each.valueChanged.connect(self._emit_form_params)
+            cb_normal.toggled.connect(self._emit_form_params)
+            edit_targets.editingFinished.connect(self._emit_form_params)
+            edit_skips.editingFinished.connect(self._emit_form_params)
+            cb_auto_buy.toggled.connect(self._emit_form_params)
+            combo_prio.currentIndexChanged.connect(self._emit_form_params)
+            spin_reserve.valueChanged.connect(self._emit_form_params)
+            spin_limit.valueChanged.connect(self._emit_form_params)
+            self._sync_custom_enable_state(is_custom)
+
         elif self.task_id == "coffee":
             is_custom = params.get("mode") == "custom"
             combo_mode = _fit_combo(QComboBox())
@@ -681,10 +778,15 @@ class PipelineItemRow(QFrame):
             self._syncing_form = False
 
     def _sync_custom_enable_state(self, is_custom: bool) -> None:
+        buy_cb = self._form_widgets.get("auto_buy") if self.task_id == "gift" else None
+        buy_on = bool(is_custom and isinstance(buy_cb, QCheckBox) and buy_cb.isChecked())
         for key, w in self._form_widgets.items():
             if key == "mode":
                 continue
-            w.setEnabled(is_custom)
+            if self.task_id == "gift" and key in ("buy_priority", "coin_reserve", "coin_limit"):
+                w.setEnabled(buy_on)
+            else:
+                w.setEnabled(is_custom)
 
     def _collect_form_params(self) -> dict[str, Any]:
         if not hasattr(self, "_form_widgets") or "mode" not in self._form_widgets:
@@ -711,6 +813,22 @@ class PipelineItemRow(QFrame):
                     "target": str(combo_target.currentData() or DEFAULT_STAMINA_TARGET),
                     "rounds": int(spin_rounds.value()),
                     "stage_tier": int(combo_tier.currentData()),
+                },
+            )
+        if self.task_id == "gift":
+            return normalize_item_params(
+                "gift",
+                {
+                    "mode": "custom",
+                    "max_people": int(self._form_widgets["max_people"].value()),  # type: ignore[attr-defined]
+                    "each_count": int(self._form_widgets["each_count"].value()),  # type: ignore[attr-defined]
+                    "allow_normal_gift": bool(self._form_widgets["allow_normal_gift"].isChecked()),  # type: ignore[attr-defined]
+                    "target_names": list(parse_name_list(self._form_widgets["target_names"].text())),  # type: ignore[attr-defined]
+                    "skip_names": list(parse_name_list(self._form_widgets["skip_names"].text())),  # type: ignore[attr-defined]
+                    "auto_buy": bool(self._form_widgets["auto_buy"].isChecked()),  # type: ignore[attr-defined]
+                    "buy_priority": str(self._form_widgets["buy_priority"].currentData() or "best"),  # type: ignore[attr-defined]
+                    "coin_reserve": int(self._form_widgets["coin_reserve"].value()),  # type: ignore[attr-defined]
+                    "coin_limit": int(self._form_widgets["coin_limit"].value()),  # type: ignore[attr-defined]
                 },
             )
         if self.task_id == "coffee":
@@ -1111,6 +1229,18 @@ class PipelinePanel(QWidget):
         self._rebuild_queue_rows()
         self._save_and_notify()
         return True
+
+    def select_profile_by_query(self, query: str) -> PipelineProfile | None:
+        """按方案名称或 ID 切换激活方案（供命令行 --pipeline 使用）。"""
+        prof = self._store.find_profile(query)
+        if prof is None:
+            return None
+        if not self.select_profile(prof.id):
+            return None
+        return prof
+
+    def profile_names(self) -> list[str]:
+        return [p.name for p in self._store.profiles]
 
     def create_profile(self, name: str, items: Sequence[PipelineItem] | None = None) -> PipelineProfile | None:
         clean = str(name or "").strip()[:28]

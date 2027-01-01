@@ -15,14 +15,19 @@ from PySide6.QtGui import QIcon
 
 from svhp.config import LAUNCHER_PREFS_PATH, REPO_ROOT
 from svhp.gui import theme as T
+from svhp.tasks.gift_data import GiftConfig, normalize_gift_config
 from svhp.tasks.stamina_data import (
+    DEFAULT_DAILY_RESET_HOUR,
     DEFAULT_STAMINA_TARGET,
     CombatConfig,
     StaminaPlanItem,
     StaminaPreset,
+    default_weekly_preset_map,
     normalize_combat_config,
+    normalize_daily_reset_hour,
     normalize_stamina_presets,
     normalize_stamina_queue,
+    normalize_weekly_preset_map,
     resolve_stamina_target,
 )
 from svhp.updater import normalize_mirror_template, normalize_version_tag
@@ -47,6 +52,19 @@ LOG_OVERLAY_MODES: tuple[tuple[str, str], ...] = (
 )
 _VALID_LOG_OVERLAY_MODES = {k for k, _ in LOG_OVERLAY_MODES}
 DEFAULT_LOG_OVERLAY_MODE = "inside"
+
+CAPTURE_MODES: tuple[tuple[str, str], ...] = (
+    ("auto", "自动（WGC 后台优先，闪退自动降级 mss）"),
+    ("mss", "兼容模式（mss 前台捕获 · 防闪退）"),
+)
+_VALID_CAPTURE_MODES = {k for k, _ in CAPTURE_MODES}
+DEFAULT_CAPTURE_MODE = "auto"
+
+
+def normalize_capture_mode(raw: object) -> str:
+    """规范化画面捕获模式：auto / mss。"""
+    key = str(raw or "").strip().lower()
+    return key if key in _VALID_CAPTURE_MODES else DEFAULT_CAPTURE_MODE
 
 
 def normalize_log_overlay_mode(raw: object) -> str:
@@ -132,10 +150,14 @@ class LauncherPrefs:
     close_game_after: bool = False
     stamina_target: str = DEFAULT_STAMINA_TARGET
     combat: CombatConfig = field(default_factory=CombatConfig)
+    gift: GiftConfig = field(default_factory=GiftConfig)
     stamina_schedule_enabled: bool = False
     stamina_queue: tuple[StaminaPlanItem, ...] = ()
     stamina_presets: tuple[StaminaPreset, ...] = ()
     active_stamina_preset: str = ""
+    weekly_schedule_enabled: bool = False
+    weekly_preset_map: dict[str, str] = field(default_factory=default_weekly_preset_map)
+    daily_reset_hour: int = DEFAULT_DAILY_RESET_HOUR
     liquid_glass: bool = False
     skip_disclaimer: bool = False
     simplified_combat_checked: bool = False
@@ -147,6 +169,7 @@ class LauncherPrefs:
     minimize_to_tray: bool = False
     stamina_warn_threshold: int = DEFAULT_STAMINA_WARN_THRESHOLD
     log_overlay_mode: str = DEFAULT_LOG_OVERLAY_MODE
+    capture_mode: str = DEFAULT_CAPTURE_MODE
 
 
 def load_launcher_prefs(valid_ids: Sequence[str], path: Path = LAUNCHER_PREFS_PATH) -> LauncherPrefs:
@@ -172,12 +195,16 @@ def load_launcher_prefs(valid_ids: Sequence[str], path: Path = LAUNCHER_PREFS_PA
         close_after = post_run_action != "none"
         stamina_target = resolve_stamina_target(raw.get("stamina_target")).name
         combat = normalize_combat_config(raw.get("combat"))
+        gift = normalize_gift_config(raw.get("gift"))
         schedule_enabled = bool(raw.get("stamina_schedule_enabled", False))
         stamina_queue = normalize_stamina_queue(raw.get("stamina_queue"))
         stamina_presets = normalize_stamina_presets(raw.get("stamina_presets"))
         preset_names = {p.name for p in stamina_presets}
         active_raw = str(raw.get("active_stamina_preset") or "").strip()
         active_stamina_preset = active_raw if active_raw in preset_names else ""
+        weekly_schedule_enabled = bool(raw.get("weekly_schedule_enabled", False))
+        weekly_preset_map = normalize_weekly_preset_map(raw.get("weekly_preset_map"))
+        daily_reset_hour = normalize_daily_reset_hour(raw.get("daily_reset_hour", DEFAULT_DAILY_RESET_HOUR))
         liquid_glass = bool(raw.get("liquid_glass", False))
         skip_disclaimer = bool(raw.get("skip_disclaimer", False))
         simplified_combat_checked = bool(raw.get("simplified_combat_checked", False))
@@ -188,16 +215,21 @@ def load_launcher_prefs(valid_ids: Sequence[str], path: Path = LAUNCHER_PREFS_PA
         minimize_to_tray = bool(raw.get("minimize_to_tray", False))
         stamina_warn_threshold = normalize_stamina_warn_threshold(raw.get("stamina_warn_threshold"))
         log_overlay_mode = normalize_log_overlay_mode(raw.get("log_overlay_mode"))
+        capture_mode = normalize_capture_mode(raw.get("capture_mode"))
         return LauncherPrefs(
             selected_steps=steps,
             launcher_path=launcher_path,
             close_game_after=close_after,
             stamina_target=stamina_target,
             combat=combat,
+            gift=gift,
             stamina_schedule_enabled=schedule_enabled,
             stamina_queue=stamina_queue,
             stamina_presets=stamina_presets,
             active_stamina_preset=active_stamina_preset,
+            weekly_schedule_enabled=weekly_schedule_enabled,
+            weekly_preset_map=weekly_preset_map,
+            daily_reset_hour=daily_reset_hour,
             liquid_glass=liquid_glass,
             skip_disclaimer=skip_disclaimer,
             simplified_combat_checked=simplified_combat_checked,
@@ -209,6 +241,7 @@ def load_launcher_prefs(valid_ids: Sequence[str], path: Path = LAUNCHER_PREFS_PA
             minimize_to_tray=minimize_to_tray,
             stamina_warn_threshold=stamina_warn_threshold,
             log_overlay_mode=log_overlay_mode,
+            capture_mode=capture_mode,
         )
     except Exception:
         return default
@@ -234,10 +267,14 @@ def save_launcher_prefs(prefs: LauncherPrefs, path: Path = LAUNCHER_PREFS_PATH) 
             "post_run_action": action,
             "stamina_target": resolve_stamina_target(prefs.stamina_target).name,
             "combat": normalize_combat_config(prefs.combat).to_dict(),
+            "gift": normalize_gift_config(prefs.gift).to_dict(),
             "stamina_schedule_enabled": bool(prefs.stamina_schedule_enabled),
             "stamina_queue": [item.to_dict() for item in normalize_stamina_queue(prefs.stamina_queue)],
             "stamina_presets": [p.to_dict() for p in norm_presets],
             "active_stamina_preset": active_preset,
+            "weekly_schedule_enabled": bool(prefs.weekly_schedule_enabled),
+            "weekly_preset_map": normalize_weekly_preset_map(prefs.weekly_preset_map),
+            "daily_reset_hour": normalize_daily_reset_hour(prefs.daily_reset_hour),
             "liquid_glass": bool(prefs.liquid_glass),
             "skip_disclaimer": bool(prefs.skip_disclaimer),
             "simplified_combat_checked": bool(prefs.simplified_combat_checked),
@@ -248,6 +285,7 @@ def save_launcher_prefs(prefs: LauncherPrefs, path: Path = LAUNCHER_PREFS_PATH) 
             "minimize_to_tray": bool(prefs.minimize_to_tray),
             "stamina_warn_threshold": normalize_stamina_warn_threshold(prefs.stamina_warn_threshold),
             "log_overlay_mode": normalize_log_overlay_mode(prefs.log_overlay_mode),
+            "capture_mode": normalize_capture_mode(prefs.capture_mode),
         }
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception as exc:

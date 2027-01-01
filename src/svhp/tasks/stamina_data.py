@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from svhp.config import STAMINA_TARGETS_OVERRIDE_PATH
@@ -23,6 +25,19 @@ MAX_ROUNDS_SAFE = 10
 MAX_STAMINA_PRESETS = 20
 _VALID_LAYOUTS = {"grid", "tall"}
 _VALID_SCROLL_AXES = {"none", "horizontal", "vertical"}
+
+WEEKDAY_CODES: tuple[str, ...] = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
+WEEKDAY_LABELS_ZH: dict[str, str] = {
+    "MON": "周一",
+    "TUE": "周二",
+    "WED": "周三",
+    "THU": "周四",
+    "FRI": "周五",
+    "SAT": "周六",
+    "SUN": "周日",
+}
+DAILY_RESET_HOUR_OPTIONS: tuple[int, ...] = (0, 4, 5)
+DEFAULT_DAILY_RESET_HOUR: int = 4
 
 BUILTIN_STAMINA_CATEGORIES: tuple[str, ...] = (
     "日常筹备",
@@ -514,3 +529,145 @@ def combat_mode_label(mode: str) -> str:
 def resolve_stamina_target(name: str | None) -> StaminaTargetSpec:
     key = str(name or "").strip()
     return _TARGET_MAP.get(key, STAMINA_TARGETS[0])
+
+
+def normalize_daily_reset_hour(raw: object) -> int:
+    """规范化跨日刷新时刻（允许 0 / 4 / 5，默认 4 点）。"""
+    try:
+        val = int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return DEFAULT_DAILY_RESET_HOUR
+    return val if val in DAILY_RESET_HOUR_OPTIONS else DEFAULT_DAILY_RESET_HOUR
+
+
+def default_weekly_preset_map() -> dict[str, str]:
+    """返回周一~周日的默认空映射字典。"""
+    return {code: "" for code in WEEKDAY_CODES}
+
+
+def normalize_weekly_preset_map(
+    raw: object,
+    *,
+    valid_preset_names: Sequence[str] | None = None,
+) -> dict[str, str]:
+    """规范化周历排班映射：固定包含 MON..SUN 七键，空串表示沿用手动排班。"""
+    valid_set = {str(n).strip() for n in valid_preset_names if str(n).strip()} if valid_preset_names is not None else None
+    out = default_weekly_preset_map()
+    if not isinstance(raw, Mapping):
+        return out
+    for code in WEEKDAY_CODES:
+        val = " ".join(str(raw.get(code) or "").split())[:24].strip()
+        if valid_set is not None and val and val not in valid_set:
+            val = ""
+        out[code] = val
+    return out
+
+
+def cleanup_weekly_preset_map_on_delete(
+    weekly_map: Mapping[str, str],
+    deleted_name: str,
+) -> dict[str, str]:
+    """删除排班预设时，自动清理周历映射中指向该预设的星期条目。"""
+    target = str(deleted_name or "").strip()
+    norm = normalize_weekly_preset_map(weekly_map)
+    if not target:
+        return norm
+    for code in WEEKDAY_CODES:
+        if norm[code] == target:
+            norm[code] = ""
+    return norm
+
+
+def rename_weekly_preset_map_entry(
+    weekly_map: Mapping[str, str],
+    old_name: str,
+    new_name: str,
+) -> dict[str, str]:
+    """排班预设改名时同步更新周历映射，保持引用不失效。"""
+    old_clean = str(old_name or "").strip()
+    new_clean = " ".join(str(new_name or "").split())[:24].strip()
+    norm = normalize_weekly_preset_map(weekly_map)
+    if not old_clean or not new_clean or old_clean == new_clean:
+        return norm
+    for code in WEEKDAY_CODES:
+        if norm[code] == old_clean:
+            norm[code] = new_clean
+    return norm
+
+
+def resolve_logical_weekday(
+    now: datetime | None = None,
+    *,
+    reset_hour: int = DEFAULT_DAILY_RESET_HOUR,
+) -> str:
+    """按跨日刷新时刻计算当前所属逻辑星期代码（MON..SUN）。
+
+    例如 reset_hour=4 时，周二凌晨 03:59 仍归属周一（MON），04:00 起切为周二（TUE）。
+    """
+    dt = now if now is not None else datetime.now()
+    rh = normalize_daily_reset_hour(reset_hour)
+    logical_dt = dt - timedelta(days=1) if (rh > 0 and dt.hour < rh) else dt
+    return WEEKDAY_CODES[logical_dt.weekday()]
+
+
+def resolve_weekly_stamina_queue(
+    prefs_or_map: object,
+    presets: Sequence[StaminaPreset],
+    fallback_queue: Sequence[StaminaPlanItem],
+    *,
+    enabled: bool | None = None,
+    now: datetime | None = None,
+    reset_hour: int | None = None,
+    manual_override: bool = False,
+) -> tuple[tuple[StaminaPlanItem, ...], str, str, str]:
+    """根据周历配置解析当日生效排班队列。
+
+    返回 ``(effective_queue, applied_preset_name, weekday_code, source_tag)``：
+    - ``source_tag`` 取值：``"manual_override"`` | ``"disabled"`` | ``"weekly_preset"``
+      | ``"fallback_unmapped"`` | ``"fallback_missing"``；
+    - 映射缺失或对应预设已被删时平滑回退 ``fallback_queue``，绝不抛异常。
+    """
+    if isinstance(prefs_or_map, Mapping):
+        raw_map: object = prefs_or_map
+        is_enabled = True if enabled is None else bool(enabled)
+        eff_reset_hour = normalize_daily_reset_hour(DEFAULT_DAILY_RESET_HOUR if reset_hour is None else reset_hour)
+    else:
+        raw_map = getattr(prefs_or_map, "weekly_preset_map", None)
+        is_enabled = (
+            bool(getattr(prefs_or_map, "weekly_schedule_enabled", False))
+            if enabled is None
+            else bool(enabled)
+        )
+        raw_rh = getattr(prefs_or_map, "daily_reset_hour", DEFAULT_DAILY_RESET_HOUR)
+        eff_reset_hour = normalize_daily_reset_hour(raw_rh if reset_hour is None else reset_hour)
+
+    weekday = resolve_logical_weekday(now=now, reset_hour=eff_reset_hour)
+    if not is_enabled:
+        return normalize_stamina_queue(list(fallback_queue)), "", weekday, "disabled"
+    if manual_override:
+        return normalize_stamina_queue(list(fallback_queue)), "", weekday, "manual_override"
+
+    mapped_name = ""
+    if isinstance(raw_map, Mapping):
+        mapped_name = " ".join(str(raw_map.get(weekday) or "").split())[:24].strip()
+    if not mapped_name:
+        return normalize_stamina_queue(list(fallback_queue)), "", weekday, "fallback_unmapped"
+
+    # 按名称直接定位目标预设，仅归一化命中的单条队列（避免对全部预设逐一重建）
+    for raw_preset in presets:
+        if isinstance(raw_preset, StaminaPreset):
+            pname = " ".join(str(raw_preset.name or "").split())[:24].strip()
+            if pname == mapped_name:
+                q = normalize_stamina_queue(list(raw_preset.queue))
+                if q:
+                    return q, pname, weekday, "weekly_preset"
+                break
+        elif isinstance(raw_preset, Mapping):
+            pname = " ".join(str(raw_preset.get("name") or "").split())[:24].strip()
+            if pname == mapped_name:
+                q = normalize_stamina_queue(raw_preset.get("queue"))
+                if q:
+                    return q, pname, weekday, "weekly_preset"
+                break
+
+    return normalize_stamina_queue(list(fallback_queue)), "", weekday, "fallback_missing"

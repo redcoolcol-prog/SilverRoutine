@@ -2443,6 +2443,20 @@ def run_redvine(
                 else:
                     ctx.sleep(0.55)
                 continue
+            if not one_shot and not ctx.dry_run and incomplete_hand:
+                if not hand_cards:
+                    raise RuntimeError(
+                        "连续多次未能识别到红藤秘弈手牌（0 张）。"
+                        "请检查：① 游戏窗口是否为标准 16:9 比例；② 是否开启了 HDR / 夜间护眼暖色滤镜；"
+                        "③ 鼠标或其它弹窗是否遮挡了底部手牌区。"
+                    )
+                log.warning(
+                    "[红藤] 手牌多次重试后仍识别为 %d/%s（可能受特殊牌面/滤镜/分辨率影响），"
+                    "将基于已识别出的 %d 张手牌继续决策",
+                    len(hand_cards),
+                    str(expected_cnt) if expected_cnt is not None else "?",
+                    len(hand_cards),
+                )
             low_hand_retries = 0
             wax_select_stuck = 0
 

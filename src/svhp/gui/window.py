@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -38,7 +39,13 @@ from PySide6.QtWidgets import (
 from svhp import __version__
 from svhp.activities.base import ActivityHost
 from svhp.backup import export_data_backup, inspect_data_backup, restore_data_backup
-from svhp.capture import CaptureError, open_window_source
+from svhp.capture import (
+    CaptureError,
+    consume_wgc_crash_sentinel,
+    is_wgc_auto_disabled,
+    open_window_source,
+    reset_wgc_crash_guard,
+)
 from svhp.config import (
     APP_ROOT,
     DAILY_LEDGER_PATH,
@@ -49,9 +56,11 @@ from svhp.config import (
     GITHUB_RELEASES_URL,
     GITHUB_REPO_URL,
     LAUNCHER_PREFS_PATH,
+    NOTIFIER_CONFIG_PATH,
     OFFLINE_MAP_GITHUB_URL,
     PIPELINES_PATH,
     REPO_ROOT,
+    SCHEDULES_PATH,
 )
 from svhp.updater import (
     UpdateCheckResult,
@@ -79,6 +88,7 @@ from svhp.gui.dialogs import (
     PromptTextDialog,
     StyledMessageDialog,
     UpdateDownloadDialog,
+    WeeklyScheduleDialog,
     build_environment_check_dialog,
     show_choice,
     show_confirm,
@@ -86,10 +96,15 @@ from svhp.gui.dialogs import (
     show_warning,
 )
 from svhp.gui.log_overlay import FloatingLogOverlay
+from svhp.gui.notifier_dialog import NotifierConfigDialog, trigger_quick_test_push
 from svhp.gui.pipeline_widget import PipelinePanel
 from svhp.gui.power import PostActionCountdownDialog, suspend_computer, turn_off_display
+from svhp.gui.remote_view_dialog import RemoteViewDialog
+from svhp.gui.schedule_dialog import ScheduleTaskDialog
 from svhp.gui.prefs import (
     APP_USER_MODEL_ID,
+    CAPTURE_MODES,
+    DEFAULT_CAPTURE_MODE,
     DEFAULT_STAMINA_WARN_THRESHOLD,
     LOG_OVERLAY_MODES,
     POST_RUN_ACTIONS,
@@ -99,6 +114,7 @@ from svhp.gui.prefs import (
     load_launcher_prefs,
     load_selected_steps,
     log_to_html,
+    normalize_capture_mode,
     normalize_log_overlay_mode,
     normalize_post_run_action,
     normalize_stamina_warn_threshold,
@@ -141,33 +157,78 @@ from svhp.ledger import (
     load_ledger_entries,
     summarize_ledger,
 )
+from svhp.notifier import (
+    NotifierConfig,
+    OrderedNotifyDispatcher,
+    StaminaNotifyDeduper,
+    build_run_report_message,
+    build_run_started_message,
+    build_stamina_warn_message,
+    build_step_done_message,
+    build_world_ready_message,
+    load_notifier_config,
+    send_notification,
+    send_notification_async,
+    should_dispatch,
+)
 from svhp.progress import (
     last_interrupted_step,
     load_daily_progress,
+    logical_date_str,
     reset_daily_progress,
 )
+from svhp.remote_view import RemoteViewServer, RemoteViewSnapshot
+from svhp.scheduler import (
+    CLI_HELP_SUMMARY,
+    EXIT_ALREADY_RUNNING,
+    EXIT_BAD_ARGS,
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_USER_STOP,
+    LaunchOptions,
+    SingleInstanceGuard,
+    load_schedule_store,
+    parse_gui_launch_args,
+)
 from svhp.tasks.daily import DAILY_STEPS, run_daily_steps
+from svhp.tasks.gift_data import (
+    BUY_PRIORITIES,
+    DAILY_PERSON_LIMIT,
+    MAX_COIN_VALUE,
+    MAX_GIFT_PEOPLE,
+    GiftConfig,
+    format_gift_config_summary,
+    normalize_gift_config,
+    parse_name_list,
+)
 from svhp.tasks.stamina import (
     CLAIM_MODES,
     COMBAT_MODES,
+    DAILY_RESET_HOUR_OPTIONS,
+    DEFAULT_DAILY_RESET_HOUR,
     DEFAULT_STAMINA_QUEUE,
     DEFAULT_STAMINA_TARGET,
     MAX_ROUNDS_SAFE,
     STAGE_TIERS,
     STAMINA_CATEGORIES,
     STAMINA_TARGETS,
+    WEEKDAY_LABELS_ZH,
     CombatConfig,
     StaminaPlanItem,
     StaminaPreset,
     active_stamina_override_counts,
     apply_stamina_target_overrides,
+    cleanup_weekly_preset_map_on_delete,
     combat_mode_label,
     format_stamina_queue,
     list_stamina_categories,
     normalize_combat_config,
+    normalize_daily_reset_hour,
     normalize_stamina_presets,
     normalize_stamina_queue,
+    normalize_weekly_preset_map,
     resolve_stamina_target,
+    resolve_weekly_stamina_queue,
     stage_tier_label,
     stamina_targets_by_category,
 )
@@ -188,6 +249,7 @@ STEP_COPY: dict[str, str] = {
     "todo": "城中漫游 · 任务奖励与活跃度礼盒",
     "estate": "城市地产 · 收益领取、协助一键续派与沙龙巡检",
     "battle_pass": "侦探行令 · 纪事领经验与升级补领",
+    "gift": "每日送礼 · 同谋赠礼（优先喜欢与专属，仅用背包礼物）",
 }
 _WEEKDAYS = "一二三四五六日"
 _RULES = (
@@ -218,6 +280,7 @@ class _Bridge(QObject):
     log_line = Signal(str, int)
     step_state = Signal(str, str, str)
     pipeline_item_state = Signal(str, str, str, str)  # (uid, task_id, state, detail)
+    world_ready = Signal(str)
     finished = Signal(bool, str)
     auto_activity_done = Signal(bool, str, object)  # (ok, msg, on_done_callback)
     simplified_checked = Signal()
@@ -254,9 +317,13 @@ class LauncherWindow(QMainWindow):
         ledger_path: Path | None = None,
         logs_dir: Path | None = None,
         pipelines_path: Path | None = None,
+        instance_guard: SingleInstanceGuard | None = None,
+        suppress_startup_stamina_notify: bool = False,
     ) -> None:
         super().__init__()
         enable_dpi_awareness()
+        self._instance_guard = instance_guard
+        self._suppress_startup_stamina_notify = bool(suppress_startup_stamina_notify)
         self._prefs_path = Path(prefs_path) if prefs_path is not None else LAUNCHER_PREFS_PATH
         self._progress_path = Path(progress_path) if progress_path is not None else DAILY_PROGRESS_PATH
         self._ledger_path = Path(ledger_path) if ledger_path is not None else DAILY_LEDGER_PATH
@@ -265,6 +332,37 @@ class LauncherWindow(QMainWindow):
             Path(pipelines_path)
             if pipelines_path is not None
             else (PIPELINES_PATH if prefs_path is None else (self._prefs_path.parent / "pipelines.json"))
+        )
+        self._notifier_path = (
+            NOTIFIER_CONFIG_PATH if prefs_path is None else (self._prefs_path.parent / "notifier.json")
+        )
+        self._schedules_path = (
+            SCHEDULES_PATH if prefs_path is None else (self._prefs_path.parent / "schedules.json")
+        )
+        self._notifier_config: NotifierConfig = load_notifier_config(self._notifier_path)
+        self._notifier_transport = None
+        self._progress_notifier = OrderedNotifyDispatcher()
+        self._stamina_notify_deduper = StaminaNotifyDeduper()
+        self._active_run_label: str = "日常"
+        self._active_run_is_trial: bool = False
+        self._active_run_skip_notify: bool = False
+        self._active_bot_ctx: BotContext | None = None
+        self._rv_lock = threading.Lock()
+        self._rv_state: dict[str, object] = {
+            "running": False,
+            "status_text": "就绪",
+            "task_label": "今日行程",
+            "started_at": None,
+            "steps": [],
+            "stamina_now": "待记录",
+            "stamina_full": "尚无记录",
+            "last_result": "",
+            "last_error_code": "",
+            "logs": deque(maxlen=30),
+        }
+        self._remote_view_server = RemoteViewServer(
+            snapshot_provider=self._build_remote_view_snapshot,
+            frame_provider=self._grab_remote_view_frame,
         )
         self._stamina_override_path = self._prefs_path.parent / "stamina_targets.json"
         apply_stamina_target_overrides(self._stamina_override_path)
@@ -282,10 +380,18 @@ class LauncherWindow(QMainWindow):
         self._initial_close_after = self._initial_post_action != "none"
         self._initial_stamina_target = prefs.stamina_target
         self._initial_combat = prefs.combat
+        self._initial_gift = normalize_gift_config(prefs.gift)
         self._initial_schedule_enabled = prefs.stamina_schedule_enabled
         self._initial_stamina_queue = prefs.stamina_queue or DEFAULT_STAMINA_QUEUE
+        self._manual_stamina_queue: tuple[StaminaPlanItem, ...] = self._initial_stamina_queue
         self._stamina_presets: list[StaminaPreset] = list(prefs.stamina_presets)
         self._active_stamina_preset: str = prefs.active_stamina_preset
+        self._initial_weekly_enabled: bool = bool(prefs.weekly_schedule_enabled)
+        self._weekly_preset_map: dict[str, str] = normalize_weekly_preset_map(prefs.weekly_preset_map)
+        self._initial_daily_reset_hour: int = normalize_daily_reset_hour(prefs.daily_reset_hour)
+        self._weekly_manual_override: bool = False
+        self._last_logical_day: str = logical_date_str(reset_hour=self._initial_daily_reset_hour)
+        self._quick_notify_testing: bool = False
         self._initial_liquid_glass = bool(prefs.liquid_glass)
         self._skip_disclaimer = bool(prefs.skip_disclaimer)
         self._simplified_combat_checked = bool(prefs.simplified_combat_checked)
@@ -295,6 +401,8 @@ class LauncherWindow(QMainWindow):
         self._initial_minimize_to_tray = bool(prefs.minimize_to_tray)
         self._initial_stamina_warn_threshold = normalize_stamina_warn_threshold(prefs.stamina_warn_threshold)
         self._initial_log_overlay_mode = normalize_log_overlay_mode(prefs.log_overlay_mode)
+        self._initial_capture_mode = normalize_capture_mode(prefs.capture_mode)
+        self._wgc_crash_recovered = consume_wgc_crash_sentinel(self._prefs_path.parent)
         self._initial_update_mirror_url = normalize_mirror_template(prefs.update_mirror_url)
         self._log_overlay = FloatingLogOverlay(mode=self._initial_log_overlay_mode)
         self._pending_update: UpdateCheckResult | None = None
@@ -312,6 +420,12 @@ class LauncherWindow(QMainWindow):
         self._tray_menu: QMenu | None = None
         self._tray_act_start: QAction | None = None
         self._tray_act_stop: QAction | None = None
+        self._launch_options: LaunchOptions = LaunchOptions()
+        self._cli_run_active: bool = False
+        self._cli_exit_after: bool = False
+        self._cli_no_countdown: bool = False
+        self._exit_code: int = EXIT_OK
+        self._auto_start_timer: QTimer | None = None
         T.set_liquid_glass(self._initial_liquid_glass)
 
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
@@ -328,6 +442,7 @@ class LauncherWindow(QMainWindow):
         self._bridge.log_line.connect(self._append_log)
         self._bridge.step_state.connect(self._on_step_state)
         self._bridge.pipeline_item_state.connect(self._on_pipeline_item_state)
+        self._bridge.world_ready.connect(self._on_world_ready)
         self._bridge.finished.connect(self._on_finished)
         self._bridge.auto_activity_done.connect(self._on_auto_activity_done)
         self._bridge.simplified_checked.connect(self._on_simplified_combat_checked)
@@ -406,6 +521,12 @@ class LauncherWindow(QMainWindow):
         self.pages.addWidget(codex_page)
         self._grip = QSizeGrip(root)
         self._grip.setFixedSize(14, 14)
+        if self._wgc_crash_recovered:
+            self._append_log(
+                "检测到上次启动任务时 WGC 原生画面捕获异常退出，已自动切换为「兼容模式（mss 前台抓图）」防闪退；"
+                "如需重新尝试 WGC 可前往「设置 → 画面捕获模式」切换。",
+                logging.WARNING,
+            )
 
     def _build_update_banner(self) -> QWidget:
         """主界面顶部温和的液银鎏金更新提示条（默认隐藏，绝不弹窗、绝不自动下载）。"""
@@ -658,6 +779,45 @@ class LauncherWindow(QMainWindow):
         q_outer.addLayout(ql_preset)
         self._refresh_stamina_preset_combo()
 
+        # 周历自动排班工具栏（按周一~周日自动切换排班预设 + 跨日刷新时刻 + 状态提示条）
+        ql_weekly = QHBoxLayout()
+        ql_weekly.setSpacing(8)
+        self.cb_weekly_schedule = DiamondCheck("按星期自动切换预设")
+        self.cb_weekly_schedule.setToolTip(
+            "开启后按周一～周日自动匹配对应的排班预设；当前会话若手动修改排班将视为临时覆盖，不被强行刷回"
+        )
+        self.cb_weekly_schedule.setChecked(self._initial_weekly_enabled)
+        self.cb_weekly_schedule.toggled.connect(self._on_weekly_schedule_toggled)
+        ql_weekly.addWidget(self.cb_weekly_schedule)
+
+        ql_weekly.addWidget(_label("每日刷新", "sans", 8.6, T.MIST))
+        self.combo_daily_reset_hour = QComboBox()
+        self.combo_daily_reset_hour.setMinimumWidth(112)
+        self.combo_daily_reset_hour.setToolTip("决定凌晨几点算作新的一天（同时用于按星期切预设和今日断点续跑），游戏一般为 04:00")
+        for rh in DAILY_RESET_HOUR_OPTIONS:
+            lbl_rh = f"{rh:02d}:00（推荐）" if rh == DEFAULT_DAILY_RESET_HOUR else f"{rh:02d}:00"
+            self.combo_daily_reset_hour.addItem(lbl_rh, rh)
+        rh_idx = self.combo_daily_reset_hour.findData(self._initial_daily_reset_hour)
+        if rh_idx >= 0:
+            self.combo_daily_reset_hour.setCurrentIndex(rh_idx)
+        self.combo_daily_reset_hour.currentIndexChanged.connect(self._on_daily_reset_hour_changed)
+        ql_weekly.addWidget(self.combo_daily_reset_hour)
+
+        self.btn_weekly_map_cfg = GoldButton("设置每周对应预设", compact=True)
+        self.btn_weekly_map_cfg.setMinimumWidth(128)
+        self.btn_weekly_map_cfg.setToolTip("为周一到周日分别指定默认套用的排班预设")
+        self.btn_weekly_map_cfg.clicked.connect(self.open_weekly_schedule_dialog)
+        ql_weekly.addWidget(self.btn_weekly_map_cfg)
+        ql_weekly.addStretch(1)
+        q_outer.addLayout(ql_weekly)
+
+        self.lbl_weekly_status = _label("", "sans", 8.6, T.GOLD_HI)
+        self.lbl_weekly_status.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_weekly_status.setWordWrap(True)
+        self.lbl_weekly_status.linkActivated.connect(self._on_weekly_status_link)
+        self.lbl_weekly_status.setVisible(self._initial_weekly_enabled)
+        q_outer.addWidget(self.lbl_weekly_status)
+
         self._queue_items_host = QWidget()
         self._queue_items_host.setStyleSheet("background: transparent;")
         self._queue_items_grid = QGridLayout(self._queue_items_host)
@@ -700,6 +860,92 @@ class LauncherWindow(QMainWindow):
             span = 2 if (total % 2 == 1 and i == total - 1) else 1
             grid.addWidget(card, i // 2, i % 2, 1, span)
         lay.addLayout(grid)
+
+        # 自动送礼轻量配置条（仅勾选「每日送礼」时展开；仅消耗背包礼物，不花古董币）
+        self.gift_bar = OrnateCard(notch=False, alpha=165, variant="silver")
+        gl_outer = QVBoxLayout(self.gift_bar)
+        gl_outer.setContentsMargins(16, 10, 16, 10)
+        gl_outer.setSpacing(6)
+        gl_top = QHBoxLayout()
+        gl_top.setSpacing(10)
+        gl_top.addWidget(_label("每日送礼偏好", "sans", 9.0, T.GOLD_HI, bold=True))
+        gl_top.addWidget(_label("人数", "sans", 8.6, T.SILVER))
+        self.spin_gift_people = QSpinBox()
+        self.spin_gift_people.setRange(1, MAX_GIFT_PEOPLE)
+        self.spin_gift_people.setSuffix(" 人")
+        self.spin_gift_people.setValue(self._initial_gift.max_people)
+        self.spin_gift_people.setFixedWidth(78)
+        self.spin_gift_people.valueChanged.connect(self._on_prefs_changed)
+        gl_top.addWidget(self.spin_gift_people)
+        gl_top.addWidget(_label("每人", "sans", 8.6, T.SILVER))
+        self.spin_gift_each = QSpinBox()
+        self.spin_gift_each.setRange(1, DAILY_PERSON_LIMIT)
+        self.spin_gift_each.setSuffix(" 件")
+        self.spin_gift_each.setValue(self._initial_gift.each_count)
+        self.spin_gift_each.setFixedWidth(78)
+        self.spin_gift_each.valueChanged.connect(self._on_prefs_changed)
+        gl_top.addWidget(self.spin_gift_each)
+        self.cb_gift_allow_normal = DiamondCheck("喜欢/专属不足时用普通礼物凑满")
+        self.cb_gift_allow_normal.setChecked(self._initial_gift.allow_normal_gift)
+        self.cb_gift_allow_normal.toggled.connect(self._on_prefs_changed)
+        gl_top.addWidget(self.cb_gift_allow_normal)
+        gl_top.addStretch(1)
+        gl_outer.addLayout(gl_top)
+
+        gl_bot = QHBoxLayout()
+        gl_bot.setSpacing(8)
+        gl_bot.addWidget(_label("指定角色", "sans", 8.5, T.MIST))
+        self.edit_gift_targets = QLineEdit("、".join(self._initial_gift.target_names))
+        self.edit_gift_targets.setPlaceholderText("留空按同谋顺序（如：阿芙、厄什栗）")
+        self.edit_gift_targets.editingFinished.connect(self._on_prefs_changed)
+        gl_bot.addWidget(self.edit_gift_targets, 1)
+        gl_bot.addWidget(_label("跳过角色", "sans", 8.5, T.MIST))
+        self.edit_gift_skips = QLineEdit("、".join(self._initial_gift.skip_names))
+        self.edit_gift_skips.setPlaceholderText("可选：永不送礼对象")
+        self.edit_gift_skips.editingFinished.connect(self._on_prefs_changed)
+        gl_bot.addWidget(self.edit_gift_skips, 1)
+        gl_outer.addLayout(gl_bot)
+
+        # 古董币自动购买补货（默认关闭，保护古董币余额）
+        gl_buy = QHBoxLayout()
+        gl_buy.setSpacing(8)
+        self.cb_gift_auto_buy = DiamondCheck("缺喜欢礼物时去「内幕交换」自动买")
+        self.cb_gift_auto_buy.setChecked(self._initial_gift.auto_buy)
+        self.cb_gift_auto_buy.toggled.connect(self._on_gift_buy_toggled)
+        gl_buy.addWidget(self.cb_gift_auto_buy)
+
+        self.combo_gift_buy_prio = QComboBox()
+        for pkey, plbl in BUY_PRIORITIES:
+            self.combo_gift_buy_prio.addItem(plbl, pkey)
+        pidx = self.combo_gift_buy_prio.findData(self._initial_gift.buy_priority)
+        if pidx >= 0:
+            self.combo_gift_buy_prio.setCurrentIndex(pidx)
+        self.combo_gift_buy_prio.currentIndexChanged.connect(self._on_prefs_changed)
+        gl_buy.addWidget(self.combo_gift_buy_prio, 1)
+
+        gl_buy.addWidget(_label("保底留", "sans", 8.4, T.MIST))
+        self.spin_gift_reserve = QSpinBox()
+        self.spin_gift_reserve.setRange(0, MAX_COIN_VALUE)
+        self.spin_gift_reserve.setSingleStep(10000)
+        self.spin_gift_reserve.setSpecialValueText("不留")
+        self.spin_gift_reserve.setValue(self._initial_gift.coin_reserve)
+        self.spin_gift_reserve.setFixedWidth(104)
+        self.spin_gift_reserve.valueChanged.connect(self._on_prefs_changed)
+        gl_buy.addWidget(self.spin_gift_reserve)
+
+        gl_buy.addWidget(_label("单次限额", "sans", 8.4, T.MIST))
+        self.spin_gift_limit = QSpinBox()
+        self.spin_gift_limit.setRange(0, MAX_COIN_VALUE)
+        self.spin_gift_limit.setSingleStep(10000)
+        self.spin_gift_limit.setSpecialValueText("不限")
+        self.spin_gift_limit.setValue(self._initial_gift.coin_limit)
+        self.spin_gift_limit.setFixedWidth(104)
+        self.spin_gift_limit.valueChanged.connect(self._on_prefs_changed)
+        gl_buy.addWidget(self.spin_gift_limit)
+        gl_outer.addLayout(gl_buy)
+        self._sync_gift_buy_widgets()
+        self.gift_bar.setVisible("gift" in self._initial_selected)
+        lay.addWidget(self.gift_bar)
 
         # 断点续跑提示条（仅当天有中断失败或部分完成记录时显示）
         self.resume_bar = OrnateCard(notch=False, alpha=175, variant="silver")
@@ -782,6 +1028,9 @@ class LauncherWindow(QMainWindow):
         outer_lay.addWidget(bar)
 
         self._loading_prefs = False
+        if self._initial_schedule_enabled and self._initial_weekly_enabled:
+            self._apply_weekly_preset_to_ui(save=False)
+        self._refresh_weekly_status_banner()
         self._sync_stamina_card_copy()
         self._update_count()
         self.refresh_resume_banner()
@@ -812,7 +1061,7 @@ class LauncherWindow(QMainWindow):
             legacy_selected_steps=list(self._initial_selected),
             summary_context_provider=lambda: (
                 self.selected_stamina_target(),
-                self.selected_stamina_queue() if self.cb_stamina_schedule.isChecked() else (),
+                self.effective_stamina_queue(),
                 self.cb_stamina_schedule.isChecked(),
             ),
         )
@@ -884,6 +1133,74 @@ class LauncherWindow(QMainWindow):
         row_l.addWidget(self.btn_manual_launcher)
         ll.addLayout(row_l)
         lay.addWidget(launch_card)
+
+        # 卡片零点五：定时自动运行
+        sched_card = OrnateCard(notch=False, alpha=170, variant="silver")
+        schl = QVBoxLayout(sched_card)
+        schl.setContentsMargins(22, 16, 22, 16)
+        schl.setSpacing(8)
+        schl.addWidget(_label("定时自动运行", "serif", 11.5, T.GOLD_HI, bold=True))
+        row_sch = QHBoxLayout()
+        row_sch.setSpacing(10)
+        self.lbl_schedule_hint = _label("", "sans", 8.8, T.SILVER)
+        self.lbl_schedule_hint.setWordWrap(True)
+        self.btn_schedule_task = GoldButton("管理定时计划", compact=True)
+        self.btn_schedule_task.setMinimumWidth(136)
+        self.btn_schedule_task.setToolTip("管理每天或每周的自动运行时间，并可直接试跑验证")
+        self.btn_schedule_task.clicked.connect(self.open_schedule_task_dialog)
+        row_sch.addWidget(self.lbl_schedule_hint, 1)
+        row_sch.addWidget(self.btn_schedule_task)
+        schl.addLayout(row_sch)
+        self._refresh_schedule_summary()
+        lay.addWidget(sched_card)
+
+        # 卡片零点七五：手机通知提醒
+        notify_card = OrnateCard(notch=False, alpha=170, variant="silver")
+        nl = QVBoxLayout(notify_card)
+        nl.setContentsMargins(22, 16, 22, 16)
+        nl.setSpacing(8)
+        nl.addWidget(_label("手机通知提醒", "serif", 11.5, T.GOLD_HI, bold=True))
+        row_ntf = QHBoxLayout()
+        row_ntf.setSpacing(10)
+        self.lbl_notifier_summary = _label(self._notifier_config.summary_text(), "sans", 8.8, T.SILVER)
+        self.lbl_notifier_summary.setWordWrap(True)
+        self.btn_notifier_config = GoldButton("设置手机通知", compact=True)
+        self.btn_notifier_config.setMinimumWidth(122)
+        self.btn_notifier_config.setToolTip("绑定微信、iPhone Bark、飞书、钉钉或企业微信，在手机接收运行结果")
+        self.btn_notifier_config.clicked.connect(self.open_notifier_dialog)
+        self.btn_notifier_test = GoldButton("发送测试消息", compact=True)
+        self.btn_notifier_test.setMinimumWidth(116)
+        self.btn_notifier_test.setToolTip("立即给已启用的接收方式发一条测试通知，确认手机可以收到")
+        self.btn_notifier_test.clicked.connect(self.test_remote_notify)
+        row_ntf.addWidget(self.lbl_notifier_summary, 1)
+        row_ntf.addWidget(self.btn_notifier_config)
+        row_ntf.addWidget(self.btn_notifier_test)
+        nl.addLayout(row_ntf)
+        lay.addWidget(notify_card)
+
+        # 卡片零点九：手机远程查看（只读网页看板，默认关闭）
+        rv_card = OrnateCard(notch=False, alpha=170, variant="silver")
+        rvl = QVBoxLayout(rv_card)
+        rvl.setContentsMargins(22, 16, 22, 16)
+        rvl.setSpacing(8)
+        rvl.addWidget(_label("手机远程查看（只读网页看板）", "serif", 11.5, T.GOLD_HI, bold=True))
+        row_rv = QHBoxLayout()
+        row_rv.setSpacing(10)
+        self.lbl_remote_view_summary = _label(
+            "未开启 · 开启后可用手机浏览器随时查看实时进度与游戏画面（只读不可操控，左下角 UID 自动遮挡）",
+            "sans",
+            8.8,
+            T.SILVER,
+        )
+        self.lbl_remote_view_summary.setWordWrap(True)
+        self.btn_remote_view = GoldButton("手机远程查看", compact=True)
+        self.btn_remote_view.setMinimumWidth(136)
+        self.btn_remote_view.setToolTip("开启或管理本地只读手机查看网页与 6 位配对码")
+        self.btn_remote_view.clicked.connect(self.open_remote_view_dialog)
+        row_rv.addWidget(self.lbl_remote_view_summary, 1)
+        row_rv.addWidget(self.btn_remote_view)
+        rvl.addLayout(row_rv)
+        lay.addWidget(rv_card)
 
         mode_card = OrnateCard(notch=False, alpha=170, variant="silver")
         ml = QVBoxLayout(mode_card)
@@ -1098,6 +1415,25 @@ class LauncherWindow(QMainWindow):
         row_log_ov.addWidget(self.combo_log_overlay)
         row_log_ov.addStretch(1)
         vl_vis.addLayout(row_log_ov)
+
+        row_cap = QHBoxLayout()
+        row_cap.setSpacing(12)
+        row_cap.addWidget(_label("画面捕获模式　　　", "sans", 9.5, T.IVORY))
+        self.combo_capture_mode = QComboBox()
+        self.combo_capture_mode.setMinimumWidth(330)
+        self.combo_capture_mode.setToolTip(
+            "默认「自动」优先使用 WGC 后台捕获，若本机显卡/系统不兼容导致启动闪退会自动降级为 mss；\n"
+            "若仍遇点开始任务闪退，请直接切为「兼容模式（mss 前台捕获）」即可稳定运行。"
+        )
+        for cap_key, cap_lbl in CAPTURE_MODES:
+            self.combo_capture_mode.addItem(cap_lbl, cap_key)
+        cidx_cap = self.combo_capture_mode.findData(self._initial_capture_mode)
+        if cidx_cap >= 0:
+            self.combo_capture_mode.setCurrentIndex(cidx_cap)
+        self.combo_capture_mode.currentIndexChanged.connect(self._on_capture_mode_changed)
+        row_cap.addWidget(self.combo_capture_mode)
+        row_cap.addStretch(1)
+        vl_vis.addLayout(row_cap)
 
         self.cb_liquid_glass = DiamondCheck("启用液态玻璃视觉效果")
         self.cb_liquid_glass.setToolTip("默认关闭；开启后将切换为半透明液银玻璃卡片、镜面折射高光与棱镜亮边，实时生效")
@@ -1519,6 +1855,37 @@ class LauncherWindow(QMainWindow):
             auto_night_time=self.cb_auto_night_time.isChecked() if hasattr(self, "cb_auto_night_time") else True,
         ))
 
+    def _sync_gift_buy_widgets(self) -> None:
+        if not hasattr(self, "cb_gift_auto_buy"):
+            return
+        on = bool(self.cb_gift_auto_buy.isChecked())
+        self.combo_gift_buy_prio.setEnabled(on)
+        self.spin_gift_reserve.setEnabled(on)
+        self.spin_gift_limit.setEnabled(on)
+
+    def _on_gift_buy_toggled(self) -> None:
+        self._sync_gift_buy_widgets()
+        self._on_prefs_changed()
+
+    def selected_gift_config(self) -> GiftConfig:
+        if not hasattr(self, "spin_gift_people"):
+            return self._initial_gift
+        return normalize_gift_config(
+            GiftConfig(
+                max_people=int(self.spin_gift_people.value()),
+                each_count=int(self.spin_gift_each.value()),
+                allow_normal_gift=bool(self.cb_gift_allow_normal.isChecked()),
+                target_names=parse_name_list(self.edit_gift_targets.text()),
+                skip_names=parse_name_list(self.edit_gift_skips.text()),
+                skip_max_level=self._initial_gift.skip_max_level,
+                wait_settlement=self._initial_gift.wait_settlement,
+                auto_buy=bool(self.cb_gift_auto_buy.isChecked()) if hasattr(self, "cb_gift_auto_buy") else self._initial_gift.auto_buy,
+                buy_priority=str(self.combo_gift_buy_prio.currentData() or "best") if hasattr(self, "combo_gift_buy_prio") else self._initial_gift.buy_priority,
+                coin_reserve=int(self.spin_gift_reserve.value()) if hasattr(self, "spin_gift_reserve") else self._initial_gift.coin_reserve,
+                coin_limit=int(self.spin_gift_limit.value()) if hasattr(self, "spin_gift_limit") else self._initial_gift.coin_limit,
+            )
+        )
+
     def selected_stamina_queue(self) -> tuple[StaminaPlanItem, ...]:
         if not hasattr(self, "queue_spins"):
             return ()
@@ -1528,6 +1895,44 @@ class LauncherWindow(QMainWindow):
             if name in self.queue_spins and int(self.queue_spins[name].value()) > 0
         ]
         return normalize_stamina_queue(items)
+
+    def selected_daily_reset_hour(self) -> int:
+        if hasattr(self, "combo_daily_reset_hour"):
+            return normalize_daily_reset_hour(self.combo_daily_reset_hour.currentData())
+        return normalize_daily_reset_hour(self._initial_daily_reset_hour)
+
+    def is_weekly_schedule_enabled(self) -> bool:
+        if hasattr(self, "cb_weekly_schedule"):
+            return self.cb_weekly_schedule.isChecked()
+        return bool(self._initial_weekly_enabled)
+
+    def resolve_weekly_status(
+        self,
+        *,
+        now: datetime | None = None,
+    ) -> tuple[tuple[StaminaPlanItem, ...], str, str, str]:
+        """解析当前周历排班状态（不修改界面状态，供运行时与 UI 状态条共用）。"""
+        fallback = self.selected_stamina_queue() if self._weekly_manual_override else (
+            self._manual_stamina_queue or self.selected_stamina_queue()
+        )
+        return resolve_weekly_stamina_queue(
+            self._weekly_preset_map,
+            self._stamina_presets,
+            fallback,
+            enabled=self.is_weekly_schedule_enabled(),
+            now=now,
+            reset_hour=self.selected_daily_reset_hour(),
+            manual_override=self._weekly_manual_override,
+        )
+
+    def effective_stamina_queue(self, *, now: datetime | None = None) -> tuple[StaminaPlanItem, ...]:
+        """返回当前实际用于执行与 Pipeline 跟随的历练排班队列。"""
+        if not hasattr(self, "cb_stamina_schedule") or not self.cb_stamina_schedule.isChecked():
+            return ()
+        if not self.is_weekly_schedule_enabled() or self._weekly_manual_override:
+            return self.selected_stamina_queue()
+        queue, _pname, _wday, _src = self.resolve_weekly_status(now=now)
+        return queue or self.selected_stamina_queue()
 
     def _on_liquid_glass_toggled(self, enabled: bool) -> None:
         glass = bool(enabled)
@@ -1600,16 +2005,27 @@ class LauncherWindow(QMainWindow):
 
     def current_prefs(self) -> LauncherPrefs:
         post_action = self.selected_post_run_action()
+        weekly_on = self.is_weekly_schedule_enabled()
+        # 未手动覆盖且周历命中预设时，持久化保留用户的手动回退排班，不被周历预览覆盖
+        if weekly_on and not self._weekly_manual_override:
+            _q, _pname, _wday, src = self.resolve_weekly_status()
+            saved_queue = self._manual_stamina_queue if src == "weekly_preset" else self.selected_stamina_queue()
+        else:
+            saved_queue = self.selected_stamina_queue()
         return LauncherPrefs(
             selected_steps=self.selected_step_ids(),
             launcher_path=self._launcher_path,
             close_game_after=post_action != "none",
             stamina_target=self.selected_stamina_target(),
             combat=self.selected_combat_config(),
+            gift=self.selected_gift_config(),
             stamina_schedule_enabled=self.cb_stamina_schedule.isChecked() if hasattr(self, "cb_stamina_schedule") else False,
-            stamina_queue=self.selected_stamina_queue(),
+            stamina_queue=saved_queue,
             stamina_presets=normalize_stamina_presets(getattr(self, "_stamina_presets", ())),
             active_stamina_preset=str(getattr(self, "_active_stamina_preset", "") or ""),
+            weekly_schedule_enabled=weekly_on,
+            weekly_preset_map=normalize_weekly_preset_map(self._weekly_preset_map),
+            daily_reset_hour=self.selected_daily_reset_hour(),
             liquid_glass=self.cb_liquid_glass.isChecked() if hasattr(self, "cb_liquid_glass") else self._initial_liquid_glass,
             skip_disclaimer=bool(getattr(self, "_skip_disclaimer", False)),
             simplified_combat_checked=bool(getattr(self, "_simplified_combat_checked", False)),
@@ -1625,7 +2041,21 @@ class LauncherWindow(QMainWindow):
             minimize_to_tray=self.cb_minimize_to_tray.isChecked() if hasattr(self, "cb_minimize_to_tray") else self._initial_minimize_to_tray,
             stamina_warn_threshold=self.selected_stamina_warn_threshold(),
             log_overlay_mode=self.selected_log_overlay_mode(),
+            capture_mode=self.selected_capture_mode(),
         )
+
+    def selected_capture_mode(self) -> str:
+        if hasattr(self, "combo_capture_mode"):
+            return normalize_capture_mode(self.combo_capture_mode.currentData())
+        return getattr(self, "_initial_capture_mode", DEFAULT_CAPTURE_MODE)
+
+    def _on_capture_mode_changed(self) -> None:
+        if not self._loading_prefs and self.selected_capture_mode() == "auto":
+            reset_wgc_crash_guard(self._prefs_path.parent)
+        self._on_prefs_changed()
+
+    def _preferred_capture_backend(self) -> str:
+        return "mss" if self.selected_capture_mode() == "mss" else "wgc"
 
     def selected_log_overlay_mode(self) -> str:
         if hasattr(self, "combo_log_overlay"):
@@ -1681,6 +2111,14 @@ class LauncherWindow(QMainWindow):
 
         self._check_stamina_overflow_warning(rec, now=now)
         self._update_tray_tooltip(rec)
+        with self._rv_lock:
+            self._rv_state["stamina_now"] = self.tile_stamina_now.lbl_val.text() if hasattr(self.tile_stamina_now, "lbl_val") else (
+                f"约 {rec.estimated_now} / {rec.cap}" if rec.has_record else "待记录"
+            )
+            self._rv_state["stamina_full"] = (
+                "已回满" if (rec.has_record and rec.is_full)
+                else (f"{format_countdown_hm(rec.seconds_to_full)}" if rec.has_record else "尚无记录")
+            )
 
         if reload:
             s = summarize_ledger(entries)
@@ -1694,7 +2132,7 @@ class LauncherWindow(QMainWindow):
     def refresh_resume_banner(self) -> None:
         if not hasattr(self, "resume_bar"):
             return
-        prog = load_daily_progress(self._progress_path)
+        prog = load_daily_progress(self._progress_path, reset_hour=self.selected_daily_reset_hour())
         done_count = sum(1 for v in prog.steps.values() if v == "done")
         failed_id = last_interrupted_step(prog)
         if not failed_id and done_count == 0:
@@ -1711,7 +2149,7 @@ class LauncherWindow(QMainWindow):
     def reset_today_progress(self) -> None:
         if self._is_running():
             return
-        reset_daily_progress(self._progress_path)
+        reset_daily_progress(self._progress_path, reset_hour=self.selected_daily_reset_hour())
         self.refresh_resume_banner()
         self._append_log("已重置今日断点进度。")
 
@@ -1760,7 +2198,11 @@ class LauncherWindow(QMainWindow):
             return
         ok, msg = self.backup_data_to_zip(Path(chosen))
         if ok:
-            show_info(self, "备份完成", msg)
+            show_info(
+                self,
+                "备份完成",
+                f"{msg}\n\n提示：为保护隐私，备份默认不包含远程推送密钥（notifier.json）。",
+            )
         else:
             show_warning(self, "备份失败", msg)
 
@@ -1773,6 +2215,9 @@ class LauncherWindow(QMainWindow):
             self._launcher_path = prefs.launcher_path
             self._stamina_presets = list(prefs.stamina_presets)
             self._active_stamina_preset = prefs.active_stamina_preset
+            self._manual_stamina_queue = prefs.stamina_queue or DEFAULT_STAMINA_QUEUE
+            self._weekly_preset_map = normalize_weekly_preset_map(prefs.weekly_preset_map)
+            self._weekly_manual_override = False
             self._skip_disclaimer = bool(prefs.skip_disclaimer)
             self._simplified_combat_checked = bool(prefs.simplified_combat_checked)
             self._ignored_update_version = normalize_version_tag(prefs.ignored_update_version)
@@ -1780,6 +2225,23 @@ class LauncherWindow(QMainWindow):
                 self.edit_update_mirror.setText(normalize_mirror_template(prefs.update_mirror_url))
             for sid, card in self.step_cards.items():
                 card.setChecked(sid in prefs.selected_steps)
+            gcfg = normalize_gift_config(prefs.gift)
+            self._initial_gift = gcfg
+            if hasattr(self, "spin_gift_people"):
+                self.spin_gift_people.setValue(gcfg.max_people)
+                self.spin_gift_each.setValue(gcfg.each_count)
+                self.cb_gift_allow_normal.setChecked(gcfg.allow_normal_gift)
+                self.edit_gift_targets.setText("、".join(gcfg.target_names))
+                self.edit_gift_skips.setText("、".join(gcfg.skip_names))
+                self.cb_gift_auto_buy.setChecked(gcfg.auto_buy)
+                gp_i = self.combo_gift_buy_prio.findData(gcfg.buy_priority)
+                if gp_i >= 0:
+                    self.combo_gift_buy_prio.setCurrentIndex(gp_i)
+                self.spin_gift_reserve.setValue(gcfg.coin_reserve)
+                self.spin_gift_limit.setValue(gcfg.coin_limit)
+                self._sync_gift_buy_widgets()
+            if hasattr(self, "gift_bar"):
+                self.gift_bar.setVisible("gift" in prefs.selected_steps)
             if hasattr(self, "pipeline_panel"):
                 self.pipeline_panel.reload_from_disk(legacy_selected_steps=prefs.selected_steps)
             self._refresh_stamina_category_combos(selected_target=prefs.stamina_target)
@@ -1787,6 +2249,12 @@ class LauncherWindow(QMainWindow):
             self.stamina_queue_bar.setVisible(bool(prefs.stamina_schedule_enabled))
             self._rebuild_queue_items(list(prefs.stamina_queue or DEFAULT_STAMINA_QUEUE))
             self._refresh_stamina_preset_combo()
+            if hasattr(self, "cb_weekly_schedule"):
+                self.cb_weekly_schedule.setChecked(bool(prefs.weekly_schedule_enabled))
+            if hasattr(self, "combo_daily_reset_hour"):
+                rh_i = self.combo_daily_reset_hour.findData(normalize_daily_reset_hour(prefs.daily_reset_hour))
+                if rh_i >= 0:
+                    self.combo_daily_reset_hour.setCurrentIndex(rh_i)
             post_act = normalize_post_run_action(prefs.post_run_action, legacy_close_game=prefs.close_game_after)
             self.cb_close_after.setChecked(post_act != "none")
             pidx = self.combo_post_action.findData(post_act)
@@ -1807,10 +2275,22 @@ class LauncherWindow(QMainWindow):
                 if oidx >= 0:
                     self.combo_log_overlay.setCurrentIndex(oidx)
                 self._log_overlay.set_mode(normalize_log_overlay_mode(prefs.log_overlay_mode))
+            if hasattr(self, "combo_capture_mode"):
+                cap_mode = normalize_capture_mode(prefs.capture_mode)
+                self._initial_capture_mode = cap_mode
+                cap_i = self.combo_capture_mode.findData(cap_mode)
+                if cap_i >= 0:
+                    self.combo_capture_mode.setCurrentIndex(cap_i)
         finally:
             self._loading_prefs = False
         self._update_count()
+        if self.cb_stamina_schedule.isChecked() and self.is_weekly_schedule_enabled():
+            self._apply_weekly_preset_to_ui(save=False)
+        self._refresh_weekly_status_banner()
         self._sync_stamina_card_copy()
+        self._notifier_config = load_notifier_config(self._notifier_path)
+        self._refresh_notifier_summary()
+        self._refresh_schedule_summary()
         self.refresh_resume_banner()
         self.refresh_ledger_stats(reload=True)
         self.refresh_status()
@@ -2036,11 +2516,12 @@ class LauncherWindow(QMainWindow):
         self._stamina_presets = list(normalize_stamina_presets(updated))
         self._active_stamina_preset = clean_name
         self._refresh_stamina_preset_combo()
+        self._refresh_weekly_status_banner()
         self._on_prefs_changed()
         self._append_log(f"已保存排班预设「{clean_name}」：{format_stamina_queue(queue)}")
         return True
 
-    def apply_stamina_preset(self, name: str) -> bool:
+    def apply_stamina_preset(self, name: str, *, mark_manual_override: bool = True) -> bool:
         """按名称套用已保存的排班预设。"""
         if self._is_running():
             return False
@@ -2048,16 +2529,20 @@ class LauncherWindow(QMainWindow):
         if preset is None:
             return False
         self._active_stamina_preset = preset.name
+        if mark_manual_override and self.is_weekly_schedule_enabled():
+            self._weekly_manual_override = True
         self._loading_prefs = True
         self._rebuild_queue_items(list(preset.queue))
         self._refresh_stamina_preset_combo()
         self._loading_prefs = False
-        self._on_stamina_target_changed()
+        self._manual_stamina_queue = preset.queue
+        self._refresh_weekly_status_banner()
+        self._on_stamina_target_changed(from_manual_queue=False)
         self._append_log(f"已切换排班预设「{preset.name}」：{format_stamina_queue(preset.queue)}")
         return True
 
     def delete_stamina_preset(self, name: str) -> bool:
-        """删除指定名称的排班预设并持久化。"""
+        """删除指定名称的排班预设，自动清理周历映射并持久化。"""
         if self._is_running():
             return False
         before = len(self._stamina_presets)
@@ -2066,9 +2551,121 @@ class LauncherWindow(QMainWindow):
             return False
         if self._active_stamina_preset == name:
             self._active_stamina_preset = ""
+        cleaned_map = cleanup_weekly_preset_map_on_delete(self._weekly_preset_map, name)
+        map_changed = cleaned_map != self._weekly_preset_map
+        self._weekly_preset_map = cleaned_map
+        if map_changed and self.is_weekly_schedule_enabled() and not self._weekly_manual_override:
+            self._apply_weekly_preset_to_ui(save=False)
         self._refresh_stamina_preset_combo()
+        self._refresh_weekly_status_banner()
         self._on_prefs_changed()
-        self._append_log(f"已删除排班预设「{name}」。")
+        extra = "（已同步清理周历映射）" if map_changed else ""
+        self._append_log(f"已删除排班预设「{name}」{extra}。")
+        return True
+
+    def _apply_weekly_preset_to_ui(self, *, save: bool = False, now: datetime | None = None) -> None:
+        """按当前周历设置将当日预设同步到队列界面（不标记为临时手动覆盖）。"""
+        queue, preset_name, _wday, src = self.resolve_weekly_status(now=now)
+        self._loading_prefs = True
+        try:
+            if src == "weekly_preset" and queue:
+                self._active_stamina_preset = preset_name
+                self._rebuild_queue_items(list(queue))
+            else:
+                self._rebuild_queue_items(list(self._manual_stamina_queue or DEFAULT_STAMINA_QUEUE))
+            self._refresh_stamina_preset_combo()
+        finally:
+            self._loading_prefs = False
+        self._refresh_weekly_status_banner(now=now)
+        self._sync_stamina_card_copy()
+        if save:
+            save_launcher_prefs(self.current_prefs(), self._prefs_path)
+
+    def _refresh_weekly_status_banner(self, *, now: datetime | None = None) -> None:
+        if not hasattr(self, "lbl_weekly_status"):
+            return
+        weekly_on = self.is_weekly_schedule_enabled()
+        self.lbl_weekly_status.setVisible(weekly_on)
+        if not weekly_on:
+            return
+        _q, preset_name, wday, src = self.resolve_weekly_status(now=now)
+        zh = WEEKDAY_LABELS_ZH.get(wday, wday)
+        rh = self.selected_daily_reset_hour()
+        mapped_raw = self._weekly_preset_map.get(wday, "")
+        if src == "manual_override":
+            base = f"原定「{html.escape(mapped_raw)}」" if mapped_raw else "手动排班"
+            self.lbl_weekly_status.setText(
+                f"今日按{zh}自动排班（{rh:02d}:00 刷新）：{base} · "
+                f'<span style="color:{T.AMBER}">当前为你手动调整的临时排班</span> '
+                f'<a href="restore_weekly" style="color:{T.GOLD_HI};text-decoration:underline">（恢复自动排班）</a>'
+            )
+        elif src == "weekly_preset":
+            self.lbl_weekly_status.setText(
+                f'<span style="color:{T.JADE}">●</span> 今日按{zh}自动排班（{rh:02d}:00 刷新）：'
+                f'已自动选用「<b>{html.escape(preset_name)}</b>」'
+            )
+        elif src == "fallback_missing":
+            self.lbl_weekly_status.setText(
+                f'<span style="color:{T.AMBER}">▲</span> 今日按{zh}自动排班（{rh:02d}:00 刷新）：'
+                f'原定预设「{html.escape(mapped_raw)}」已被删除，已改用当前手动排班'
+            )
+        else:
+            self.lbl_weekly_status.setText(
+                f"今日按{zh}自动排班（{rh:02d}:00 刷新）：未指定预设，沿用当前手动排班"
+            )
+
+    def _on_weekly_status_link(self, href: str) -> None:
+        if href == "restore_weekly":
+            self.restore_weekly_schedule()
+
+    def restore_weekly_schedule(self, *, now: datetime | None = None) -> None:
+        """清除当前会话的临时手动覆盖并立即恢复周历排班。"""
+        if self._is_running():
+            return
+        self._weekly_manual_override = False
+        self._apply_weekly_preset_to_ui(save=True, now=now)
+        self._append_log("已恢复按星期自动切换排班预设。")
+
+    def _on_weekly_schedule_toggled(self, on: bool) -> None:
+        self._weekly_manual_override = False
+        if on:
+            self._apply_weekly_preset_to_ui(save=False)
+        else:
+            self._loading_prefs = True
+            self._rebuild_queue_items(list(self._manual_stamina_queue or DEFAULT_STAMINA_QUEUE))
+            self._loading_prefs = False
+            self._refresh_weekly_status_banner()
+        self._sync_stamina_card_copy()
+        self._on_prefs_changed()
+
+    def _on_daily_reset_hour_changed(self) -> None:
+        if self.is_weekly_schedule_enabled() and not self._weekly_manual_override:
+            self._apply_weekly_preset_to_ui(save=False)
+        else:
+            self._refresh_weekly_status_banner()
+        self.refresh_resume_banner()
+        self._on_prefs_changed()
+
+    def open_weekly_schedule_dialog(self) -> bool:
+        """打开周一~周日排班预设映射配置弹窗。"""
+        if self._is_running():
+            return False
+        dlg = WeeklyScheduleDialog(
+            preset_names=[p.name for p in self._stamina_presets],
+            weekly_map=self._weekly_preset_map,
+            reset_hour=self.selected_daily_reset_hour(),
+            parent=self,
+        )
+        if dlg.exec() != int(QDialog.DialogCode.Accepted):
+            return False
+        self._weekly_preset_map = normalize_weekly_preset_map(dlg.result_map())
+        self._weekly_manual_override = False
+        if self.is_weekly_schedule_enabled():
+            self._apply_weekly_preset_to_ui(save=True)
+        else:
+            self._refresh_weekly_status_banner()
+            self._on_prefs_changed()
+        self._append_log("已保存周一～周日周历排班映射。")
         return True
 
     def _on_preset_combo_activated(self, idx: int) -> None:
@@ -2152,7 +2749,7 @@ class LauncherWindow(QMainWindow):
             sp.setSuffix(" 轮")
             sp.setValue(int(item.rounds))
             sp.setEnabled(not running)
-            sp.valueChanged.connect(self._on_stamina_target_changed)
+            sp.valueChanged.connect(lambda _v=0: self._on_stamina_target_changed(from_manual_queue=True))
             self.queue_spins[spec.name] = sp
             self._queue_order.append(spec.name)
             cl.addWidget(sp)
@@ -2197,7 +2794,7 @@ class LauncherWindow(QMainWindow):
         self._loading_prefs = True
         self._rebuild_queue_items(existing)
         self._loading_prefs = False
-        self._on_stamina_target_changed()
+        self._on_stamina_target_changed(from_manual_queue=True)
 
     def remove_stamina_queue_item(self, target_name: str) -> None:
         if self._is_running():
@@ -2210,7 +2807,7 @@ class LauncherWindow(QMainWindow):
         self._loading_prefs = True
         self._rebuild_queue_items(remaining)
         self._loading_prefs = False
-        self._on_stamina_target_changed()
+        self._on_stamina_target_changed(from_manual_queue=True)
 
     def clear_stamina_queue(self) -> None:
         if self._is_running():
@@ -2218,7 +2815,7 @@ class LauncherWindow(QMainWindow):
         self._loading_prefs = True
         self._rebuild_queue_items(())
         self._loading_prefs = False
-        self._on_stamina_target_changed()
+        self._on_stamina_target_changed(from_manual_queue=True)
 
     def _apply_default_queue(self) -> None:
         if self._is_running():
@@ -2226,7 +2823,7 @@ class LauncherWindow(QMainWindow):
         self._loading_prefs = True
         self._rebuild_queue_items(DEFAULT_STAMINA_QUEUE)
         self._loading_prefs = False
-        self._on_stamina_target_changed()
+        self._on_stamina_target_changed(from_manual_queue=True)
 
     def _on_stamina_schedule_toggled(self, on: bool) -> None:
         if hasattr(self, "stamina_queue_bar"):
@@ -2235,19 +2832,27 @@ class LauncherWindow(QMainWindow):
             self.combo_stamina_cat.setEnabled(not on and not self._is_running())
         if hasattr(self, "combo_stamina"):
             self.combo_stamina.setEnabled(not on and not self._is_running())
-        self._on_stamina_target_changed()
+        if on and self.is_weekly_schedule_enabled() and not self._weekly_manual_override:
+            self._apply_weekly_preset_to_ui(save=False)
+        self._on_stamina_target_changed(from_manual_queue=False)
 
     def _sync_stamina_card_copy(self) -> None:
         if hasattr(self, "lbl_queue_preview"):
-            q_all = self.selected_stamina_queue()
+            q_all = self.effective_stamina_queue() if (hasattr(self, "cb_stamina_schedule") and self.cb_stamina_schedule.isChecked()) else self.selected_stamina_queue()
             self.lbl_queue_preview.setText(f"顺序：{format_stamina_queue(q_all)}")
         if hasattr(self, "pipeline_panel"):
             self.pipeline_panel.refresh_summaries()
+        gift_card = self.step_cards.get("gift")
+        if gift_card is not None:
+            gift_summary = format_gift_config_summary(self.selected_gift_config())
+            gift_card.desc = f"同谋赠礼 · {gift_summary}"
+            gift_card.setToolTip(f"每日送礼（纯背包，不花古董币）：{gift_summary}")
+            gift_card.update()
         card = self.step_cards.get("stamina")
         if card is None:
             return
         sched_on = hasattr(self, "cb_stamina_schedule") and self.cb_stamina_schedule.isChecked()
-        queue = self.selected_stamina_queue() if sched_on else ()
+        queue = self.effective_stamina_queue() if sched_on else ()
         spec = resolve_stamina_target(self.selected_stamina_target())
         if sched_on and queue:
             prefix = "多本排班"
@@ -2279,7 +2884,12 @@ class LauncherWindow(QMainWindow):
             card.setToolTip(f"{prefix}：{full_queue_txt}")
         card.update()
 
-    def _on_stamina_target_changed(self) -> None:
+    def _on_stamina_target_changed(self, *, from_manual_queue: bool = False) -> None:
+        if from_manual_queue and not self._loading_prefs:
+            self._manual_stamina_queue = self.selected_stamina_queue()
+            if self.is_weekly_schedule_enabled():
+                self._weekly_manual_override = True
+                self._refresh_weekly_status_banner()
         self._sync_stamina_card_copy()
         self._on_prefs_changed()
 
@@ -2295,6 +2905,8 @@ class LauncherWindow(QMainWindow):
     def _on_prefs_changed(self) -> None:
         self._update_count()
         self._update_pipeline_footer()
+        if hasattr(self, "gift_bar") and "gift" in self.step_cards:
+            self.gift_bar.setVisible(self.step_cards["gift"].isChecked())
         if not self._loading_prefs:
             self._sync_stamina_card_copy()
             save_launcher_prefs(self.current_prefs(), self._prefs_path)
@@ -2362,7 +2974,25 @@ class LauncherWindow(QMainWindow):
         self._cached_auto_launcher = resolve_launcher_path(self._launcher_path or None)
         return self._cached_auto_launcher
 
+    def _check_logical_day_rollover(self, *, now: datetime | None = None) -> bool:
+        """检测常驻期间是否跨过用户设定的逻辑日刷新时刻，跨日时自动翻转周历与断点条。"""
+        if self._is_running():
+            return False
+        cur_day = logical_date_str(now=now, reset_hour=self.selected_daily_reset_hour())
+        if cur_day == self._last_logical_day:
+            return False
+        self._last_logical_day = cur_day
+        self._weekly_manual_override = False
+        if self.cb_stamina_schedule.isChecked() and self.is_weekly_schedule_enabled():
+            self._apply_weekly_preset_to_ui(save=False, now=now)
+        else:
+            self._refresh_weekly_status_banner(now=now)
+        self.refresh_resume_banner()
+        self._append_log(f"已跨入新逻辑日（{cur_day}），自动刷新周历排班与今日断点状态。")
+        return True
+
     def refresh_status(self, *, force_probe: bool = False) -> None:
+        self._check_logical_day_rollover()
         # 最小化或隐藏至托盘时仅更新精力推算与托盘提示，跳过所有不可见窗口枚举与 UI 刷新
         if not force_probe and (self.isMinimized() or (not self.isVisible() and self._auto_launcher_probe_ts > 0.0)):
             self.refresh_ledger_stats(reload=False)
@@ -2649,28 +3279,241 @@ class LauncherWindow(QMainWindow):
             body = f"当前预估精力约 {rec.estimated_now}/{rec.cap}（距回满约 {cd_txt}{f'，{clock_txt}' if clock_txt else ''}），建议安排清理。"
         self._append_log(f"精力提醒：{body}", logging.WARNING)
         self.notify_desktop("SilverRoutine · 精力溢出前提醒", body, critical=False)
+        if self._suppress_startup_stamina_notify or self._cli_run_active:
+            # 定时自动启动即将清体力，开机阶段跳过多余的「精力满」手机提醒并标记去重
+            self._stamina_notify_deduper.mark_sent(rec_stamp, threshold)
+            self._suppress_startup_stamina_notify = False
+            return True
+        if self._stamina_notify_deduper.should_send(rec_stamp, threshold):
+            cd_txt = "" if rec.is_full else format_countdown_hm(rec.seconds_to_full)
+            clock_txt = format_full_clock(rec.full_at, now=now) if rec.full_at else ""
+            nmsg = build_stamina_warn_message(
+                estimated_now=rec.estimated_now,
+                cap=rec.cap,
+                countdown_text=cd_txt,
+                full_clock_text=clock_txt,
+                is_full=rec.is_full,
+            )
+            cfg = self._notifier_config
+            ok_disp, _reason = should_dispatch(cfg, nmsg, now=now)
+            if ok_disp:
+                self._stamina_notify_deduper.mark_sent(rec_stamp, threshold)
+                send_notification_async(cfg, nmsg, transport=self._notifier_transport, now=now)
         return True
+
+    def _refresh_notifier_summary(self) -> None:
+        if hasattr(self, "lbl_notifier_summary"):
+            self.lbl_notifier_summary.setText(self._notifier_config.summary_text())
+
+    def open_notifier_dialog(self) -> bool:
+        """打开远程战报推送配置弹窗。"""
+        dlg = NotifierConfigDialog(
+            config_path=self._notifier_path,
+            transport=self._notifier_transport,
+            on_saved=self._on_notifier_config_saved,
+            on_log=self._append_log,
+            parent=self,
+        )
+        return dlg.exec() == int(QDialog.DialogCode.Accepted)
+
+    def _on_notifier_config_saved(self, cfg: NotifierConfig) -> None:
+        self._notifier_config = cfg.normalized()
+        self._refresh_notifier_summary()
+
+    def _refresh_remote_view_summary(self) -> None:
+        if not hasattr(self, "lbl_remote_view_summary"):
+            return
+        if not self._remote_view_server.is_running:
+            self.lbl_remote_view_summary.setText(
+                "未开启 · 开启后可用手机浏览器随时查看实时进度与游戏画面（只读不可操控，左下角 UID 自动遮挡）"
+            )
+            return
+        eps = self._remote_view_server.access_endpoints()
+        primary_url = eps[0].url if eps else f"http://127.0.0.1:{self._remote_view_server.port}"
+        self.lbl_remote_view_summary.setText(
+            f"已开启 · 访问地址 {primary_url} · 配对码 {self._remote_view_server.pair_code}（只读）"
+        )
+
+    def open_remote_view_dialog(self) -> bool:
+        """打开手机远程查看控制弹窗。"""
+        dlg = RemoteViewDialog(
+            self._remote_view_server,
+            on_log=self._append_log,
+            on_status_changed=self._refresh_remote_view_summary,
+            parent=self,
+        )
+        res = dlg.exec() == int(QDialog.DialogCode.Accepted)
+        self._refresh_remote_view_summary()
+        return res
+
+    def _build_remote_view_snapshot(self) -> RemoteViewSnapshot:
+        """线程安全地向手机远程看板返回当前纯 Python 状态快照（不触碰任何 Qt 控件）。"""
+        with self._rv_lock:
+            running = bool(self._rv_state.get("running", False))
+            started = self._rv_state.get("started_at")
+            elapsed = max(0.0, time.monotonic() - float(started)) if (running and isinstance(started, (int, float))) else 0.0
+            steps_raw = self._rv_state.get("steps") or []
+            logs_raw = self._rv_state.get("logs") or []
+            return RemoteViewSnapshot(
+                running=running,
+                status_text=str(self._rv_state.get("status_text") or ("运行中" if running else "就绪")),
+                task_label=str(self._rv_state.get("task_label") or "今日行程"),
+                elapsed_s=elapsed,
+                steps=tuple(dict(s) for s in steps_raw if isinstance(s, dict)),
+                stamina_now=str(self._rv_state.get("stamina_now") or "待记录"),
+                stamina_full=str(self._rv_state.get("stamina_full") or "尚无记录"),
+                last_result=str(self._rv_state.get("last_result") or ""),
+                last_error_code=str(self._rv_state.get("last_error_code") or ""),
+                logs=tuple(str(x) for x in logs_raw),
+            )
+
+    def _grab_remote_view_frame(self):
+        """按需获取一帧游戏画面（运行中优先复用当前帧零干扰，空闲时轻量截一帧即关，不抢焦点）。"""
+        ctx = self._active_bot_ctx
+        if ctx is not None:
+            lf = getattr(ctx, "last_frame", None)
+            if lf is not None and getattr(lf, "image", None) is not None:
+                return lf.image, ""
+        wins = find_game_windows(include_minimized=True)
+        if not wins:
+            return None, "游戏尚未启动"
+        w = wins[0]
+        if w.is_minimized:
+            return None, "游戏窗口当前已最小化，恢复窗口后可查看画面"
+        try:
+            src = open_window_source(w.hwnd, prefer="mss")
+            try:
+                frame = src.grab()
+                return frame.image, ""
+            finally:
+                src.close()
+        except Exception:  # noqa: BLE001
+            return None, "当前画面过渡中，稍后自动刷新"
+
+    def test_remote_notify(self):
+        if self._quick_notify_testing:
+            return None
+        if self._notifier_transport is None:
+            self._quick_notify_testing = True
+            if hasattr(self, "btn_notifier_test"):
+                self.btn_notifier_test.setEnabled(False)
+                self.btn_notifier_test.setText("测试中…")
+
+        def _done(_rep) -> None:
+            self._quick_notify_testing = False
+            if hasattr(self, "btn_notifier_test"):
+                self.btn_notifier_test.setEnabled(not self._is_running())
+                self.btn_notifier_test.setText("发送测试消息")
+
+        rep = trigger_quick_test_push(
+            self,
+            config=self._notifier_config,
+            config_path=self._notifier_path,
+            transport=self._notifier_transport,
+            on_log=self._append_log,
+            on_done=_done,
+        )
+        return rep
+
+    def _current_stamina_hint_text(self) -> str:
+        entries = getattr(self, "_ledger_entries", None)
+        if not entries:
+            return ""
+        rec = estimate_stamina_recovery(entries)
+        if not rec.has_record:
+            return ""
+        if rec.is_full:
+            return f"约 {rec.cap}/{rec.cap}（已回满）"
+        return f"约 {rec.estimated_now}/{rec.cap}（距回满约 {format_countdown_hm(rec.seconds_to_full)}）"
+
+    def _dispatch_remote_run_report(
+        self,
+        *,
+        ok: bool,
+        msg: str,
+        task_label: str,
+        elapsed_s: float,
+        is_trial: bool = False,
+        skip_notify: bool = False,
+        sync_wait: bool = False,
+        sync_deadline_s: float = 8.0,
+    ) -> None:
+        if skip_notify:
+            self._append_log("已按试跑设置跳过远程战报推送。")
+            return
+        cfg = self._notifier_config
+        code = extract_error_code(msg) if not ok else ""
+        nmsg = build_run_report_message(
+            ok=ok,
+            task_label=task_label,
+            summary=msg,
+            elapsed_s=elapsed_s,
+            error_code=code,
+            stamina_hint=self._current_stamina_hint_text(),
+            is_trial=is_trial,
+        )
+        ok_disp, _reason = should_dispatch(cfg, nmsg)
+        if not ok_disp:
+            return
+        if sync_wait:
+            budget = max(1.5, min(8.0, float(sync_deadline_s)))
+            self._append_log("收尾/退出前正在发送远程战报（上限 8 秒，失败不阻塞收尾）…")
+            rep = send_notification(
+                cfg,
+                nmsg,
+                transport=self._notifier_transport,
+                total_deadline_s=budget,
+            )
+            if rep.sent_count > 0:
+                self._append_log(
+                    f"远程战报推送结束：成功 {rep.ok_count}/{rep.sent_count} 渠道。",
+                    logging.INFO if rep.failed_count == 0 else logging.WARNING,
+                )
+        else:
+            send_notification_async(cfg, nmsg, transport=self._notifier_transport)
+
+    def _dispatch_remote_progress(self, nmsg) -> bool:
+        """按严格先后顺序在后台异步发送过程播报（启动 / 进主界面 / 每步完成），零阻塞主流程。"""
+        if self._active_run_skip_notify:
+            return False
+        return self._progress_notifier.enqueue(
+            self._notifier_config,
+            nmsg,
+            transport=self._notifier_transport,
+        )
+
+    def _on_world_ready(self, detail: str) -> None:
+        self._dispatch_remote_progress(
+            build_world_ready_message(
+                task_label=self._active_run_label or "日常",
+                detail=detail,
+                is_trial=self._active_run_is_trial,
+            )
+        )
 
     def _confirm_post_run_action(self, action: str, countdown_s: int) -> bool:
         """展示防误触倒计时弹窗，返回 True 表示确认执行该收尾动作。"""
         dlg = PostActionCountdownDialog(action, countdown_s=countdown_s, parent=self)
         return dlg.exec() == int(QDialog.DialogCode.Accepted)
 
-    def _execute_post_run_action(self, action: str) -> bool:
+    def _execute_post_run_action(self, action: str, *, no_countdown: bool = False) -> bool:
         """在日常全部成功后执行可选扩展收尾动作（退出软件 / 熄屏 / 休眠电脑）。"""
         act = normalize_post_run_action(action)
         if act in ("none", "close_game"):
             return False
-        countdown_map = {
-            "close_game_and_app": 10,
-            "turn_off_display": 10,
-            "sleep_pc": 30,
-        }
-        countdown_s = countdown_map.get(act, 15)
-        self._append_log(f"日常已完成，进入省心收尾倒计时（{countdown_s} 秒）：{post_run_action_label(act)}")
-        if not self._confirm_post_run_action(act, countdown_s):
-            self._append_log(f"已取消省心收尾动作：{post_run_action_label(act)}", logging.WARNING)
-            return False
+        if no_countdown:
+            self._append_log(f"日常已完成，按无倒计时模式立即执行省心收尾：{post_run_action_label(act)}")
+        else:
+            countdown_map = {
+                "close_game_and_app": 10,
+                "turn_off_display": 10,
+                "sleep_pc": 30,
+            }
+            countdown_s = countdown_map.get(act, 15)
+            self._append_log(f"日常已完成，进入省心收尾倒计时（{countdown_s} 秒）：{post_run_action_label(act)}")
+            if not self._confirm_post_run_action(act, countdown_s):
+                self._append_log(f"已取消省心收尾动作：{post_run_action_label(act)}", logging.WARNING)
+                return False
 
         if act == "close_game_and_app":
             self._append_log("正在按省心收尾设置自动退出 SilverRoutine……")
@@ -2688,6 +3531,173 @@ class LauncherWindow(QMainWindow):
             return ok
         return False
 
+    @property
+    def exit_code(self) -> int:
+        return self._exit_code
+
+    def _refresh_schedule_summary(self) -> None:
+        if not hasattr(self, "lbl_schedule_hint"):
+            return
+        store = load_schedule_store(self._schedules_path)
+        total = len(store.plans)
+        enabled = store.enabled_count()
+        self.lbl_schedule_hint.setText(
+            f"已启用 {enabled} / {total} 条定时计划 · 支持按每天或指定星期自动清日常，时间重叠时自动避让不重复启动。"
+        )
+
+    def open_schedule_task_dialog(self) -> bool:
+        """打开「多定时计划与一键试跑助手」弹窗。"""
+        names = self.pipeline_panel.profile_names() if hasattr(self, "pipeline_panel") else []
+        active_name = self.pipeline_panel.active_profile().name if hasattr(self, "pipeline_panel") else ""
+        default_after = self.selected_post_run_action()
+        if default_after == "none":
+            default_after = "close_game_and_app"
+        dlg = ScheduleTaskDialog(
+            pipeline_names=names,
+            default_pipeline=active_name,
+            default_after=default_after,
+            schedules_path=self._schedules_path,
+            on_log=self._append_log,
+            on_status_changed=self._refresh_schedule_summary,
+            on_trial_run=self._start_trial_run_from_dialog,
+            parent=self,
+        )
+        res = dlg.exec() == int(QDialog.DialogCode.Accepted)
+        self._refresh_schedule_summary()
+        return res
+
+    def _start_trial_run_from_dialog(self, opts: LaunchOptions) -> None:
+        if self._is_running():
+            show_warning(self, "任务运行中", "当前已有任务正在运行，请先停止后再试跑定时计划。")
+            return
+        self.schedule_cli_auto_run(opts)
+
+    def _finish_cli_preflight_error(self, message: str, *, code: int = EXIT_ERROR) -> None:
+        """命令行自动启动在预检阶段失败时的统一收尾：绝不卡阻塞弹窗，同步推送异常战报并按需退出。"""
+        self._exit_code = int(code)
+        self._cli_run_active = False
+        exit_after = self._cli_exit_after
+        self._cli_exit_after = False
+        self._cli_no_countdown = False
+        run_label = self._active_run_label or "日常"
+        is_trial = self._active_run_is_trial
+        skip_notify = self._active_run_skip_notify
+        self._active_run_label = "日常"
+        self._active_run_is_trial = False
+        self._active_run_skip_notify = False
+        self._append_log(f"命令行自动启动中止：{message}", logging.ERROR)
+        self._dispatch_remote_run_report(
+            ok=False,
+            msg=message,
+            task_label=run_label,
+            elapsed_s=0.0,
+            is_trial=is_trial,
+            skip_notify=skip_notify,
+            sync_wait=bool(exit_after),
+        )
+        if exit_after:
+            QTimer.singleShot(300, self.quit_application)
+
+    def _acquire_game_window(self, launcher_path: str | None, *, no_launch: bool, stop_check):
+        if no_launch:
+            wins = find_game_windows(include_minimized=True)
+            if not wins:
+                raise CaptureError("已指定 --no-launch，但未检测到运行中的《白银之城》窗口，请先手动打开游戏。")
+            return wins[0]
+        return ensure_game_running(launcher_path, stop_check=stop_check)
+
+    def schedule_cli_auto_run(self, opts: LaunchOptions) -> None:
+        """根据命令行参数安排自动启动（支持 --delay 缓冲与点击停止取消）。"""
+        self._launch_options = opts
+        if not opts.is_auto_run:
+            return
+        self._cli_run_active = True
+        self._cli_exit_after = bool(opts.exit_after)
+        self._cli_no_countdown = bool(opts.no_countdown)
+        self._active_run_is_trial = bool(opts.is_trial)
+        self._active_run_skip_notify = bool(opts.skip_notify)
+        self._active_run_label = (
+            f"方案「{opts.pipeline}」" if opts.run_mode == "pipeline" and opts.pipeline else ("任务编排" if opts.run_mode == "pipeline" else "日常")
+        )
+        self._exit_code = EXIT_OK
+
+        if self._auto_start_timer is not None:
+            self._auto_start_timer.stop()
+            self._auto_start_timer.deleteLater()
+            self._auto_start_timer = None
+
+        target_desc = (
+            f"任务编排「{opts.pipeline}」"
+            if opts.run_mode == "pipeline" and opts.pipeline
+            else ("任务编排（当前激活方案）" if opts.run_mode == "pipeline" else "今日行程（日常一条龙）")
+        )
+        delay_s = max(0, int(opts.delay_s))
+        if delay_s > 0:
+            self._append_log(
+                f"检测到命令行自动启动参数：将在 {delay_s} 秒后自动执行 {target_desc}（点击「停止」可取消）…"
+            )
+            self.btn_stop.setEnabled(True)
+            if hasattr(self, "btn_pipeline_stop"):
+                self.btn_pipeline_stop.setEnabled(True)
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(delay_s * 1000)
+            timer.timeout.connect(lambda o=opts: self.start_cli_auto_run(o))
+            self._auto_start_timer = timer
+            timer.start()
+        else:
+            QTimer.singleShot(0, lambda o=opts: self.start_cli_auto_run(o))
+
+    def start_cli_auto_run(self, opts: LaunchOptions) -> bool:
+        """立即执行命令行指定的自动任务（无人值守模式，不弹阻塞确认框）。"""
+        if self._auto_start_timer is not None:
+            self._auto_start_timer.stop()
+            self._auto_start_timer.deleteLater()
+            self._auto_start_timer = None
+        if not opts.is_auto_run:
+            return False
+        self._cli_run_active = True
+        self._cli_exit_after = bool(opts.exit_after)
+        self._cli_no_countdown = bool(opts.no_countdown)
+        self._active_run_is_trial = bool(opts.is_trial)
+        self._active_run_skip_notify = bool(opts.skip_notify)
+        self._active_run_label = (
+            f"方案「{opts.pipeline}」" if opts.run_mode == "pipeline" and opts.pipeline else ("任务编排" if opts.run_mode == "pipeline" else "日常")
+        )
+
+        if opts.run_mode == "pipeline":
+            self._switch_page(_PAGE_PIPELINE)
+            if opts.pipeline:
+                matched = self.pipeline_panel.select_profile_by_query(opts.pipeline)
+                if matched is None:
+                    avail = "、".join(self.pipeline_panel.profile_names())
+                    self._finish_cli_preflight_error(
+                        f"未找到名为「{opts.pipeline}」的任务编排方案（当前可用：{avail}）",
+                        code=EXIT_BAD_ARGS,
+                    )
+                    return False
+            return self.start_pipeline_run(
+                unattended=True,
+                no_launch=opts.no_launch,
+                post_action_override=opts.after,
+                no_countdown=opts.no_countdown,
+                exit_after=opts.exit_after,
+                is_trial=opts.is_trial,
+                skip_notify=opts.skip_notify,
+            )
+
+        self._switch_page(_PAGE_ITINERARY)
+        return self.start_run(
+            resume=opts.resume,
+            unattended=True,
+            no_launch=opts.no_launch,
+            post_action_override=opts.after,
+            no_countdown=opts.no_countdown,
+            exit_after=opts.exit_after,
+            is_trial=opts.is_trial,
+            skip_notify=opts.skip_notify,
+        )
+
     def _is_running(self) -> bool:
         return self._worker is not None and self._worker.is_alive()
 
@@ -2700,6 +3710,12 @@ class LauncherWindow(QMainWindow):
             self.btn_pipeline_stop.setEnabled(running)
         self.btn_auto_launcher.setEnabled(not running)
         self.btn_manual_launcher.setEnabled(not running)
+        if hasattr(self, "btn_schedule_task"):
+            self.btn_schedule_task.setEnabled(not running)
+        if hasattr(self, "btn_notifier_config"):
+            self.btn_notifier_config.setEnabled(not running)
+        if hasattr(self, "btn_notifier_test"):
+            self.btn_notifier_test.setEnabled(not running)
         self.cb_close_after.setEnabled(not running)
         if hasattr(self, "combo_post_action"):
             self.combo_post_action.setEnabled(not running)
@@ -2721,11 +3737,30 @@ class LauncherWindow(QMainWindow):
             self.combo_queue_preset.setEnabled(not running)
         if hasattr(self, "btn_queue_save_preset"):
             self.btn_queue_save_preset.setEnabled(not running)
+        if hasattr(self, "combo_capture_mode"):
+            self.combo_capture_mode.setEnabled(not running)
+        if hasattr(self, "spin_gift_people"):
+            self.spin_gift_people.setEnabled(not running)
+            self.spin_gift_each.setEnabled(not running)
+            self.cb_gift_allow_normal.setEnabled(not running)
+            self.edit_gift_targets.setEnabled(not running)
+            self.edit_gift_skips.setEnabled(not running)
+            self.cb_gift_auto_buy.setEnabled(not running)
+            buy_on = (not running) and self.cb_gift_auto_buy.isChecked()
+            self.combo_gift_buy_prio.setEnabled(buy_on)
+            self.spin_gift_reserve.setEnabled(buy_on)
+            self.spin_gift_limit.setEnabled(buy_on)
         if hasattr(self, "btn_queue_del_preset"):
             has_active = bool(self._active_stamina_preset and any(p.name == self._active_stamina_preset for p in self._stamina_presets))
             self.btn_queue_del_preset.setEnabled(not running and has_active)
         if hasattr(self, "btn_reload_targets"):
             self.btn_reload_targets.setEnabled(not running)
+        if hasattr(self, "cb_weekly_schedule"):
+            self.cb_weekly_schedule.setEnabled(not running)
+        if hasattr(self, "combo_daily_reset_hour"):
+            self.combo_daily_reset_hour.setEnabled(not running)
+        if hasattr(self, "btn_weekly_map_cfg"):
+            self.btn_weekly_map_cfg.setEnabled(not running)
         if hasattr(self, "btn_backup_data"):
             self.btn_backup_data.setEnabled(not running)
         if hasattr(self, "btn_restore_data"):
@@ -2758,20 +3793,40 @@ class LauncherWindow(QMainWindow):
         if hasattr(self, "_activities_page"):
             self._activities_page.set_auto_busy(running)
 
-    def start_run(self, *, resume: bool = False) -> None:
+    def start_run(
+        self,
+        *,
+        resume: bool = False,
+        unattended: bool = False,
+        no_launch: bool = False,
+        post_action_override: str | None = None,
+        no_countdown: bool = False,
+        exit_after: bool = False,
+        is_trial: bool = False,
+        skip_notify: bool = False,
+    ) -> bool:
         if self._is_running():
             if self._active_auto_task:
                 self._append_log(f"当前正在执行「{self._active_auto_task}」，请先停止后再启动日常行程。", logging.WARNING)
-                show_info(self, "实机操控占用中", f"当前正在执行独立玩法「{self._active_auto_task}」，请先停止后再开始日常。")
-            return
+                if not unattended:
+                    show_info(self, "实机操控占用中", f"当前正在执行独立玩法「{self._active_auto_task}」，请先停止后再开始日常。")
+            return False
         step_ids = self.selected_step_ids()
         err = validate_launch_options(step_ids)
         if err:
-            show_warning(self, "无法出发", err)
-            return
+            if unattended:
+                self._finish_cli_preflight_error(err, code=EXIT_BAD_ARGS)
+            else:
+                show_warning(self, "无法出发", err)
+            return False
 
         if not is_admin():
-            if not show_confirm(
+            if unattended:
+                self._append_log(
+                    "[SR-1001] 当前未以管理员权限运行，模拟点击可能被系统拦截（定时任务请确保已启用「使用最高权限运行」）。",
+                    logging.WARNING,
+                )
+            elif not show_confirm(
                 self,
                 "建议以管理员权限运行 [SR-1001]",
                 "[SR-1001] 《白银之城》官方启动器与游戏本体以管理员权限运行。\n"
@@ -2783,32 +3838,64 @@ class LauncherWindow(QMainWindow):
                 tone="warning",
                 default_cancel=True,
             ):
-                return
+                return False
 
-        if not find_game_windows(include_minimized=True) and resolve_launcher_path(self._launcher_path or None) is None:
-            show_warning(
-                self,
-                "未找到官方启动器 [SR-2001]",
-                "[SR-2001] 未检测到运行中的游戏，也未探测到 Launcher.exe。\n"
-                "请先前往左侧「设置」页点击「自动探查」或「手动选择」绑定官方启动器。",
+        if no_launch:
+            if not find_game_windows(include_minimized=True):
+                msg = "已指定 --no-launch，但未检测到运行中的《白银之城》窗口。"
+                if unattended:
+                    self._finish_cli_preflight_error(msg, code=EXIT_ERROR)
+                else:
+                    show_warning(self, "未检测到游戏窗口", msg)
+                return False
+        elif not find_game_windows(include_minimized=True) and resolve_launcher_path(self._launcher_path or None) is None:
+            msg = (
+                "[SR-2001] 未检测到运行中的游戏，也未探测到 Launcher.exe。"
+                "请先在「设置」页绑定官方启动器。"
             )
-            return
-        if not self._confirm_window_geometry_before_run():
-            return
+            if unattended:
+                self._finish_cli_preflight_error(msg, code=EXIT_ERROR)
+            else:
+                show_warning(
+                    self,
+                    "未找到官方启动器 [SR-2001]",
+                    "[SR-2001] 未检测到运行中的游戏，也未探测到 Launcher.exe。\n"
+                    "请先前往左侧「设置」页点击「自动探查」或「手动选择」绑定官方启动器。",
+                )
+            return False
+
+        if unattended:
+            wins = find_game_windows(include_minimized=False)
+            if wins:
+                geom = diagnose_window_geometry(wins[0].client_width, wins[0].client_height)
+                if not geom.ok:
+                    self._append_log(f"检测到非标准窗口 {wins[0].client_width}×{wins[0].client_height}，尝试自动调整为 16:9…", logging.WARNING)
+                    self.resize_game_window_to_16_9()
+        elif not self._confirm_window_geometry_before_run():
+            return False
 
         for card in self.step_cards.values():
             card.set_state("idle")
         self._stop_event.clear()
         self._current_step_id = ""
         self._run_started_at = time.monotonic()
+        self._cli_run_active = bool(unattended)
+        self._cli_exit_after = bool(exit_after)
+        self._cli_no_countdown = bool(no_countdown)
         orig_fg = get_foreground_window()
         launcher_path = self._launcher_path or None
-        post_action = self.selected_post_run_action()
+        post_action = (
+            normalize_post_run_action(post_action_override)
+            if post_action_override is not None
+            else self.selected_post_run_action()
+        )
         self._active_post_action = post_action
         close_after = post_action != "none"
         stamina_target = self.selected_stamina_target()
-        stamina_queue = self.selected_stamina_queue() if self.cb_stamina_schedule.isChecked() else ()
+        stamina_queue = self.effective_stamina_queue()
+        daily_reset_hour = self.selected_daily_reset_hour()
         combat_cfg = self.selected_combat_config()
+        gift_cfg = self.selected_gift_config()
         need_simplified_check = (
             not self._simplified_combat_checked
             and "stamina" in step_ids
@@ -2819,21 +3906,46 @@ class LauncherWindow(QMainWindow):
             if hasattr(self, "cb_retry_failed_step")
             else self._initial_retry_failed_step
         )
+        self._active_run_label = "日常"
+        self._active_run_is_trial = bool(is_trial)
+        self._active_run_skip_notify = bool(skip_notify)
         self._worker = threading.Thread(
             target=self._run_worker,
-            args=(step_ids, launcher_path, close_after, orig_fg, stamina_target, combat_cfg, resume, stamina_queue, need_simplified_check, retry_failed_step),
+            args=(step_ids, launcher_path, close_after, orig_fg, stamina_target, combat_cfg, resume, stamina_queue, need_simplified_check, retry_failed_step, no_launch, daily_reset_hour, gift_cfg),
             daemon=True,
         )
-        self._worker.start()
         self._set_running(True)
         self._log_overlay.set_mode(self.selected_log_overlay_mode())
         self._log_overlay.start_session("日常行程")
-        tag = "断点续跑" if resume else "出发"
+        tag = "断点续跑" if resume else ("定时出发" if unattended else "出发")
         target_label = f"排班 {format_stamina_queue(stamina_queue)}" if stamina_queue else stamina_target
         self._append_log(
             f"--- {tag}：日常行程 {' → '.join(step_ids)}"
             f"（历练：{target_label}，战斗：{combat_mode_label(combat_cfg.mode)} / 主C{combat_cfg.main_slot}号位）---"
         )
+        step_name_map = {s.id: s.name for s in DAILY_STEPS}
+        step_names_txt = " → ".join(step_name_map.get(sid, sid) for sid in step_ids)
+        with self._rv_lock:
+            self._rv_state["running"] = True
+            self._rv_state["status_text"] = "运行中"
+            self._rv_state["task_label"] = "今日行程"
+            self._rv_state["started_at"] = self._run_started_at
+            self._rv_state["last_error_code"] = ""
+            self._rv_state["steps"] = [
+                {"id": sid, "name": step_name_map.get(sid, sid), "state": "idle", "detail": ""}
+                for sid in step_ids
+            ]
+        self._worker.start()
+        trigger_lbl = "试跑启动" if is_trial else ("定时自动启动" if unattended else "手动启动")
+        self._dispatch_remote_progress(
+            build_run_started_message(
+                task_label="日常",
+                trigger_label=trigger_lbl,
+                plan_summary=f"{step_names_txt}（历练：{target_label}）",
+                is_trial=bool(is_trial),
+            )
+        )
+        return True
 
     def _run_worker(
         self,
@@ -2847,14 +3959,17 @@ class LauncherWindow(QMainWindow):
         stamina_queue: tuple[StaminaPlanItem, ...] = (),
         need_simplified_check: bool = False,
         retry_failed_step: bool = True,
+        no_launch: bool = False,
+        daily_reset_hour: int = DEFAULT_DAILY_RESET_HOUR,
+        gift_cfg: GiftConfig | None = None,
     ) -> None:
         source = None
         gw = None
         succeeded = False
         try:
             stop_check = lambda: self._stop_event.is_set() or is_stop_hotkey_pressed()
-            gw = ensure_game_running(launcher_path, stop_check=stop_check)
-            source = open_window_source(gw.hwnd, prefer="wgc")
+            gw = self._acquire_game_window(launcher_path, no_launch=no_launch, stop_check=stop_check)
+            source = open_window_source(gw.hwnd, prefer=self._preferred_capture_backend(), guard_dir=self._prefs_path.parent)
             backend = Win32Input(hwnd=gw.hwnd, auto_foreground=True, background_keys=True)
             ctx = BotContext(
                 source,
@@ -2863,20 +3978,24 @@ class LauncherWindow(QMainWindow):
                 stop_check=stop_check,
                 ensure_foreground=lambda: bring_to_foreground(gw.hwnd),
             )
+            self._active_bot_ctx = ctx
             summary = run_daily_steps(
                 ctx,
                 step_ids=step_ids,
                 on_step=self._bridge.step_state.emit,
+                on_world_ready=self._bridge.world_ready.emit,
                 auto_enter_world=True,
                 stamina_target=stamina_target,
                 stamina_queue=stamina_queue or None,
                 combat_config=combat_cfg,
+                gift_config=gift_cfg,
                 progress_path=self._progress_path,
                 ledger_path=self._ledger_path,
                 resume=resume,
                 ensure_simplified_setup=need_simplified_check,
                 on_simplified_checked=self._bridge.simplified_checked.emit,
                 retry_failed_step=retry_failed_step,
+                daily_reset_hour=daily_reset_hour,
             )
             succeeded = True
             if close_after:
@@ -2894,6 +4013,7 @@ class LauncherWindow(QMainWindow):
                 format_error_message(f"未预期异常：{exc}", task_id="daily", step_id=self._current_step_id),
             )
         finally:
+            self._active_bot_ctx = None
             if source is not None:
                 try:
                     source.close()
@@ -2905,20 +4025,40 @@ class LauncherWindow(QMainWindow):
                 except Exception:
                     pass
 
-    def start_pipeline_run(self) -> None:
+    def start_pipeline_run(
+        self,
+        *,
+        unattended: bool = False,
+        no_launch: bool = False,
+        post_action_override: str | None = None,
+        no_countdown: bool = False,
+        exit_after: bool = False,
+        is_trial: bool = False,
+        skip_notify: bool = False,
+    ) -> bool:
         """执行独立「任务编排」页当前激活的自由组合方案。"""
         if self._is_running():
             owner = self._active_auto_task or "日常行程"
             self._append_log(f"当前正在执行「{owner}」，请先停止后再启动任务方案。", logging.WARNING)
-            show_info(self, "实机操控占用中", f"当前正在执行「{owner}」，请先停止后再启动方案。")
-            return
+            if not unattended:
+                show_info(self, "实机操控占用中", f"当前正在执行「{owner}」，请先停止后再启动方案。")
+            return False
         items = self.selected_pipeline_items()
         if not items:
-            show_warning(self, "无法出发", "当前方案未勾选任何小任务，请至少勾选 1 项后再出发。")
-            return
+            msg = "当前方案未勾选任何小任务，请至少勾选 1 项后再出发。"
+            if unattended:
+                self._finish_cli_preflight_error(msg, code=EXIT_BAD_ARGS)
+            else:
+                show_warning(self, "无法出发", msg)
+            return False
 
         if not is_admin():
-            if not show_confirm(
+            if unattended:
+                self._append_log(
+                    "[SR-1001] 当前未以管理员权限运行，模拟点击可能被系统拦截（定时任务请确保已启用「使用最高权限运行」）。",
+                    logging.WARNING,
+                )
+            elif not show_confirm(
                 self,
                 "建议以管理员权限运行 [SR-1001]",
                 "[SR-1001] 《白银之城》官方启动器与游戏本体以管理员权限运行。\n"
@@ -2930,31 +4070,63 @@ class LauncherWindow(QMainWindow):
                 tone="warning",
                 default_cancel=True,
             ):
-                return
+                return False
 
-        if not find_game_windows(include_minimized=True) and resolve_launcher_path(self._launcher_path or None) is None:
-            show_warning(
-                self,
-                "未找到官方启动器 [SR-2001]",
-                "[SR-2001] 未检测到运行中的游戏，也未探测到 Launcher.exe。\n"
-                "请先前往左侧「设置」页点击「自动探查」或「手动选择」绑定官方启动器。",
+        if no_launch:
+            if not find_game_windows(include_minimized=True):
+                msg = "已指定 --no-launch，但未检测到运行中的《白银之城》窗口。"
+                if unattended:
+                    self._finish_cli_preflight_error(msg, code=EXIT_ERROR)
+                else:
+                    show_warning(self, "未检测到游戏窗口", msg)
+                return False
+        elif not find_game_windows(include_minimized=True) and resolve_launcher_path(self._launcher_path or None) is None:
+            msg = (
+                "[SR-2001] 未检测到运行中的游戏，也未探测到 Launcher.exe。"
+                "请先在「设置」页绑定官方启动器。"
             )
-            return
-        if not self._confirm_window_geometry_before_run():
-            return
+            if unattended:
+                self._finish_cli_preflight_error(msg, code=EXIT_ERROR)
+            else:
+                show_warning(
+                    self,
+                    "未找到官方启动器 [SR-2001]",
+                    "[SR-2001] 未检测到运行中的游戏，也未探测到 Launcher.exe。\n"
+                    "请先前往左侧「设置」页点击「自动探查」或「手动选择」绑定官方启动器。",
+                )
+            return False
+
+        if unattended:
+            wins = find_game_windows(include_minimized=False)
+            if wins:
+                geom = diagnose_window_geometry(wins[0].client_width, wins[0].client_height)
+                if not geom.ok:
+                    self._append_log(f"检测到非标准窗口 {wins[0].client_width}×{wins[0].client_height}，尝试自动调整为 16:9…", logging.WARNING)
+                    self.resize_game_window_to_16_9()
+        elif not self._confirm_window_geometry_before_run():
+            return False
 
         self.pipeline_panel.reset_all_states()
         self._stop_event.clear()
         self._current_step_id = ""
         self._run_started_at = time.monotonic()
+        self._cli_run_active = bool(unattended)
+        self._cli_exit_after = bool(exit_after)
+        self._cli_no_countdown = bool(no_countdown)
         orig_fg = get_foreground_window()
         launcher_path = self._launcher_path or None
-        post_action = self.selected_post_run_action()
+        post_action = (
+            normalize_post_run_action(post_action_override)
+            if post_action_override is not None
+            else self.selected_post_run_action()
+        )
         self._active_post_action = post_action
         close_after = post_action != "none"
         stamina_target = self.selected_stamina_target()
-        stamina_queue = self.selected_stamina_queue() if self.cb_stamina_schedule.isChecked() else ()
+        stamina_queue = self.effective_stamina_queue()
+        daily_reset_hour = self.selected_daily_reset_hour()
         combat_cfg = self.selected_combat_config()
+        gift_cfg = self.selected_gift_config()
         need_simplified_check = (
             not self._simplified_combat_checked
             and any(it.task_id == "stamina" for it in items)
@@ -2966,6 +4138,9 @@ class LauncherWindow(QMainWindow):
             else self._initial_retry_failed_step
         )
         profile_name = self.pipeline_panel.active_profile().name
+        self._active_run_label = f"方案「{profile_name}」"
+        self._active_run_is_trial = bool(is_trial)
+        self._active_run_skip_notify = bool(skip_notify)
         self._worker = threading.Thread(
             target=self._run_pipeline_worker,
             args=(
@@ -2979,15 +4154,39 @@ class LauncherWindow(QMainWindow):
                 stamina_queue,
                 need_simplified_check,
                 retry_failed_step,
+                no_launch,
+                daily_reset_hour,
+                gift_cfg,
             ),
             daemon=True,
         )
-        self._worker.start()
         self._set_running(True)
         self._log_overlay.set_mode(self.selected_log_overlay_mode())
         self._log_overlay.start_session(f"方案 · {profile_name}")
         names_chain = " → ".join(get_pipeline_task(it.task_id).name for it in items)
-        self._append_log(f"--- 出发：自由方案「{profile_name}」{names_chain} ---")
+        tag = "定时出发" if unattended else "出发"
+        self._append_log(f"--- {tag}：自由方案「{profile_name}」{names_chain} ---")
+        with self._rv_lock:
+            self._rv_state["running"] = True
+            self._rv_state["status_text"] = "运行中"
+            self._rv_state["task_label"] = f"方案「{profile_name}」"
+            self._rv_state["started_at"] = self._run_started_at
+            self._rv_state["last_error_code"] = ""
+            self._rv_state["steps"] = [
+                {"id": it.uid, "name": get_pipeline_task(it.task_id).name, "state": "idle", "detail": ""}
+                for it in items
+            ]
+        self._worker.start()
+        trigger_lbl = "试跑启动" if is_trial else ("定时自动启动" if unattended else "手动启动")
+        self._dispatch_remote_progress(
+            build_run_started_message(
+                task_label=f"方案「{profile_name}」",
+                trigger_label=trigger_lbl,
+                plan_summary=names_chain,
+                is_trial=bool(is_trial),
+            )
+        )
+        return True
 
     def _run_pipeline_worker(
         self,
@@ -3001,14 +4200,17 @@ class LauncherWindow(QMainWindow):
         stamina_queue: tuple[StaminaPlanItem, ...] = (),
         need_simplified_check: bool = False,
         retry_failed_step: bool = True,
+        no_launch: bool = False,
+        daily_reset_hour: int = DEFAULT_DAILY_RESET_HOUR,
+        gift_cfg: GiftConfig | None = None,
     ) -> None:
         source = None
         gw = None
         succeeded = False
         try:
             stop_check = lambda: self._stop_event.is_set() or is_stop_hotkey_pressed()
-            gw = ensure_game_running(launcher_path, stop_check=stop_check)
-            source = open_window_source(gw.hwnd, prefer="wgc")
+            gw = self._acquire_game_window(launcher_path, no_launch=no_launch, stop_check=stop_check)
+            source = open_window_source(gw.hwnd, prefer=self._preferred_capture_backend(), guard_dir=self._prefs_path.parent)
             backend = Win32Input(hwnd=gw.hwnd, auto_foreground=True, background_keys=True)
             ctx = BotContext(
                 source,
@@ -3017,15 +4219,18 @@ class LauncherWindow(QMainWindow):
                 stop_check=stop_check,
                 ensure_foreground=lambda: bring_to_foreground(gw.hwnd),
             )
+            self._active_bot_ctx = ctx
             summary = run_pipeline(
                 ctx,
                 items,
                 profile_name=profile_name,
                 on_item=self._bridge.pipeline_item_state.emit,
+                on_world_ready=self._bridge.world_ready.emit,
                 auto_enter_world=True,
                 stamina_target=stamina_target,
                 stamina_queue=stamina_queue or None,
                 combat_config=combat_cfg,
+                gift_config=gift_cfg,
                 progress_path=self._progress_path,
                 ledger_path=self._ledger_path,
                 data_dir=self._prefs_path.parent,
@@ -3033,6 +4238,7 @@ class LauncherWindow(QMainWindow):
                 ensure_simplified_setup=need_simplified_check,
                 on_simplified_checked=self._bridge.simplified_checked.emit,
                 retry_failed_step=retry_failed_step,
+                daily_reset_hour=daily_reset_hour,
             )
             succeeded = True
             if close_after:
@@ -3050,6 +4256,7 @@ class LauncherWindow(QMainWindow):
                 format_error_message(f"未预期异常：{exc}", task_id="daily", step_id=self._current_step_id),
             )
         finally:
+            self._active_bot_ctx = None
             if source is not None:
                 try:
                     source.close()
@@ -3106,11 +4313,11 @@ class LauncherWindow(QMainWindow):
             args=(activity_id, name, fn, launcher_path, orig_fg, on_done),
             daemon=True,
         )
-        self._worker.start()
         self._set_running(True)
         self._log_overlay.set_mode(self.selected_log_overlay_mode())
         self._log_overlay.start_session(name)
         self._append_log(f"--- 出发：独立玩法「{name}」（{activity_id}）---")
+        self._worker.start()
         return True
 
     def _run_auto_worker(self, activity_id: str, name: str, fn, launcher_path: str | None, orig_fg: int, on_done) -> None:
@@ -3120,7 +4327,7 @@ class LauncherWindow(QMainWindow):
         try:
             stop_check = lambda: self._stop_event.is_set() or is_stop_hotkey_pressed()
             gw = ensure_game_running(launcher_path, stop_check=stop_check)
-            source = open_window_source(gw.hwnd, prefer="wgc")
+            source = open_window_source(gw.hwnd, prefer=self._preferred_capture_backend(), guard_dir=self._prefs_path.parent)
             backend = Win32Input(hwnd=gw.hwnd, auto_foreground=True, background_keys=True)
             ctx = BotContext(
                 source,
@@ -3129,6 +4336,14 @@ class LauncherWindow(QMainWindow):
                 stop_check=stop_check,
                 ensure_foreground=lambda: bring_to_foreground(gw.hwnd),
             )
+            self._active_bot_ctx = ctx
+            with self._rv_lock:
+                self._rv_state["running"] = True
+                self._rv_state["status_text"] = "运行中"
+                self._rv_state["task_label"] = name
+                self._rv_state["started_at"] = self._run_started_at
+                self._rv_state["last_error_code"] = ""
+                self._rv_state["steps"] = [{"id": activity_id, "name": name, "state": "running", "detail": ""}]
             summary = fn(ctx)
             self._bridge.auto_activity_done.emit(True, str(summary or "已完成"), on_done)
         except (StopRequested, TaskTimeoutError, CaptureError, RuntimeError) as exc:
@@ -3154,6 +4369,7 @@ class LauncherWindow(QMainWindow):
                 on_done,
             )
         finally:
+            self._active_bot_ctx = None
             if source is not None:
                 try:
                     source.close()
@@ -3167,14 +4383,24 @@ class LauncherWindow(QMainWindow):
 
     def _on_auto_activity_done(self, ok: bool, msg: str, on_done) -> None:
         task_name = self._active_auto_task or "独立玩法"
+        elapsed_s = 0.0
         elapsed_suffix = ""
         if self._run_started_at is not None:
-            elapsed_suffix = f"（用时 {format_elapsed_duration(time.monotonic() - self._run_started_at)}）"
+            elapsed_s = max(0.0, time.monotonic() - self._run_started_at)
+            elapsed_suffix = f"（用时 {format_elapsed_duration(elapsed_s)}）"
             self._run_started_at = None
         self._active_auto_task = None
         self._worker = None
-        self._set_running(False)
         is_user_stop = (not ok) and (extract_error_code(msg) == "SR-9001")
+        with self._rv_lock:
+            self._rv_state["running"] = False
+            self._rv_state["status_text"] = "已完成" if ok else ("已手动停止" if is_user_stop else "异常中断")
+            self._rv_state["last_result"] = str(msg or "")
+            self._rv_state["last_error_code"] = "" if ok else extract_error_code(msg)
+            for item in self._rv_state.get("steps") or []:
+                if isinstance(item, dict) and item.get("state") == "running":
+                    item["state"] = "done" if ok else "failed"
+        self._set_running(False)
         lvl = logging.INFO if ok else (logging.WARNING if is_user_stop else logging.ERROR)
         self._append_log(
             f"=== {task_name} {'完成' if ok else '已停止'}{elapsed_suffix}：{msg} ===",
@@ -3182,6 +4408,13 @@ class LauncherWindow(QMainWindow):
         )
         self._log_overlay.end_session(ok, f"{task_name} {'完成' if ok else '已停止'}{elapsed_suffix}：{msg}")
         self._notify_run_finished(ok, msg, task_label=task_name, elapsed_suffix=elapsed_suffix)
+        self._dispatch_remote_run_report(
+            ok=ok,
+            msg=msg,
+            task_label=task_name,
+            elapsed_s=elapsed_s,
+            sync_wait=False,
+        )
         if callable(on_done):
             try:
                 on_done(ok, msg)
@@ -3190,6 +4423,21 @@ class LauncherWindow(QMainWindow):
         self.refresh_status()
 
     def request_stop(self) -> None:
+        if self._auto_start_timer is not None and self._auto_start_timer.isActive():
+            self._auto_start_timer.stop()
+            self._auto_start_timer.deleteLater()
+            self._auto_start_timer = None
+            self._cli_run_active = False
+            self._cli_exit_after = False
+            self._cli_no_countdown = False
+            self._active_run_is_trial = False
+            self._active_run_skip_notify = False
+            self._exit_code = EXIT_USER_STOP
+            self.btn_stop.setEnabled(False)
+            if hasattr(self, "btn_pipeline_stop"):
+                self.btn_pipeline_stop.setEnabled(False)
+            self._append_log("已取消定时自动出发等待。", logging.WARNING)
+            return
         self._stop_event.set()
         self._append_log("已请求停止，等待当前步骤安全退出……", logging.WARNING)
 
@@ -3199,17 +4447,54 @@ class LauncherWindow(QMainWindow):
         card = self.step_cards.get(step_id)
         if card is not None:
             card.set_state(state, detail)
+        with self._rv_lock:
+            for item in self._rv_state.get("steps") or []:
+                if isinstance(item, dict) and item.get("id") == step_id:
+                    item["state"] = state
+                    item["detail"] = str(detail or "")
+                    break
+        if state == "done" and "断点跳过" not in str(detail or ""):
+            step_name = next((s.name for s in DAILY_STEPS if s.id == step_id), step_id)
+            self._dispatch_remote_progress(
+                build_step_done_message(
+                    step_name=step_name,
+                    summary=detail,
+                    task_label=self._active_run_label or "日常",
+                    is_trial=self._active_run_is_trial,
+                )
+            )
 
     def _on_pipeline_item_state(self, uid: str, task_id: str, state: str, detail: str) -> None:
         if state == "running":
             self._current_step_id = task_id
         if hasattr(self, "pipeline_panel"):
             self.pipeline_panel.set_item_state(uid, state, detail)
+        with self._rv_lock:
+            for item in self._rv_state.get("steps") or []:
+                if isinstance(item, dict) and item.get("id") == uid:
+                    item["state"] = state
+                    item["detail"] = str(detail or "")
+                    break
+        if state == "done" and "断点跳过" not in str(detail or ""):
+            try:
+                task_name = get_pipeline_task(task_id).name
+            except Exception:
+                task_name = task_id
+            self._dispatch_remote_progress(
+                build_step_done_message(
+                    step_name=task_name,
+                    summary=detail,
+                    task_label=self._active_run_label or "任务编排",
+                    is_trial=self._active_run_is_trial,
+                )
+            )
 
     def _on_finished(self, ok: bool, msg: str) -> None:
+        elapsed_s = 0.0
         elapsed_suffix = ""
         if self._run_started_at is not None:
-            elapsed_suffix = f"（用时 {format_elapsed_duration(time.monotonic() - self._run_started_at)}）"
+            elapsed_s = max(0.0, time.monotonic() - self._run_started_at)
+            elapsed_suffix = f"（用时 {format_elapsed_duration(elapsed_s)}）"
             self._run_started_at = None
         is_user_stop = (not ok) and (extract_error_code(msg) == "SR-9001")
         lvl = logging.INFO if ok else (logging.WARNING if is_user_stop else logging.ERROR)
@@ -3229,18 +4514,65 @@ class LauncherWindow(QMainWindow):
         self._worker = None
         post_action = self._active_post_action
         self._active_post_action = "none"
+        run_label = self._active_run_label or "日常"
+        run_is_trial = self._active_run_is_trial
+        run_skip_notify = self._active_run_skip_notify
+        self._active_run_label = "日常"
+        self._active_run_is_trial = False
+        self._active_run_skip_notify = False
+        cli_active = self._cli_run_active
+        cli_exit_after = self._cli_exit_after
+        cli_no_countdown = self._cli_no_countdown
+        self._cli_run_active = False
+        self._cli_exit_after = False
+        self._cli_no_countdown = False
+        self._exit_code = EXIT_OK if ok else (EXIT_USER_STOP if is_user_stop else EXIT_ERROR)
+        with self._rv_lock:
+            self._rv_state["running"] = False
+            self._rv_state["status_text"] = "已完成" if ok else ("已手动停止" if is_user_stop else "异常中断")
+            self._rv_state["last_result"] = str(msg or "")
+            self._rv_state["last_error_code"] = "" if ok else extract_error_code(msg)
         self._set_running(False)
-        self._notify_run_finished(ok, msg, task_label="日常行程", elapsed_suffix=elapsed_suffix)
+        self._notify_run_finished(ok, msg, task_label=run_label, elapsed_suffix=elapsed_suffix)
         self.refresh_resume_banner()
         self.refresh_ledger_stats()
         self.refresh_status()
+        # 若即将执行退出/熄屏/休眠或 --exit-after，在收尾之前同步等待远程推送完成（上限 <= 8s，失败不阻塞）
+        need_sync_notify = bool(
+            (ok and post_action in ("close_game_and_app", "turn_off_display", "sleep_pc"))
+            or (cli_active and cli_exit_after)
+        )
+        waited_progress = 0.0
+        if self._notifier_config.on_progress and not run_skip_notify:
+            # 短暂等待最后一条过程播报发出，并将耗时计入总 8 秒上限内
+            waited_progress = self._progress_notifier.wait_idle(timeout_s=1.5)
+        self._dispatch_remote_run_report(
+            ok=ok,
+            msg=msg,
+            task_label=run_label,
+            elapsed_s=elapsed_s,
+            is_trial=run_is_trial,
+            skip_notify=run_skip_notify,
+            sync_wait=need_sync_notify,
+            sync_deadline_s=max(2.0, 8.0 - waited_progress),
+        )
+        triggered_quit = False
         if ok and post_action not in ("none", "close_game"):
-            self._execute_post_run_action(post_action)
+            executed = self._execute_post_run_action(post_action, no_countdown=cli_no_countdown)
+            triggered_quit = bool(executed and post_action == "close_game_and_app")
+        if cli_active and cli_exit_after and not triggered_quit:
+            self._append_log(f"命令行任务已结束（退出码={self._exit_code}），即将自动退出程序……")
+            QTimer.singleShot(600, self.quit_application)
 
     def _append_log(self, text: str, level: int = logging.INFO) -> None:
         if not (len(text) > 8 and text[2] == ":" and text[5] == ":"):
             text = f"{datetime.now():%H:%M:%S} {text}"
         self._session_log.write(text)
+        if "[实机]" not in text:
+            with self._rv_lock:
+                logs_buf = self._rv_state.get("logs")
+                if isinstance(logs_buf, deque):
+                    logs_buf.append(text)
         line = log_to_html(text, level)
         for view in (self.log_brief, self.log_full):
             view.appendHtml(line)
@@ -3269,6 +4601,10 @@ class LauncherWindow(QMainWindow):
             return
 
         self._stop_event.set()
+        if self._auto_start_timer is not None:
+            self._auto_start_timer.stop()
+            self._auto_start_timer.deleteLater()
+            self._auto_start_timer = None
         self._timer.stop()
         if hasattr(self, "_update_timer"):
             self._update_timer.stop()
@@ -3289,23 +4625,118 @@ class LauncherWindow(QMainWindow):
         if hasattr(self, "_activities_page"):
             self._activities_page.shutdown()
         self._session_log.close()
+        self._progress_notifier.shutdown()
+        self._remote_view_server.stop()
         logging.getLogger("svhp").removeHandler(self._log_handler)
+        if self._instance_guard is not None:
+            self._instance_guard.release()
+            self._instance_guard = None
         super().closeEvent(event)
 
 
-def launch_gui() -> int:
-    """启动 SVHP 「白银之城」风格启动器（未勾选不再弹出时展示启动免责声明）。"""
-    set_windows_app_user_model_id()
-    if QApplication.instance() is None:
-        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
-    app = QApplication.instance() or QApplication(sys.argv)
-    app_icon = load_app_icon()
-    if not app_icon.isNull():
-        app.setWindowIcon(app_icon)
-    win = LauncherWindow()
-    win.show()
-    if not win._skip_disclaimer:
-        if not win.show_disclaimer_dialog(startup=True):
-            win.quit_application()
-            return 0
-    return int(app.exec())
+def launch_gui(
+    argv: Sequence[str] | None = None,
+    *,
+    launch_options: LaunchOptions | None = None,
+    instance_guard: SingleInstanceGuard | None = None,
+    logs_dir: Path | None = None,
+) -> int:
+    """启动 SVHP 「白银之城」风格启动器（支持 EXE 命令行自动触发、单实例互斥与标准退出码）。"""
+    opts = launch_options if launch_options is not None else parse_gui_launch_args(argv)
+    if opts.show_help:
+        if sys.stdout is not None and hasattr(sys.stdout, "write"):
+            try:
+                print(CLI_HELP_SUMMARY)
+                return EXIT_OK
+            except Exception:
+                pass
+        set_windows_app_user_model_id()
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        show_info(None, "SilverRoutine 命令行参数说明", CLI_HELP_SUMMARY)
+        return EXIT_OK
+    if opts.parse_error:
+        if sys.stderr is not None and hasattr(sys.stderr, "write"):
+            try:
+                print(opts.parse_error, file=sys.stderr)
+                return EXIT_BAD_ARGS
+            except Exception:
+                pass
+        set_windows_app_user_model_id()
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        show_warning(None, "命令行启动参数错误", f"{opts.parse_error}\n\n{CLI_HELP_SUMMARY}")
+        return EXIT_BAD_ARGS
+
+    guard: SingleInstanceGuard | None = None
+    if opts.is_auto_run:
+        guard = instance_guard if instance_guard is not None else SingleInstanceGuard()
+        if not guard.acquire():
+            target_logs = Path(logs_dir) if logs_dir is not None else (LAUNCHER_PREFS_PATH.parent / "logs")
+            msg = (
+                f"检测到已有 SilverRoutine 定时任务正在运行（互斥锁：{guard.mutex_name}），"
+                f"本次命令行触发已优雅跳过以避免多计划重叠打架（退出码={EXIT_ALREADY_RUNNING}）。"
+            )
+            logging.getLogger("svhp").warning(msg)
+            try:
+                writer = SessionLogWriter(target_logs)
+                writer.write(f"{datetime.now():%H:%M:%S} {msg}")
+                writer.close()
+            except Exception:
+                pass
+            return EXIT_ALREADY_RUNNING
+
+    crash_fh = None
+    try:
+        import faulthandler
+
+        crash_log_dir = Path(logs_dir) if logs_dir is not None else (LAUNCHER_PREFS_PATH.parent / "logs")
+        crash_log_dir.mkdir(parents=True, exist_ok=True)
+        crash_fh = open(crash_log_dir / "crash_native.log", "a", encoding="utf-8")
+        faulthandler.enable(file=crash_fh, all_threads=True)
+    except Exception:
+        crash_fh = None
+
+    try:
+        set_windows_app_user_model_id()
+        if QApplication.instance() is None:
+            QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        app_icon = load_app_icon()
+        if not app_icon.isNull():
+            app.setWindowIcon(app_icon)
+        win = LauncherWindow(
+            instance_guard=guard,
+            suppress_startup_stamina_notify=bool(opts.is_auto_run),
+        )
+
+        if opts.is_auto_run and opts.minimized:
+            if win.cb_minimize_to_tray.isChecked() and win._tray is not None and win._tray.isVisible():
+                win.hide()
+            else:
+                win.showMinimized()
+        else:
+            win.show()
+
+        if not win._skip_disclaimer and not opts.skip_disclaimer:
+            if not win.show_disclaimer_dialog(startup=True):
+                win.quit_application()
+                return EXIT_OK
+
+        if opts.is_auto_run:
+            win.schedule_cli_auto_run(opts)
+
+        rc = int(app.exec())
+        return win.exit_code if opts.is_auto_run else rc
+    finally:
+        if guard is not None:
+            guard.release()
+        if crash_fh is not None:
+            try:
+                import faulthandler
+
+                faulthandler.disable()
+            except Exception:
+                pass
+            try:
+                crash_fh.close()
+            except Exception:
+                pass
