@@ -50,3 +50,23 @@ def test_plan_human_move_path_smooth_and_zero_delay_in_place():
     assert pts_far[-1] == (1280, 900)
     total_s = len(pts_far) * step_far
     assert 0.14 <= total_s <= 0.35
+
+
+def test_win32_input_instant_click_skips_human_move_and_hover(monkeypatch):
+    from svhp import input as inp_mod
+
+    sent: list[int] = []
+    moved: list[tuple[int, int]] = []
+    sleeps: list[float] = []
+
+    monkeypatch.setattr(inp_mod.Win32Input, "_ensure_front", lambda self: None)
+    monkeypatch.setattr(inp_mod.Win32Input, "_human_move", lambda self, x, y: (moved.append((x, y)), True)[1])
+    monkeypatch.setattr(inp_mod.Win32Input, "_send", staticmethod(lambda inp: sent.append(int(inp.mi.dwFlags))))
+    monkeypatch.setattr(inp_mod.time, "sleep", lambda s: sleeps.append(float(s)))
+
+    w = inp_mod.Win32Input.__new__(inp_mod.Win32Input)
+    w.click(960, 540, button="right", hold_s=0.035, instant=True)
+
+    assert moved == []
+    assert sent == [inp_mod._MOUSEEVENTF_RIGHTDOWN, inp_mod._MOUSEEVENTF_RIGHTUP]
+    assert sleeps == [0.035]

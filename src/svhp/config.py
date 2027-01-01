@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -38,6 +39,37 @@ DEFAULT_RADAR_FPS_TIER = "balanced"
 DEFAULT_POLL_INTERVAL_S = 0.25
 DEFAULT_WAIT_TIMEOUT_S = 10.0
 DEFAULT_CLICK_COOLDOWN_S = 0.4
+
+# 高性能识别模式（默认关闭，可通过 GUI 设置或环境变量 SVHP_PERF_MODE=high 启用）
+_HIGH_PERF_MODE: bool = os.environ.get("SVHP_PERF_MODE", "").strip().lower() in (
+    "1",
+    "true",
+    "high",
+    "on",
+    "yes",
+)
+
+
+def is_high_performance_mode() -> bool:
+    """返回当前是否启用高性能识别模式（多线程并行 OCR / 60fps 捕获 / 极速界面操作）。"""
+    return bool(_HIGH_PERF_MODE)
+
+
+def set_performance_mode(high: bool) -> bool:
+    """动态切换高性能识别模式，并同步调整 OpenCV 内部线程池规模。"""
+    global _HIGH_PERF_MODE
+    _HIGH_PERF_MODE = bool(high)
+    try:
+        import cv2
+
+        if _HIGH_PERF_MODE:
+            cores = os.cpu_count() or 8
+            cv2.setNumThreads(min(8, max(4, cores // 4)))
+        else:
+            cv2.setNumThreads(2)
+    except Exception:
+        pass
+    return _HIGH_PERF_MODE
 
 
 def _resolve_app_root() -> Path:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -22,6 +23,40 @@ log = logging.getLogger("svhp")
 
 MAX_MEMORY_RECORDS: int = 100
 DEFAULT_MEMORY_PATH: Path = DATA_DIR / "activities" / "redvine_memory.json"
+
+_INF_DESC_NOISE_KEYWORDS: tuple[str, ...] = (
+    "牌组", "可信度", "传闻", "倍率", "回合", "每当", "触发", "初始", "当前",
+    "商店", "卖出", "无法", "剩余", "每次", "永久", "点数", "花色", "额外",
+    "获得", "计分", "手牌", "出牌", "弃牌", "线索", "打出", "视为", "提高",
+    "降低", "增加", "减少", "重置",
+)
+
+
+def sanitize_informant_names(names: Sequence[str], *, limit: int = 10) -> tuple[str, ...]:
+    """过滤 OCR 弹窗读串混入的描述碎片与价签噪声，仅保留合理的知情者短名称并去重。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in names:
+        nm = str(raw or "").strip()
+        if not nm:
+            continue
+        compact = re.sub(r"\s+", "", nm)
+        if len(compact) < 2 or len(compact) > 12:
+            continue
+        if re.fullmatch(r"[\d¥￥$+\-×xX·.,:;!?()（）\[\]【】]+", compact):
+            continue
+        if re.fullmatch(r"[店¥￥]\d+", compact):
+            continue
+        if re.search(r"[xX×]\d", compact):
+            continue
+        if any(kw in compact for kw in _INF_DESC_NOISE_KEYWORDS):
+            continue
+        if nm not in seen:
+            seen.add(nm)
+            out.append(nm)
+        if len(out) >= limit:
+            break
+    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -63,7 +98,7 @@ class RunMemoryRecord:
             return None
         try:
             infs_raw = raw.get("informants") or ()
-            infs = tuple(str(x).strip() for x in infs_raw if str(x).strip())[:10]
+            infs = sanitize_informant_names(tuple(str(x) for x in infs_raw), limit=10)
             upg_raw = raw.get("upgraded_hands") or {}
             upg: dict[str, int] = {}
             if isinstance(upg_raw, Mapping):
@@ -150,7 +185,7 @@ def build_run_memory_record(
     ts: str | None = None,
 ) -> RunMemoryRecord:
     """在单局结算时规范构造一条战局记忆记录（若缺少流派/复盘则自动归纳）。"""
-    clean_infs = tuple(str(n).strip() for n in informant_names if str(n).strip())[:8]
+    clean_infs = sanitize_informant_names(informant_names, limit=8)
     clean_upg = {str(k): int(v) for k, v in upgraded_hands.items() if int(v) > 0}
     inferred_arch = str(archetype or "").strip()
     if not inferred_arch:

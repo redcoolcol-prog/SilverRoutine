@@ -327,13 +327,13 @@ class RedvinePanel(QWidget):
         ai_head = QHBoxLayout()
         ai_head.addWidget(_label("AI 战略大脑与战局记忆", 11.5, T.GOLD_HI, bold=True, kind="serif"))
         ai_head.addStretch(1)
-        self.lbl_ai_badge = _label("本地精算模式", 8.6, T.MIST, bold=True)
+        self.lbl_ai_badge = _label("本地固定算法模式", 8.6, T.MIST, bold=True)
         ai_head.addWidget(self.lbl_ai_badge)
         al.addLayout(ai_head, 0, 0, 1, 4)
 
         ai_desc = _label(
-            "商店阶段调用 OpenAI 兼容模型规划阵容、经济利息、流派转型、位置排位与换购，并结合最近 100 局战局记忆（检索 Top-3 相似局）持续优化；"
-            "牌桌可自由选择「全程 AI（含完整记牌器）」「仅生死局复核」或「本地精算」，超时或异常自动降级。",
+            "默认关闭 AI 时使用内置「本地固定算法」（零 API 费用、毫秒级响应，融合历史胜局的流派推演、利息/满槽换购、实测均分与本地词条编译）；"
+            "如需外接大模型，可勾选开启 OpenAI 兼容接口，超时或异常将自动回退本地固定算法。",
             8.7,
             T.MIST,
         )
@@ -658,7 +658,7 @@ class RedvinePanel(QWidget):
         )
         if not ai.enabled:
             self.lbl_ai_badge.setStyleSheet(f"color: {T.MIST}; background: transparent;")
-            self.lbl_ai_badge.setText("本地精算模式")
+            self.lbl_ai_badge.setText("本地固定算法模式")
             if not self._ai_testing and not self._ai_fetching_models and not is_test_result:
                 self.lbl_ai_status.setStyleSheet(f"color: {T.MIST}; background: transparent;")
                 self.lbl_ai_status.setText("AI 状态：未启用（填写接口与 Key 后可点「检测 Key / 获取模型」选择模型）")

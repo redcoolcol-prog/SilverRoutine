@@ -22,6 +22,7 @@ from svhp.gui.widgets import GoldButton, OrnateCard
 
 from .config import (
     CARD_STRATEGY_OPTIONS,
+    COMBAT_PRESET_OPTIONS,
     DIFFICULTY_OPTIONS,
     DOOR_PRESET_OPTIONS,
     INCENTIVE_MODE_OPTIONS,
@@ -31,6 +32,7 @@ from .config import (
     load_hilbert_config,
     save_hilbert_config,
 )
+from .profiles import list_build_profile_options, load_build_profiles
 from .runner import run_hilbert
 
 
@@ -152,7 +154,7 @@ class HilbertPanel(QWidget):
         self.chk_supply_heal.setChecked(cfg.supply_heal)
         form.addRow(_make_label("补给回血", 9.2), self.chk_supply_heal)
 
-        self.chk_supply_buy = QCheckBox("补给商店有局内币就买（按 催化剂 → 礼宾卡 → 纪念品 顺序，买完自动绕开 NPC）")
+        self.chk_supply_buy = QCheckBox("补给商店按角色构筑智能选购（检视效果避开陷阱与低收益，支持外部 JSON 扩展）")
         self.chk_supply_buy.setChecked(cfg.supply_buy)
         form.addRow(_make_label("补给购物", 9.2), self.chk_supply_buy)
 
@@ -163,6 +165,22 @@ class HilbertPanel(QWidget):
         self.chk_auto_defend = QCheckBox("战斗中自动响应子弹时间（红光 Shift 闪避 / 黄光右键化解）")
         self.chk_auto_defend.setChecked(cfg.auto_defend)
         form.addRow(_make_label("战斗应对", 9.2), self.chk_auto_defend)
+
+        self.cmb_combat_preset = QComboBox()
+        self.cmb_combat_preset.setMaximumWidth(500)
+        for key, label in COMBAT_PRESET_OPTIONS:
+            self.cmb_combat_preset.addItem(label, key)
+        self.cmb_combat_preset.setCurrentIndex(max(0, self.cmb_combat_preset.findData(cfg.combat_preset)))
+        form.addRow(_make_label("主控预设", 9.2), self.cmb_combat_preset)
+
+        self.cmb_build_profile = QComboBox()
+        self.cmb_build_profile.setMaximumWidth(500)
+        loaded_profiles = load_build_profiles([self._prefs_path.parent / "hilbert_profiles.json", self._prefs_path.parent / "hilbert_profiles.d"])
+        for key, label in list_build_profile_options(loaded_profiles):
+            self.cmb_build_profile.addItem(label, key)
+        bp_idx = self.cmb_build_profile.findData(cfg.build_profile)
+        self.cmb_build_profile.setCurrentIndex(bp_idx if bp_idx >= 0 else 0)
+        form.addRow(_make_label("构筑策略", 9.2), self.cmb_build_profile)
 
         self.chk_ensure_simplified = QCheckBox("大世界/菜单起步时自动核验开启游戏内「简化战斗」设置（每轮最多检一次）")
         self.chk_ensure_simplified.setChecked(cfg.ensure_simplified_combat)
@@ -202,6 +220,8 @@ class HilbertPanel(QWidget):
             self.cmb_door_preset,
             self.cmb_card_strategy,
             self.cmb_incentive,
+            self.cmb_combat_preset,
+            self.cmb_build_profile,
         ):
             combo.currentIndexChanged.connect(lambda _i: self.save_config())
         self.spn_rounds.valueChanged.connect(lambda _v: self.save_config())
@@ -231,6 +251,8 @@ class HilbertPanel(QWidget):
             auto_claim_rewards=bool(self.chk_auto_claim.isChecked()),
             auto_defend=bool(self.chk_auto_defend.isChecked()),
             ensure_simplified_combat=bool(self.chk_ensure_simplified.isChecked()),
+            combat_preset=str(self.cmb_combat_preset.currentData() or "general"),
+            build_profile=str(self.cmb_build_profile.currentData() or "auto"),
         )
 
     def save_config(self) -> HilbertConfig:

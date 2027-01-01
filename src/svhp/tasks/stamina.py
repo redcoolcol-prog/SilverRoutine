@@ -15,9 +15,10 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from svhp.capture import BlackFrameError
+from svhp.capture import BlackFrameError, fast_capture_mode
 from svhp.coords import NormBox
 from svhp.engine import BotContext, TaskTimeoutError, register_task
+from svhp.tasks.defend_templates import match_defend_prompt_fast
 from svhp.tasks.nav import ROI_HUD_KEYS, detect_page
 from svhp.tasks.stamina_data import (
     BUILTIN_STAMINA_CATEGORIES,
@@ -90,7 +91,7 @@ ROI_STAGE_ENTER: NormBox = (0.74, 0.84, 0.98, 0.96)      # 选阶页右下「进
 ROI_TEAM_START: NormBox = (0.78, 0.84, 0.99, 0.97)       # 搭档编队确认页右下「开始战斗」（重案回顾等）
 ROI_COMBAT_OBJ: NormBox = (0.01, 0.21, 0.24, 0.31)       # 战斗左侧「击败所有敌人：x/y / 击败“xxx” / 历练完成」
 ROI_COMBAT_HINTS: NormBox = (0.90, 0.45, 0.99, 0.66)     # 战斗右侧「简化模式 / 锁定 / 化解 / 闪避」
-ROI_DEFEND_PROMPT: NormBox = (0.38, 0.44, 0.62, 0.76)    # 简化模式子弹时间中央「化解 / 闪避」提示
+ROI_DEFEND_PROMPT: NormBox = (0.43, 0.58, 0.57, 0.75)    # 简化模式子弹时间中央「化解 / 闪避」精准区（避开上方敌方血条与伤害飘字）
 ROI_REWARD_MARKER: NormBox = (0.16, 0.14, 0.84, 0.72)    # 战后视野中景短距离光团标记（避开左侧主线距离）
 ROI_REWARD_GLOW: NormBox = (0.10, 0.18, 0.90, 0.66)      # 战后蓝紫白发光奖励无限环视觉检测区（避开四周HUD与底部地砖反光）
 ROI_POPUP_STAMINA: NormBox = (0.86, 0.02, 0.99, 0.09)    # 领奖倍率弹窗右上精力
@@ -203,10 +204,25 @@ def is_simplified_combat(image: np.ndarray, ocr: OcrEngine) -> bool:
 
 
 def find_defend_prompt(image: np.ndarray, ocr: OcrEngine) -> str | None:
-    """检测简化模式子弹时间中央应对提示：返回 'dodge'（红光闪避）/ 'parry'（黄光化解）或 None。"""
-    lines = ocr.read(image, roi=ROI_DEFEND_PROMPT)
-    # 红光攻击无法化解只能闪避，优先级更高
-    if find_text(lines, ["闪避"], min_confidence=0.65) is not None:
+    """检测简化模式子弹时间中央应对提示：返回 'dodge'（红光闪避）/ 'parry'（黄光化解）或 None。
+
+    两级融合极速检测：
+    1) 优先走 ~0.24ms 内置中值图标/文字模板（像素锁定中央鼠标右键「化解」与黑底 [Shift]「闪避」键帽，
+       抗火焰/爆光且彻底过滤淡出残影，99% 常规战斗帧零 OCR 开销，支持 60Hz 逐帧轮询）；
+    2) 仅在强爆白闪光灰区（或离线测试替身 OCR）回退到紧凑 ROI OCR（同时识别「闪避 / Shift」与「化解」）。
+    """
+    fast_hit, need_ocr = match_defend_prompt_fast(image)
+    if fast_hit is not None:
+        return fast_hit
+
+    if isinstance(ocr, OcrEngine):
+        if not need_ocr:
+            return None
+        lines = ocr.read(image, roi=ROI_DEFEND_PROMPT, use_cache=False, scale=0.75)
+    else:
+        lines = ocr.read(image, roi=ROI_DEFEND_PROMPT)
+    # 红光攻击无法化解只能闪避，优先级更高（同时兜底黑底白字 Shift 键帽防火焰遮挡「闪避」小字）
+    if find_text(lines, ["闪避", "SHIFT"], min_confidence=0.65) is not None:
         return "dodge"
     if find_text(lines, ["化解"], min_confidence=0.65) is not None:
         return "parry"
@@ -883,6 +899,21 @@ def _confirm_team_start_if_needed(ctx: BotContext, *, timeout_s: float = 8.0) ->
     return False
 
 
+def _find_map_teleport_button(image: np.ndarray, ocr: OcrEngine) -> MatchResult | None:
+    """在地图详情栏右下区域定位「快速移动」按钮。"""
+    return find_text(ocr.read(image, roi=ROI_MAP_TP), ["快速移动"], min_confidence=0.75)
+
+
+def _is_map_go_without_fast_travel(image: np.ndarray, ocr: OcrEngine) -> bool:
+    """判断地图详情栏右下区域是否仅显示「前往 / 追踪」而无「快速移动」（未解锁直接传送）。"""
+    lines = ocr.read(image, roi=ROI_MAP_TP)
+    if find_text(lines, ["快速移动"], min_confidence=0.75) is not None:
+        return False
+    has_go = find_text(lines, ["前往"], min_confidence=0.75, exact=True) is not None
+    has_track = find_text(lines, ["追踪"], min_confidence=0.75) is not None
+    return has_go and has_track
+
+
 def _enter_lilian_session(
     ctx: BotContext,
     spec: StaminaTargetSpec,
@@ -921,7 +952,9 @@ def _enter_lilian_session(
 
     if not spec.direct_stage_page:
         # 常规副本：地图定位页点击「快速移动」-> 落地接近沙漏/钟楼/表盘 -> 按 F
-        tp_pred = lambda f: find_text(ctx.read_ocr(f, roi=ROI_MAP_TP), ["快速移动"], min_confidence=0.75)
+        # 若地图右下仅显示「前往/追踪」且无「快速移动」，说明该副本传送点尚未解锁，直接明确报错而不误点普通「前往」
+        unlock_msg = f"目标副本「{spec.name}」尚未解锁直接快速移动（地图仅显示「前往/追踪」），请先在游戏内解锁传送点或更换已解锁副本"
+        tp_pred = lambda f: _find_map_teleport_button(f.image, ctx.ocr)
         try:
             tp_frame, tp_btn = ctx.wait_for(
                 tp_pred,
@@ -931,7 +964,7 @@ def _enter_lilian_session(
                 desc="地图快速移动按钮",
             )
         except TaskTimeoutError:
-            # 区分「前往首击被吞仍停在历练页」与「地图切图加载偏慢」
+            # 区分「前往首击被吞仍停在历练页」「未解锁直接快速移动」与「地图切图加载偏慢」
             still_lilian = False
             retry_frame = None
             try:
@@ -943,22 +976,28 @@ def _enter_lilian_session(
                 log.info("点击「前往」后仍停在历练页，补点一次前往目标「%s」...", spec.name)
                 retry_frame, retry_title, retry_go = _ensure_category_and_locate(ctx, retry_frame, spec)
                 _click_card_go(ctx, retry_frame, spec, retry_title, retry_go)
-                tp_frame, tp_btn = ctx.wait_for(
-                    tp_pred,
-                    timeout_s=10.0,
-                    poll_s=0.4,
-                    max_poll_s=0.9,
-                    desc="地图快速移动按钮",
-                )
+                second_timeout_s = 10.0
             else:
+                if retry_frame is not None and _is_map_go_without_fast_travel(retry_frame.image, ctx.ocr):
+                    raise RuntimeError(unlock_msg)
                 log.info("已离开历练页（地图加载中），继续等待「快速移动」按钮...")
+                second_timeout_s = 8.0
+            try:
                 tp_frame, tp_btn = ctx.wait_for(
                     tp_pred,
-                    timeout_s=8.0,
+                    timeout_s=second_timeout_s,
                     poll_s=0.4,
                     max_poll_s=0.9,
                     desc="地图快速移动按钮",
                 )
+            except TaskTimeoutError:
+                try:
+                    last_frame = ctx.grab()
+                except BlackFrameError:
+                    last_frame = None
+                if last_frame is not None and _is_map_go_without_fast_travel(last_frame.image, ctx.ocr):
+                    raise RuntimeError(unlock_msg)
+                raise
         ctx.click_match(tp_btn, tp_frame, cooldown_s=0.8)
         _walk_to_hourglass_and_open(ctx, spec)
     else:
@@ -1008,21 +1047,50 @@ def _enter_lilian_and_teleport(ctx: BotContext, spec: StaminaTargetSpec, *, stag
 
 
 def _try_defend_bullet_time(ctx: BotContext, frame, cfg: CombatConfig) -> bool:
-    """检查中央子弹时间应对提示（黄光化解/红光闪避）；命中并响应则返回 True。"""
+    """检查中央子弹时间应对提示（黄光化解/红光闪避）；命中并即时响应则返回 True。"""
     if not cfg.auto_defend:
         return False
     defend = find_defend_prompt(frame.image, ctx.ocr)
     if defend == "dodge":
         log.info("检测到红光子弹时间「闪避」提示 -> Shift 闪避")
-        ctx.press("SHIFT", hold_s=0.05, cooldown_s=0.14)
-        ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.14)
+        ctx.press("SHIFT", hold_s=0.035, cooldown_s=0.06)
+        ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.08, instant=True, hold_s=0.035)
         return True
     if defend == "parry":
         log.info("检测到黄光子弹时间「化解」提示 -> 右键化解")
-        ctx.click_norm(0.50, 0.50, button="right", cooldown_s=0.14)
-        ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.14)
+        ctx.click_norm(0.50, 0.50, button="right", cooldown_s=0.06, instant=True, hold_s=0.035)
+        ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.08, instant=True, hold_s=0.035)
         return True
     return False
+
+
+def _wait_or_defend(
+    ctx: BotContext,
+    cfg: CombatConfig,
+    wait_s: float,
+    *,
+    poll_s: float = 0.016,
+) -> bool:
+    """用高频子弹时间快检替代战斗连招中的盲等冷却；命中黄/红光立即打断连招并返回 True。"""
+    if wait_s <= 0.0:
+        return False
+    if ctx.dry_run or not cfg.auto_defend:
+        if not ctx.dry_run:
+            ctx.sleep(wait_s)
+        return False
+    deadline = ctx._clock() + float(wait_s)
+    while True:
+        ctx.check_stop()
+        try:
+            fresh = ctx.grab()
+        except BlackFrameError:
+            fresh = None
+        if fresh is not None and _try_defend_bullet_time(ctx, fresh, cfg):
+            return True
+        remain = deadline - ctx._clock()
+        if remain <= 0.0:
+            return False
+        ctx.sleep(min(poll_s, remain))
 
 
 def _run_combat_loop(
@@ -1090,6 +1158,8 @@ def _run_combat_loop(
     sub_idx = 0
     combo_rounds = 0
     main_entered = False
+    confirmed_in_combat = entry_frame is not None
+    last_status_check_t: float = ctx._clock() if confirmed_in_combat else -1e9
     non_combat_streak = 0
     non_combat_since: float | None = None
     last_q_at: float | None = None
@@ -1101,127 +1171,194 @@ def _run_combat_loop(
         sub_slot = cfg.sub_q_slots[sub_idx % len(cfg.sub_q_slots)]
         sub_idx += 1
         log.info("切出队友 %d 号位释放 E/Q 后切回主C %d 号位...", sub_slot, cfg.main_slot)
-        ctx.press(str(sub_slot), hold_s=0.04, cooldown_s=0.20)
-        ctx.click_norm(0.50, 0.50, button="middle", cooldown_s=0.08)
-        ctx.press("E", hold_s=0.05, cooldown_s=0.22)
-        ctx.press("Q", hold_s=0.05, cooldown_s=0.80)
+        ctx.press(str(sub_slot), hold_s=0.04, cooldown_s=0.0)
+        if _wait_or_defend(ctx, cfg, 0.18):
+            return
+        ctx.click_norm(0.50, 0.50, button="middle", cooldown_s=0.0, instant=True, hold_s=0.035)
+        if _wait_or_defend(ctx, cfg, 0.08):
+            return
+        ctx.press("E", hold_s=0.04, cooldown_s=0.0)
+        if _wait_or_defend(ctx, cfg, 0.20):
+            return
+        ctx.press("Q", hold_s=0.04, cooldown_s=0.0)
         last_q_at = ctx._clock()
         last_sub_q_at = last_q_at
         q_grace_logged = False
-        # 切回用户指定主C位继续主输出
-        ctx.press(str(cfg.main_slot), hold_s=0.04, cooldown_s=0.18)
-
-    while ctx._clock() < deadline:
-        ctx.check_stop()
-        try:
-            frame = ctx.grab()
-        except BlackFrameError:
-            ctx.sleep(0.5)
-            continue
-
-        in_combat, end_reason = _inspect_combat_frame(frame.image, ctx.ocr)
-        if end_reason is not None:
-            log.info("%s，结束战斗循环", end_reason)
+        if _wait_or_defend(ctx, cfg, 0.72):
             return
+        # 切回用户指定主C位继续主输出
+        ctx.press(str(cfg.main_slot), hold_s=0.04, cooldown_s=0.0)
+        _wait_or_defend(ctx, cfg, 0.16)
 
-        now = ctx._clock()
-        if not in_combat:
-            # Q 终结技/处决特写演出期间 HUD 会暂时隐藏，保护期内严禁累计离战次数
-            if last_q_at is not None and (now - last_q_at) < q_grace_s:
-                non_combat_streak = 0
-                non_combat_since = None
-                if not q_grace_logged:
-                    log.info("终结技（Q）演出保护期内暂未检测到战斗 HUD，等待演出结束...")
-                    q_grace_logged = True
+    with fast_capture_mode(ctx.source, 0.016):
+        while ctx._clock() < deadline:
+            ctx.check_stop()
+            try:
+                frame = ctx.grab()
+            except BlackFrameError:
                 ctx.sleep(0.5)
                 continue
 
-            if non_combat_since is None:
-                non_combat_since = now
-            non_combat_streak += 1
-            elapsed = now - non_combat_since
-            # 兜底退出：无强正证据时，须持续离战足够时长且连续多帧未见战斗 HUD 才退出
-            if non_combat_streak >= min_non_combat_streak and elapsed >= min_non_combat_s:
-                log.info(
-                    "连续 %d 次（%.1fs）未检测到战斗 HUD，判定战斗已结束",
-                    non_combat_streak,
-                    elapsed,
-                )
-                return
-            ctx.sleep(0.6)
-            continue
-
-        non_combat_streak = 0
-        non_combat_since = None
-        q_grace_logged = False
-
-        if active_mode is None:
-            active_mode = _resolve_active_mode(frame)
-            log.info("确认战斗策略：%s（主C：%d号位）", combat_mode_label(active_mode), cfg.main_slot)
-
-        if active_mode == "simplified":
-            if _try_defend_bullet_time(ctx, frame, cfg):
+            now = ctx._clock()
+            # 已知在战斗中时：优先秒查子弹时间（黄光化解/红光闪避），离战 HUD 检查按 0.55s 节流避免拖慢反应
+            if confirmed_in_combat and _try_defend_bullet_time(ctx, frame, cfg):
+                # 化解/闪避反击可能直接击杀收尾敌人，下拍允许立即复查战局是否结束
+                last_status_check_t = -1e9
                 continue
-            if not main_entered:
-                ctx.press(str(cfg.main_slot), hold_s=0.04, cooldown_s=0.16)
-                ctx.click_norm(0.50, 0.50, button="middle", cooldown_s=0.08)
-                main_entered = True
-            if cfg.sub_q_slots and cfg.sub_q_interval_s > 0 and (now - last_sub_q_at) >= cfg.sub_q_interval_s:
-                _fire_sub_q_and_return_main()
-                continue
-            if combo_rounds > 0 and combo_rounds % 4 == 0:
-                ctx.click_norm(0.50, 0.50, button="middle", cooldown_s=0.08)
-            combo_rounds += 1
-            for _ in range(3):
-                ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.14)
-            continue
 
-        if active_mode == "main_carry":
-            if _try_defend_bullet_time(ctx, frame, cfg):
+            if not confirmed_in_combat or (now - last_status_check_t) >= 0.55:
+                in_combat, end_reason = _inspect_combat_frame(frame.image, ctx.ocr)
+                last_status_check_t = now
+                if end_reason is not None:
+                    log.info("%s，结束战斗循环", end_reason)
+                    return
+
+                if not in_combat:
+                    confirmed_in_combat = False
+                    # Q 终结技/处决特写演出期间 HUD 会暂时隐藏，保护期内严禁累计离战次数
+                    if last_q_at is not None and (now - last_q_at) < q_grace_s:
+                        non_combat_streak = 0
+                        non_combat_since = None
+                        if not q_grace_logged:
+                            log.info("终结技（Q）演出保护期内暂未检测到战斗 HUD，等待演出结束...")
+                            q_grace_logged = True
+                        ctx.sleep(0.4)
+                        continue
+
+                    if non_combat_since is None:
+                        non_combat_since = now
+                    non_combat_streak += 1
+                    elapsed = now - non_combat_since
+                    # 兜底退出：无强正证据时，须持续离战足够时长且连续多帧未见战斗 HUD 才退出
+                    if non_combat_streak >= min_non_combat_streak and elapsed >= min_non_combat_s:
+                        log.info(
+                            "连续 %d 次（%.1fs）未检测到战斗 HUD，判定战斗已结束",
+                            non_combat_streak,
+                            elapsed,
+                        )
+                        return
+                    ctx.sleep(0.5)
+                    continue
+
+                if not confirmed_in_combat:
+                    confirmed_in_combat = True
+                    # 首次确认入战后立刻补查一次当前帧是否已有黄/红光提示
+                    if _try_defend_bullet_time(ctx, frame, cfg):
+                        continue
+
+            non_combat_streak = 0
+            non_combat_since = None
+            q_grace_logged = False
+
+            if active_mode is None:
+                active_mode = _resolve_active_mode(frame)
+                log.info("确认战斗策略：%s（主C：%d号位）", combat_mode_label(active_mode), cfg.main_slot)
+
+            if active_mode == "simplified":
+                if not main_entered:
+                    ctx.press(str(cfg.main_slot), hold_s=0.04, cooldown_s=0.0)
+                    main_entered = True
+                    if _wait_or_defend(ctx, cfg, 0.14):
+                        continue
+                    ctx.click_norm(0.50, 0.50, button="middle", cooldown_s=0.0, instant=True, hold_s=0.035)
+                    if _wait_or_defend(ctx, cfg, 0.08):
+                        continue
+                if cfg.sub_q_slots and cfg.sub_q_interval_s > 0 and (now - last_sub_q_at) >= cfg.sub_q_interval_s:
+                    _fire_sub_q_and_return_main()
+                    continue
+                if combo_rounds > 0 and combo_rounds % 4 == 0:
+                    ctx.click_norm(0.50, 0.50, button="middle", cooldown_s=0.0, instant=True, hold_s=0.035)
+                    if _wait_or_defend(ctx, cfg, 0.08):
+                        continue
+                combo_rounds += 1
+                for _ in range(3):
+                    ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.0, instant=True, hold_s=0.035)
+                    if _wait_or_defend(ctx, cfg, 0.12):
+                        break
                 continue
-            if not main_entered:
-                ctx.press(str(cfg.main_slot), hold_s=0.04, cooldown_s=0.18)
-                ctx.click_norm(0.50, 0.50, button="middle", cooldown_s=0.08)
-                main_entered = True
-            if cfg.sub_q_slots and cfg.sub_q_interval_s > 0 and (now - last_sub_q_at) >= cfg.sub_q_interval_s:
-                _fire_sub_q_and_return_main()
+
+            if active_mode == "main_carry":
+                if not main_entered:
+                    ctx.press(str(cfg.main_slot), hold_s=0.04, cooldown_s=0.0)
+                    main_entered = True
+                    if _wait_or_defend(ctx, cfg, 0.16):
+                        continue
+                    ctx.click_norm(0.50, 0.50, button="middle", cooldown_s=0.0, instant=True, hold_s=0.035)
+                    if _wait_or_defend(ctx, cfg, 0.08):
+                        continue
+                if cfg.sub_q_slots and cfg.sub_q_interval_s > 0 and (now - last_sub_q_at) >= cfg.sub_q_interval_s:
+                    _fire_sub_q_and_return_main()
+                    continue
+                # 主C驻场输出（步进可打断）：E -> 普攻5 -> 闪避/化解 -> 普攻3 -> 每 3 轮主C尝试放一次 Q
+                combo_rounds += 1
+                interrupted = False
+                ctx.press("E", hold_s=0.04, cooldown_s=0.0)
+                if _wait_or_defend(ctx, cfg, 0.18):
+                    continue
+                for _ in range(5):
+                    ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.0, instant=True, hold_s=0.035)
+                    if _wait_or_defend(ctx, cfg, 0.12):
+                        interrupted = True
+                        break
+                if interrupted:
+                    continue
+                if combo_rounds % 2 == 0:
+                    ctx.press("SHIFT", hold_s=0.04, cooldown_s=0.0)
+                else:
+                    ctx.click_norm(0.50, 0.50, button="right", cooldown_s=0.0, instant=True, hold_s=0.035)
+                if _wait_or_defend(ctx, cfg, 0.12):
+                    continue
+                for _ in range(3):
+                    ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.0, instant=True, hold_s=0.035)
+                    if _wait_or_defend(ctx, cfg, 0.12):
+                        interrupted = True
+                        break
+                if interrupted:
+                    continue
+                if combo_rounds % 3 == 0:
+                    ctx.press("Q", hold_s=0.04, cooldown_s=0.0)
+                    last_q_at = ctx._clock()
+                    q_grace_logged = False
+                    _wait_or_defend(ctx, cfg, 0.72)
                 continue
-            # 主C驻场输出：E -> 普攻5 -> 闪避/化解 -> 普攻3 -> 每 3 轮主C尝试放一次 Q
-            combo_rounds += 1
-            ctx.press("E", hold_s=0.05, cooldown_s=0.20)
+
+            # 经典4人平均轮切（步进可打断）：1→2→3→4 依次输出
+            slot_key = str((slot_idx % 4) + 1)
+            slot_idx += 1
+            interrupted = False
+            ctx.press(slot_key, hold_s=0.04, cooldown_s=0.0)
+            if _wait_or_defend(ctx, cfg, 0.16):
+                continue
+            ctx.click_norm(0.50, 0.50, button="middle", cooldown_s=0.0, instant=True, hold_s=0.035)
+            if _wait_or_defend(ctx, cfg, 0.08):
+                continue
+            ctx.press("E", hold_s=0.04, cooldown_s=0.0)
+            if _wait_or_defend(ctx, cfg, 0.20):
+                continue
             for _ in range(5):
-                ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.14)
-            if combo_rounds % 2 == 0:
-                ctx.press("SHIFT", hold_s=0.05, cooldown_s=0.14)
+                ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.0, instant=True, hold_s=0.035)
+                if _wait_or_defend(ctx, cfg, 0.13):
+                    interrupted = True
+                    break
+            if interrupted:
+                continue
+            if slot_idx % 2 == 0:
+                ctx.press("SHIFT", hold_s=0.04, cooldown_s=0.0)
             else:
-                ctx.click_norm(0.50, 0.50, button="right", cooldown_s=0.14)
-            for _ in range(3):
-                ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.14)
-            if combo_rounds % 3 == 0:
-                ctx.press("Q", hold_s=0.05, cooldown_s=0.80)
-                last_q_at = ctx._clock()
-                q_grace_logged = False
-            continue
-
-        # 经典4人平均轮切：1→2→3→4 依次输出
-        if _try_defend_bullet_time(ctx, frame, cfg):
-            continue
-        slot_key = str((slot_idx % 4) + 1)
-        slot_idx += 1
-        ctx.press(slot_key, hold_s=0.04, cooldown_s=0.18)
-        ctx.click_norm(0.50, 0.50, button="middle", cooldown_s=0.10)
-        ctx.press("E", hold_s=0.05, cooldown_s=0.22)
-        for _ in range(5):
-            ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.15)
-        if slot_idx % 2 == 0:
-            ctx.press("SHIFT", hold_s=0.05, cooldown_s=0.15)
-        else:
-            ctx.click_norm(0.50, 0.50, button="right", cooldown_s=0.15)
-        for _ in range(2):
-            ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.15)
-        ctx.press("Q", hold_s=0.05, cooldown_s=0.80)
-        last_q_at = ctx._clock()
-        q_grace_logged = False
+                ctx.click_norm(0.50, 0.50, button="right", cooldown_s=0.0, instant=True, hold_s=0.035)
+            if _wait_or_defend(ctx, cfg, 0.13):
+                continue
+            for _ in range(2):
+                ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.0, instant=True, hold_s=0.035)
+                if _wait_or_defend(ctx, cfg, 0.13):
+                    interrupted = True
+                    break
+            if interrupted:
+                continue
+            ctx.press("Q", hold_s=0.04, cooldown_s=0.0)
+            last_q_at = ctx._clock()
+            q_grace_logged = False
+            _wait_or_defend(ctx, cfg, 0.72)
 
     raise TaskTimeoutError(f"单轮历练战斗超时（{max_combat_s:.0f}s）")
 

@@ -12,14 +12,15 @@ import logging
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Iterator, Protocol
 
 import cv2
 import numpy as np
 
-from svhp.config import DATA_DIR
+from svhp.config import DATA_DIR, is_high_performance_mode
 from svhp.coords import CanvasTransform, crop_to_client
 from svhp.window import (
     WindowInfo,
@@ -73,6 +74,12 @@ class FrameSource(Protocol):
     kind: str
 
     def grab(self) -> CapturedFrame: ...
+    def set_min_copy_interval(self, interval_s: float) -> float:
+        """动态调整 WGC 帧拷贝最小节流间隔并返回旧值（用于战斗高频格挡/闪避检测期临时切 60fps）。"""
+        prev = self._min_copy_interval_s
+        self._min_copy_interval_s = max(0.0, float(interval_s))
+        return prev
+
     def close(self) -> None: ...
 
 
@@ -120,6 +127,12 @@ class ImageFileSource:
             transform=self._transform,
             source=self.kind,
         )
+
+    def set_min_copy_interval(self, interval_s: float) -> float:
+        """动态调整 WGC 帧拷贝最小节流间隔并返回旧值（用于战斗高频格挡/闪避检测期临时切 60fps）。"""
+        prev = self._min_copy_interval_s
+        self._min_copy_interval_s = max(0.0, float(interval_s))
+        return prev
 
     def close(self) -> None:
         pass
@@ -172,6 +185,12 @@ class MssClientSource:
             transform=tf,
             source=self.kind,
         )
+
+    def set_min_copy_interval(self, interval_s: float) -> float:
+        """动态调整 WGC 帧拷贝最小节流间隔并返回旧值（用于战斗高频格挡/闪避检测期临时切 60fps）。"""
+        prev = self._min_copy_interval_s
+        self._min_copy_interval_s = max(0.0, float(interval_s))
+        return prev
 
     def close(self) -> None:
         if self._sct is not None:
@@ -232,13 +251,14 @@ class WgcWindowSource:
         hwnd: int,
         *,
         first_frame_timeout_s: float = 3.0,
-        min_copy_interval_s: float = 0.045,
+        min_copy_interval_s: float | None = None,
         idle_pause_after_s: float = 0.8,
     ) -> None:
         enable_dpi_awareness()
         self.hwnd = int(hwnd)
         self.first_frame_timeout_s = float(first_frame_timeout_s)
-        self._min_copy_interval_s = max(0.0, float(min_copy_interval_s))
+        default_interval = 0.016 if is_high_performance_mode() else 0.045
+        self._min_copy_interval_s = max(0.0, float(default_interval if min_copy_interval_s is None else min_copy_interval_s))
         self._idle_pause_after_s = max(0.1, float(idle_pause_after_s))
         self._lock = threading.Lock()
         self._event = threading.Event()
@@ -422,6 +442,12 @@ class WgcWindowSource:
             raw, info.rect, info.ext_bounds, info.client_origin, info.client_size
         )
 
+    def set_min_copy_interval(self, interval_s: float) -> float:
+        """动态调整 WGC 帧拷贝最小节流间隔并返回旧值（用于战斗高频格挡/闪避检测期临时切 60fps）。"""
+        prev = self._min_copy_interval_s
+        self._min_copy_interval_s = max(0.0, float(interval_s))
+        return prev
+
     def close(self) -> None:
         self._closed = True
         ctrl = self._control
@@ -475,6 +501,20 @@ def reset_wgc_crash_guard(data_dir: Path | None = None) -> None:
             (root / name).unlink(missing_ok=True)
         except OSError:
             pass
+
+
+@contextmanager
+def fast_capture_mode(source: object, interval_s: float = 0.016) -> Iterator[None]:
+    """在战斗高频检测窗口内临时降低 WGC 帧节流间隔（如 45ms -> 16ms / 60fps），退出后自动恢复。"""
+    setter = getattr(source, "set_min_copy_interval", None)
+    if not callable(setter):
+        yield
+        return
+    prev = setter(interval_s)
+    try:
+        yield
+    finally:
+        setter(prev)
 
 
 def open_window_source(

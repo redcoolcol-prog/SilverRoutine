@@ -12,6 +12,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import http.client
+import itertools
 import json
 import logging
 import os
@@ -19,6 +20,7 @@ import re
 import ssl
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -230,6 +232,38 @@ def _safe_host(url: str) -> str:
         return "unknown-host"
 
 
+_SSL_CTX_LOCK = threading.Lock()
+_SHARED_SSL_CTX: ssl.SSLContext | None = None
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """构造带 certifi 兜底的共享 SSL 上下文，避免打包环境依赖缺失的默认 CA 路径。"""
+    global _SHARED_SSL_CTX
+    with _SSL_CTX_LOCK:
+        if _SHARED_SSL_CTX is not None:
+            return _SHARED_SSL_CTX
+        ctx: ssl.SSLContext | None = None
+        try:
+            import certifi
+
+            cafile = str(certifi.where() or "").strip()
+            if cafile and os.path.isfile(cafile):
+                ctx = ssl.create_default_context(cafile=cafile)
+        except Exception as exc:
+            log.warning("[红藤·AI] 加载 certifi 根证书失败，回退系统默认证书：%s", exc)
+        if ctx is None:
+            ctx = ssl.create_default_context()
+        _SHARED_SSL_CTX = ctx
+        return ctx
+
+
+def _urlopen_with_ssl(req: urllib.request.Request, timeout_s: float):
+    """按协议按需注入共享 SSL 上下文，兼容代理与打包运行环境。"""
+    if str(req.full_url or "").lower().startswith("https://"):
+        return urllib.request.urlopen(req, timeout=float(timeout_s), context=_build_ssl_context())
+    return urllib.request.urlopen(req, timeout=float(timeout_s))
+
+
 class _KeepAliveHttpPool:
     """零第三方依赖的 HTTP/HTTPS Keep-Alive 长连接池（支持 Gzip 解压、空闲过期与断线无感重连）。
 
@@ -246,7 +280,7 @@ class _KeepAliveHttpPool:
 
     def _get_ssl_ctx(self) -> ssl.SSLContext:
         if self._ssl_ctx is None:
-            self._ssl_ctx = ssl.create_default_context()
+            self._ssl_ctx = _build_ssl_context()
         return self._ssl_ctx
 
     def _acquire(self, key: tuple[str, str, int], timeout_s: float) -> tuple[http.client.HTTPConnection, bool]:
@@ -363,6 +397,15 @@ class _KeepAliveHttpPool:
                     conn.close()
                 except Exception:
                     pass
+                log.warning(
+                    "[红藤·AI] 长连接网络异常（%s %s）：%r（errno=%s filename=%r）\n%s",
+                    method,
+                    _safe_host(cur_url),
+                    exc,
+                    getattr(exc, "errno", None),
+                    getattr(exc, "filename", None),
+                    traceback.format_exc(),
+                )
                 raise AIClientError(f"网络异常（{_safe_host(cur_url)}）：{exc}") from exc
         raise AIClientError(f"连接 {_safe_host(url)} 失败")
 
@@ -391,7 +434,7 @@ def _default_urllib_get_transport(
         return _HTTP_POOL.request("GET", url, headers, None, float(timeout_s))
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+        with _urlopen_with_ssl(req, float(timeout_s)) as resp:
             status = int(getattr(resp, "status", 200))
             text = resp.read().decode("utf-8", errors="replace")
             return status, text
@@ -403,10 +446,23 @@ def _default_urllib_get_transport(
             pass
         return int(exc.code), err_body
     except urllib.error.URLError as exc:
+        log.warning(
+            "[红藤·AI] GET 连接失败（%s）：%r",
+            _safe_host(url),
+            exc.reason,
+        )
         raise AIClientError(f"连接 {_safe_host(url)} 失败：{exc.reason}") from exc
     except TimeoutError as exc:
         raise AIClientError(f"请求 {_safe_host(url)} 超时（>{timeout_s:.1f}s）") from exc
     except OSError as exc:
+        log.warning(
+            "[红藤·AI] GET 网络异常（%s）：%r（errno=%s filename=%r）\n%s",
+            _safe_host(url),
+            exc,
+            getattr(exc, "errno", None),
+            getattr(exc, "filename", None),
+            traceback.format_exc(),
+        )
         raise AIClientError(f"网络异常（{_safe_host(url)}）：{exc}") from exc
 
 
@@ -517,25 +573,6 @@ def fetch_available_models(
 
         if status in (401, 403):
             return False, [], f"API Key 验证失败（HTTP {status}），请检查 Key 是否正确或已开通权限。"
-        # 对中转站瞬态服务端错误（HTTP 429/502/503/504，如 billing_service_error）在总超时预算内短退避重试最多 2 次
-        transient_delays = (0.6, 1.2)
-        for delay_s in transient_delays:
-            if status not in (429, 502, 503, 504):
-                break
-            rem_transient = deadline - time.perf_counter()
-            if rem_transient < delay_s + 2.5:
-                break
-            self._sleep_fn(delay_s)
-            rem_after_sleep = deadline - time.perf_counter()
-            if rem_after_sleep < 2.0:
-                break
-            status, body, used_url = self._post_with_path_fallback(
-                used_url,
-                headers,
-                base_payload,
-                timeout_s=rem_after_sleep,
-            )
-
         if status < 200 or status >= 300:
             snippet = re.sub(r"\s+", " ", body or "")[:140]
             return False, [], f"获取模型列表失败（HTTP {status}）：{snippet or '该接口可能未开放 /models，可在模型框手动输入名称'}"
@@ -564,7 +601,7 @@ def _default_urllib_transport(
         return _HTTP_POOL.request("POST", url, headers, body, float(timeout_s))
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+        with _urlopen_with_ssl(req, float(timeout_s)) as resp:
             status = int(getattr(resp, "status", 200))
             text = resp.read().decode("utf-8", errors="replace")
             return status, text
@@ -576,10 +613,23 @@ def _default_urllib_transport(
             pass
         return int(exc.code), err_body
     except urllib.error.URLError as exc:
+        log.warning(
+            "[红藤·AI] POST 连接失败（%s）：%r",
+            _safe_host(url),
+            exc.reason,
+        )
         raise AIClientError(f"连接 {_safe_host(url)} 失败：{exc.reason}") from exc
     except TimeoutError as exc:
         raise AIClientError(f"请求 {_safe_host(url)} 超时（>{timeout_s:.1f}s）") from exc
     except OSError as exc:
+        log.warning(
+            "[红藤·AI] POST 网络异常（%s）：%r（errno=%s filename=%r）\n%s",
+            _safe_host(url),
+            exc,
+            getattr(exc, "errno", None),
+            getattr(exc, "filename", None),
+            traceback.format_exc(),
+        )
         raise AIClientError(f"网络异常（{_safe_host(url)}）：{exc}") from exc
 
 
@@ -990,9 +1040,13 @@ _SHOP_SYSTEM_PROMPT = """你是肉鸽扑克构筑玩法「红藤秘弈」（传�
    - 持有四花色乘算核(如博爱)时，主攻四花色顺子/三二互补/两对，严禁走单花色同花(同花仅1花色，与四花色天然互斥，绝不买同花饮品或单色染色火漆)；
    - 持有奇偶(如偶数至上)/人头(如加冕)/特定牌型(如三位之冠)知情者时，优先买同体系卡与对应高上限牌型饮品，切勿杂烩乱买无协同卡。
 4. 严禁自杀换卡与禁卖锁死槽位：
-   - 绝不允许卖掉[乘算核]/[成长乘算](如火漆收藏家、博爱、加冕)去换[白板](如霜雪之冠、血蔷之冠、储君之冠)！满槽换购只允许卖[白板]/[经济]去换[乘算核]/[成长乘算]，且**买几张新知情者最多腾几个槽，绝不买1卖2导致槽位亏空**；
+   - 绝不允许卖掉[乘算核]/[成长乘算](如火漆收藏家、博爱、加冕)去换[白板](如霜雪之冠、血蔷之冠、储君之冠)！满槽换购优先卖非宿命[白板]/[经济]或低分[强加算](评<15)去换[乘算核]/[成长乘算]，且**买几张新知情者最多腾几个槽，绝不买1卖2导致槽位亏空**；
    - 当 allow_auto_sell=false 且仅剩最后 1~2 个珍贵空槽但有效乘算不足时，绝不再买普通[白板]或纯[经济]卡(如白银生长)占死最后槽位，剩余空槽必须留给独立乘算核([乘算核]/[成长乘算])！
-5. 经济与刷新：参考economy_hint，只要超额线索>=刷新费(或战力危急/后期有效乘算<2.0)且本页无强核，必须设should_reroll=true去找乘算核，严禁囤积>25线索不刷！
+5. 经济复利与刷新铁律（极其重要！）：
+   - 非 04 边沁角色每 5 线索每回合给 +1 利息（25 线索封顶 +5 息，整局复利价值 40+ 线索！）。
+   - **早中期（R1~R6）只要当前战力已稳过下关且未攒满 25 线索，严禁空刷把存款砸穿利息线！**先攒满 25 线索吃满复利，再拿超额线索（>25）高频刷新找乘算核；
+   - **严禁穷刷**：非危急期刷完余额必须仍够买得起核心知情者（>=6 线索），绝不花最后几块去刷店看图却买不起！
+   - 只要超额线索 >= 刷新费（或战力危急 / 后期 R7+ 有效乘算 < 2.0）且本页无强核，再积极设 should_reroll=true，严禁囤积 >25 线索不刷！
 6. 免费、满槽与字段一致性硬规则：标注「免费」且非「已售罄」的商品为0线索白拿，有益且不占死禁卖最后空槽时优先购入；sell_owned_slots仅用于腾槽买更好的新知情者(informant)，绝不卖知情者买火漆/饮品；严禁买已售罄/超预算/满槽卡；严禁卖[宿命禁卖]卡；allow_auto_sell=false时sell_owned_slots必须为[]；buy_slots/sell_owned_slots/should_reroll必须与reason严格一致；**无留手/指定点数知情者时，strategy.prefer_ranks 与 hold_ranks 必须留空 []，严禁随手乱填干扰弃牌！**
 
 严格输出JSON：
@@ -1075,6 +1129,8 @@ def _validate_shop_plan(
     used_memories: int,
     diag: str = "",
     urgent_reroll: bool = False,
+    est_round_power: int = 0,
+    next_est_target: int = 0,
 ) -> AIShopPlan | None:
     """对大模型返回的商店 JSON 执行硬规则合法性校验与安全裁切。"""
     offer_by_slot: dict[int, ShopOffer] = {int(o.slot_index): o for o in offers}
@@ -1287,19 +1343,33 @@ def _validate_shop_plan(
         total_buy_cost = sum(max(0, int(offer_by_slot[s].price)) for s in buy_slots)
         cash_shortfall = max(0, total_buy_cost - max(0, int(clues)))
         need_for_cash = (cash_shortfall + 1) // 2 if cash_shortfall > 0 else 0
-        # 严禁「买 1 卖 2」白白造成槽位净减少：卖卡数不得超过新买知情者数量与凑钱必需数的较大值
-        max_allowed_sells = max(bought_inf_cnt, need_for_cash)
+        free_inf_slots = max(0, int(state.informants_cap) - int(state.informants_used))
+        need_for_slot = max(0, bought_inf_cnt - free_inf_slots)
+        # 仅允许因「槽位不足需腾位」或「线索不足需凑钱」而卖卡：未满槽且预算充足时严禁白卖在场知情者
+        max_allowed_sells = max(need_for_slot, need_for_cash)
         if len(sell_slots) > max_allowed_sells:
-            # 按旧卡保留价值从低到高排序，仅卖最弱且确实需要的那几张，避免买 1 卖 2 槽位亏空
-            ranked_sells = sorted(sell_slots, key=lambda ix: score_owned_informant(owned_informants[ix]))
-            trimmed = ranked_sells[:max_allowed_sells]
-            dropped = [ix + 1 for ix in sell_slots if ix not in trimmed]
-            log.info(
-                "[红藤·AI] 安全拦截：本次仅买 %d 张新知情者，裁切多余卖卡槽位 %s，防止白白空槽",
-                bought_inf_cnt,
-                dropped,
-            )
-            sell_slots = trimmed
+            if max_allowed_sells == 0:
+                log.info(
+                    "[红藤·AI] 安全拦截：未满槽(%d/%d)且线索充足(%d>=%d)，拒绝无故出售槽位 %s",
+                    int(state.informants_used),
+                    int(state.informants_cap),
+                    int(clues),
+                    total_buy_cost,
+                    [ix + 1 for ix in sell_slots],
+                )
+                sell_slots = []
+            else:
+                # 按旧卡保留价值从低到高排序，仅卖最弱且确实需要的那几张，避免买 1 卖 2 槽位亏空
+                ranked_sells = sorted(sell_slots, key=lambda ix: score_owned_informant(owned_informants[ix]))
+                trimmed = ranked_sells[:max_allowed_sells]
+                dropped = [ix + 1 for ix in sell_slots if ix not in trimmed]
+                log.info(
+                    "[红藤·AI] 安全拦截：本次仅需腾槽/凑钱卖 %d 张（买 %d 张新知情者），裁切多余卖卡槽位 %s，防止白白空槽",
+                    max_allowed_sells,
+                    bought_inf_cnt,
+                    dropped,
+                )
+                sell_slots = trimmed
             rem_clues = max(0, int(clues)) + len(sell_slots) * 2 - total_buy_cost
             inf_used = max(0, int(state.informants_used) - len(sell_slots)) + bought_inf_cnt
 
@@ -1326,12 +1396,40 @@ def _validate_shop_plan(
         and rem_clues >= int(reroll_cost) + 15
     ):
         want_reroll = True
-    min_after_reroll = 2 if urgent_reroll else 4
+    reason = str(raw.get("reason") or "").strip()[:120]
+    min_after_reroll = 2 if urgent_reroll else 6
+    early_power_safe = (
+        not urgent_reroll
+        and int(state.character_index) != 4
+        and int(state.round_index) <= 6
+        and int(est_round_power) > 0
+        and int(next_est_target) > 0
+        and int(est_round_power) >= int(next_est_target * 1.25)
+    )
+    early_interest_block = early_power_safe and rem_clues < (25 + int(reroll_cost))
     can_reroll = (
         want_reroll
+        and not early_interest_block
         and rerolls_used < max(1, int(max_rerolls))
         and rem_clues >= int(reroll_cost) + min_after_reroll
     )
+    if want_reroll and not can_reroll:
+        if early_interest_block:
+            blk_why = f"早中期战力充裕(估{int(est_round_power)}/下关{int(next_est_target)})且余钱{rem_clues}<25+{int(reroll_cost)}，优先攒满息"
+        elif rerolls_used >= max(1, int(max_rerolls)):
+            blk_why = f"已达刷新上限({rerolls_used}/{max(1, int(max_rerolls))})"
+        else:
+            blk_why = f"余钱{rem_clues}<刷新费{int(reroll_cost)}+保留{min_after_reroll}"
+        diag = f"{diag}, 刷被拦:{blk_why}" if diag else f"刷被拦:{blk_why}"
+        log.info("[红藤·AI] 刷新建议已拦截：%s", blk_why)
+    elif (
+        not want_reroll
+        and reason
+        and re.search(r"(刷新|刷店)", reason)
+        and not re.search(r"(不刷|别刷|无需刷|不够刷|无法刷|不足刷|无法购买或刷|暂不刷|放弃刷|避免刷|未刷|禁刷)", reason)
+    ):
+        diag = f"{diag}, 理由提刷新但JSON=false" if diag else "理由提刷新但JSON=false"
+        log.info("[红藤·AI] 提示：商店理由提及刷新但 JSON should_reroll=false：%s", reason)
 
     directive = _parse_directive(raw.get("strategy"))
     # 清理 AI 幻觉填写的 hold_ranks（在场无留手触发型知情者时，严禁无故锁死手牌妨碍弃牌！）
@@ -1371,7 +1469,6 @@ def _validate_shop_plan(
                 preferred_order=directive.preferred_order,
                 notes=directive.notes,
             )
-    reason = str(raw.get("reason") or "").strip()[:120]
     if not reason:
         if buy_slots:
             names = " → ".join(offer_by_slot[s].name for s in buy_slots)
@@ -1494,6 +1591,14 @@ def plan_shop_with_ai(
     )
     economy_hint = ""
     late_lack_xmult = state.round_index >= max(7, int(round(state.total_rounds * 0.50))) and xmult_eff < target_xmult
+    early_power_safe = (
+        state.round_index <= 6
+        and not urgent_power_gap
+        and int(state.character_index) != 4
+        and int(est_round_power) > 0
+        and int(next_est_target) > 0
+        and int(est_round_power) >= int(next_est_target * 1.25)
+    )
     if locked_full_slots:
         extra_prefix = f"超额{free_clues}线索," if free_clues >= int(reroll_cost) else ""
         economy_hint = (
@@ -1501,10 +1606,15 @@ def plan_shop_with_ai(
             "切勿把线索浪费在刷知情者上,优先购买主攻高上限牌型饮品与倍率火漆转化战力"
         )
     elif urgent_power_gap:
-        economy_hint = f"战力危急!当前有效乘算{xmult_eff:g}张,立即破息买乘算核/主攻饮品或刷新找×可信度乘算(满槽卖非宿命白板)"
+        economy_hint = f"战力危急!当前有效乘算{xmult_eff:g}张,立即破息买乘算核/主攻饮品或刷新找×可信度乘算(满槽卖非宿命白板/低分强加算)"
     elif late_lack_xmult and int(clues) >= int(reroll_cost) + 4:
         extra_tag = f"超额{free_clues}线索" if free_clues >= int(reroll_cost) else f"余{int(clues)}线索"
-        economy_hint = f"已到后期R{state.round_index}/{state.total_rounds}却仅{xmult_eff:g}张有效乘算!{extra_tag}务必刷新并卖非宿命白板找第2张常驻×可信度乘算核"
+        economy_hint = f"已到后期R{state.round_index}/{state.total_rounds}却仅{xmult_eff:g}张有效乘算!{extra_tag}务必刷新并卖非宿命白板/低分强加算找第2张常驻×可信度乘算核"
+    elif early_power_safe and int(clues) < 25:
+        economy_hint = (
+            f"早中期战力已稳过下关(估{int(est_round_power)}/下关{int(next_est_target)})且未达25满息(当前{int(clues)}/25)!"
+            "优先攒满25线索吃每回合+5复利，仅遇高价值乘算核/强协同主攻饮品才买，严禁空刷把余额刷穿利息线!"
+        )
     elif state.round_index >= 5 and xmult_eff < target_xmult and free_clues >= int(reroll_cost):
         economy_hint = f"有效乘算仅{xmult_eff:g}张!超额{free_clues}线索可免费买/刷不损满息"
     elif free_clues >= int(reroll_cost):
@@ -1584,6 +1694,8 @@ def plan_shop_with_ai(
             used_memories=len(memories),
             diag=cli.format_usage_diag(),
             urgent_reroll=bool(urgent_power_gap or late_lack_xmult),
+            est_round_power=int(est_round_power),
+            next_est_target=int(next_est_target),
         )
     except Exception as exc:
         log.warning("[红藤·AI] 商店战略大脑调用失败，自动降级回本地规则：%s", exc)
@@ -2035,6 +2147,53 @@ class AITableOverride:
     diag: str = ""
 
 
+def _optimize_play_indices_same_ranks(
+    hand: Sequence[Card],
+    indices: Sequence[int],
+    state: TableState,
+    owned_informants: Sequence[InformantEffect],
+) -> tuple[int, ...]:
+    """保持 AI 选定的牌型与点数多重集完全不变，仅优化同点数牌的花色选择。
+
+    典型收益：手牌为 [✦8 ☾6 ✿6 ✦6 ✦5 ☾4 ✿4 ❦4] 且在场有四花色乘算核「博爱」时，
+    若 AI 误挑了仅 3 花色的 66644（漏掉 ❦4），自动替换为 4 花色 66644 触发乘算核翻倍得分。
+    """
+    base_idxs = tuple(sorted(indices))
+    if not base_idxs or len(base_idxs) > 5 or len(hand) <= len(base_idxs):
+        return base_idxs
+    infs = owned_informants or None
+    base_cards = [hand[i] for i in base_idxs]
+    base_bd = score_hand(base_cards, state, informants=infs)
+    base_rank_sig = tuple(sorted((c.rank, c.is_stone) for c in base_cards))
+
+    best_idxs = base_idxs
+    best_score = int(base_bd.total_score)
+    for comb in itertools.combinations(range(len(hand)), len(base_idxs)):
+        if comb == base_idxs:
+            continue
+        cand_cards = [hand[i] for i in comb]
+        if tuple(sorted((c.rank, c.is_stone) for c in cand_cards)) != base_rank_sig:
+            continue
+        cand_bd = score_hand(cand_cards, state, informants=infs)
+        if cand_bd.hand_type != base_bd.hand_type:
+            continue
+        cand_score = int(cand_bd.total_score)
+        if cand_score > best_score:
+            best_score = cand_score
+            best_idxs = comb
+
+    if best_idxs != base_idxs:
+        log.info(
+            "[红藤·AI] 同点数花色自动升级：%s -> %s（理论分 %d -> %d，保留牌型 %s）",
+            [hand[i].label for i in base_idxs],
+            [hand[i].label for i in best_idxs],
+            int(base_bd.total_score),
+            best_score,
+            base_bd.hand_name,
+        )
+    return best_idxs
+
+
 def decide_table_action_with_ai(
     settings: AISettings,
     *,
@@ -2165,15 +2324,18 @@ def decide_table_action_with_ai(
         return None
 
     reason = str(raw.get("reason") or "AI 牌桌决策建议").strip()[:100]
+    final_indices = tuple(sorted(cleaned))
     if action == "play":
         try:
-            score_hand([hand[i] for i in cleaned], state, informants=owned_informants or None)
+            final_indices = _optimize_play_indices_same_ranks(
+                hand, final_indices, state, owned_informants
+            )
         except Exception:
             return None
 
     return AITableOverride(
         action=action,
-        indices=tuple(sorted(cleaned)),
+        indices=final_indices,
         reason=reason,
         elapsed_ms=elapsed_ms,
         diag=cli.format_usage_diag(),

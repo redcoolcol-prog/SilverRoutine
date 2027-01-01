@@ -119,3 +119,125 @@ def test_default_ocr_engine_is_shared_singleton():
     e2 = get_default_ocr_engine()
     assert e1 is e2
     assert isinstance(e1, CurrentOcrEngine)
+
+
+def test_detect_ort_gpu_provider_auto_dml_cuda_and_cpu(monkeypatch):
+    import sys
+    import types
+    from svhp.vision import detect_ort_gpu_provider
+
+    fake_ort = types.SimpleNamespace(get_available_providers=lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    p, cfg = detect_ort_gpu_provider("auto")
+    assert p == "DmlExecutionProvider"
+    assert cfg == {"EngineConfig.onnxruntime.use_dml": True}
+
+    p_cpu, cfg_cpu = detect_ort_gpu_provider("cpu")
+    assert p_cpu == "CPUExecutionProvider"
+    assert cfg_cpu == {}
+
+    fake_ort.get_available_providers = lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    p_cuda, cfg_cuda = detect_ort_gpu_provider("auto")
+    assert p_cuda == "CUDAExecutionProvider"
+    assert cfg_cuda == {"EngineConfig.onnxruntime.use_cuda": True}
+
+    fake_ort.get_available_providers = lambda: ["CPUExecutionProvider"]
+    p_fb, cfg_fb = detect_ort_gpu_provider("dml")
+    assert p_fb == "CPUExecutionProvider"
+    assert cfg_fb == {}
+
+
+def test_ocr_engine_scale_down_rescales_boxes_and_skips_cache_when_disabled():
+    from types import SimpleNamespace
+    from svhp.vision import OcrEngine
+
+    ocr = OcrEngine(cache_enabled=True, cache_size=4)
+    seen_shapes: list[tuple[int, int]] = []
+
+    def _fake_engine(rgb):
+        seen_shapes.append((rgb.shape[0], rgb.shape[1]))
+        return SimpleNamespace(
+            txts=["化解"],
+            scores=[0.98],
+            boxes=[[[60.0, 45.0], [120.0, 45.0], [120.0, 75.0], [60.0, 75.0]]],
+        )
+
+    ocr._engine = _fake_engine
+    img = np.zeros((1000, 1000, 3), dtype=np.uint8)
+    # ROI (0.2, 0.3, 0.6, 0.7) -> 400x400, offset=(200, 300), scale=0.5 -> 200x200
+    boxes = ocr.read(img, roi=(0.2, 0.3, 0.6, 0.7), use_cache=False, scale=0.5)
+    assert seen_shapes == [(200, 200)]
+    assert len(boxes) == 1
+    assert boxes[0].text == "化解"
+    # (60..120)*2 + 200 = 320..440 -> center x=380; (45..75)*2 + 300 = 390..450 -> center y=420
+    assert boxes[0].center == (380, 420)
+    assert ocr.cache_stats()["size"] == 0
+
+
+def test_performance_mode_toggle_and_ocr_read_many():
+    import queue
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from svhp.config import is_high_performance_mode, set_performance_mode
+    from svhp.vision import OcrEngine
+
+    prev = is_high_performance_mode()
+    try:
+        # 关闭高性能模式：顺序回退
+        assert set_performance_mode(False) is False
+        assert is_high_performance_mode() is False
+        ocr_seq = OcrEngine(cache_enabled=False)
+        ocr_seq._engine = lambda rgb: SimpleNamespace(
+            txts=[f"{rgb.shape[1]}x{rgb.shape[0]}"],
+            scores=[0.99],
+            boxes=[[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]],
+        )
+        img = np.zeros((1000, 1000, 3), dtype=np.uint8)
+        r_seq = ocr_seq.read_many(
+            img,
+            [("a", (0.0, 0.0, 0.5, 0.5), 1.0), ("b", (0.5, 0.5, 1.0, 1.0), 0.5)],
+        )
+        assert r_seq["a"][0].text == "500x500"
+        assert r_seq["b"][0].text == "250x250"
+
+        # 开启高性能模式：并行池执行 + 缓存复用
+        assert set_performance_mode(True) is True
+        assert is_high_performance_mode() is True
+        ocr_par = OcrEngine(cache_enabled=True, cache_size=8)
+        q: queue.Queue = queue.Queue()
+        calls = [0]
+
+        def _make_fake():
+            def _fn(rgb):
+                calls[0] += 1
+                return SimpleNamespace(
+                    txts=[f"ok-{rgb.shape[1]}"],
+                    scores=[0.95],
+                    boxes=[[[2.0, 2.0], [12.0, 2.0], [12.0, 12.0], [2.0, 12.0]]],
+                )
+            return _fn
+
+        q.put(_make_fake())
+        q.put(_make_fake())
+        ocr_par._pool_engines = q
+        ocr_par._pool_executor = ThreadPoolExecutor(max_workers=2)
+        try:
+            r1 = ocr_par.read_many(
+                img,
+                [("k1", (0.0, 0.0, 0.4, 0.4), 1.0), ("k2", (0.4, 0.4, 0.9, 0.9), 1.0)],
+            )
+            assert r1["k1"][0].text == "ok-400"
+            assert r1["k2"][0].text == "ok-500"
+            assert calls[0] == 2
+            # 同一图像再次调用应直接命中缓存，不增加推理次数
+            r2 = ocr_par.read_many(
+                img,
+                [("k1", (0.0, 0.0, 0.4, 0.4), 1.0), ("k2", (0.4, 0.4, 0.9, 0.9), 1.0)],
+            )
+            assert r2["k1"][0].text == "ok-400"
+            assert calls[0] == 2
+        finally:
+            ocr_par._pool_executor.shutdown(wait=True)
+    finally:
+        set_performance_mode(prev)

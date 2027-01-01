@@ -587,10 +587,49 @@ def is_standard_daily_sequence(items: Sequence[PipelineItem]) -> bool:
 ItemCallback = Callable[[str, str, str, str], None]  # (uid, task_id, status, message)
 
 
+_SAFE_EXIT_PROMPT_WORDS = (
+    "是否退出咖啡工坊",
+    "退出咖啡工坊",
+    "离开咖啡工坊",
+    "退出当前玩法",
+    "当前进度可获得以上奖励",
+    "是否结算",
+)
+_EXIT_RISK_WORDS = ("购买", "充值", "解锁", "晶体", "稳定剂", "补充精力", "退出游戏", "放弃奖励")
+_ROI_EXIT_DIALOG = (0.25, 0.25, 0.75, 0.78)
+
+
+def _confirm_safe_activity_exit(ctx: BotContext, frame=None) -> bool:
+    """在退出玩法大厅（如咖啡工坊）出现无风险退出确认框时自动点击「确认」。"""
+    from svhp.vision import find_text
+
+    f = frame or ctx.grab()
+    lines = ctx.read_ocr(f, roi=_ROI_EXIT_DIALOG)
+    if not lines:
+        return False
+    if find_text(lines, _EXIT_RISK_WORDS, min_confidence=0.65) is not None:
+        return False
+    if find_text(lines, _SAFE_EXIT_PROMPT_WORDS, min_confidence=0.70) is None:
+        return False
+    confirm_hit = find_text(lines, ["确认"], min_confidence=0.75, exact=True)
+    if confirm_hit is None:
+        return False
+    log.info("检测到安全退出玩法确认弹窗，点击「确认」返回大世界...")
+    ctx.click_match(confirm_hit, f, cooldown_s=0.8)
+    return True
+
+
 def _safe_return_to_hud(ctx: BotContext, *, max_esc: int = 8) -> None:
     """在串联不同任务/玩法之间，稳健退回大世界主界面或 Esc 菜单。"""
     if ctx.dry_run:
         return
+    try:
+        if _confirm_safe_activity_exit(ctx):
+            ctx.sleep(0.6)
+    except StopRequested:
+        raise
+    except Exception:
+        pass
     try:
         st = back_to_hud(ctx, max_esc=max_esc)
         if st.page in ("hud", "menu"):
@@ -600,13 +639,16 @@ def _safe_return_to_hud(ctx: BotContext, *, max_esc: int = 8) -> None:
     except Exception as exc:
         log.debug("节点间首次返回主界面未直接命中（%s），尝试关闭良性弹窗后再复位", exc)
 
-    # 二次兜底：尝试关闭玩法结算/提示弹窗再按 ESC 退回
-    for _ in range(3):
+    # 二次兜底：尝试确认安全退出玩法/关闭良性弹窗再按 ESC 退回
+    for _ in range(4):
         ctx.check_stop()
         try:
             frame = ctx.grab()
             if detect_page(frame.image, ctx.ocr).page in ("hud", "menu"):
                 return
+            if _confirm_safe_activity_exit(ctx, frame=frame):
+                ctx.sleep(0.6)
+                continue
             if dismiss_benign_popup(ctx, frame=frame):
                 ctx.sleep(0.5)
                 continue

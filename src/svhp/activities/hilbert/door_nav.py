@@ -24,17 +24,24 @@ import cv2
 import numpy as np
 
 from svhp.capture import BlackFrameError
+from svhp.config import is_high_performance_mode
 from svhp.engine import BotContext
+from svhp.vision import OcrEngine, find_text
 
 from .vision import (
     DoorMarker,
     HilbertLayout,
+    InteractPromptOption,
     NearPortal,
+    _normalize_door_kind,
     detect_near_golden_portal,
     find_door_labels,
     find_golden_door_blobs,
     find_interact_prompt,
+    find_interact_prompt_options,
     find_world_beacon,
+    is_still_door_select,
+    parse_interact_prompt_options,
 )
 
 log = logging.getLogger("svhp")
@@ -49,6 +56,94 @@ _EXTREME_STUCK_TIMEOUT_S = 75.0
 _FOV_H_DEG = 90.0
 _WALK_SPEED_FWD = 4.2
 _WALK_SPEED_SIDE = 3.4
+
+
+def select_and_press_interact(
+    ctx: BotContext,
+    target: str,
+    layout: HilbertLayout,
+    *,
+    initial_options: list[InteractPromptOption] | None = None,
+    max_scrolls: int = 3,
+) -> bool:
+    """停稳后在单行/多行 `[F]` 交互列表中滚轮选中 `target` 并按 F 交互。"""
+    if ctx.dry_run:
+        if initial_options is not None and not any(o.label == target for o in initial_options):
+            return False
+        ctx.input.press("F", hold_s=0.08)
+        return True
+
+    ctx.sleep(0.10)
+    opts = list(initial_options) if initial_options is not None else None
+    for step in range(max_scrolls + 2):
+        ctx.check_stop()
+        if opts is None:
+            try:
+                f = ctx.grab()
+            except BlackFrameError:
+                ctx.sleep(0.08)
+                continue
+            opts = find_interact_prompt_options(f.image, ctx.ocr, layout=layout)
+        hit = next((o for o in opts if o.label == target), None)
+        if hit is None:
+            return False
+        if hit.selected or len(opts) == 1:
+            log.info("希尔伯特旅馆：交互项「%s」已选中（选项数=%d），按 F 确认", target, len(opts))
+            ctx.press("F", hold_s=0.08, cooldown_s=0.0)
+            ctx.sleep(0.60)
+            return True
+        if step >= max_scrolls + 1:
+            log.warning("希尔伯特旅馆：多次滚轮后仍未确认「%s」高亮选中，尝试兜底按 F", target)
+            ctx.press("F", hold_s=0.08, cooldown_s=0.0)
+            ctx.sleep(0.60)
+            return True
+        clicks = -1 if step < max_scrolls else 1
+        log.info("希尔伯特旅馆：交互列表存在多选项，滚轮切换至「%s」（clicks=%d）", target, clicks)
+        if hasattr(ctx.input, "scroll_wheel"):
+            ctx.input.scroll_wheel(clicks)
+        else:
+            ctx.input.scroll(0, 0, clicks)
+        ctx.sleep(0.28)
+        opts = None
+    return False
+
+
+def _read_door_hud_and_labels(
+    image: np.ndarray,
+    ocr: OcrEngine,
+    layout: HilbertLayout,
+    *,
+    watch_interact: bool = False,
+) -> tuple[bool, list[DoorMarker], list[InteractPromptOption]]:
+    """同时读取左上选门 HUD 保活状态、全分辨率门牌文字及可选 `[F]` 交互列表（高性能模式下并发执行）。"""
+    if isinstance(ocr, OcrEngine) and is_high_performance_mode():
+        reqs = [
+            ("hud", layout.roi_run_hud, 0.75),
+            ("markers", layout.roi_world_markers, 1.0),
+        ]
+        if watch_interact:
+            reqs.append(("interact", layout.roi_interact_prompt, 1.0))
+        res = ocr.read_many(image, reqs, use_cache=False)
+        still = find_text(res.get("hud", []), ["选择一扇门进入下一房间", "选择一扇门"], min_confidence=0.65) is not None
+        markers: list[DoorMarker] = []
+        for ln in res.get("markers", []):
+            if ln.confidence < 0.65:
+                continue
+            kind = _normalize_door_kind(ln.text)
+            if kind is None:
+                continue
+            markers.append(
+                DoorMarker(
+                    kind=kind,
+                    raw_text=ln.text.strip(),
+                    center=ln.center,
+                    confidence=ln.confidence,
+                )
+            )
+        prompt_opts = parse_interact_prompt_options(res.get("interact", []), image) if watch_interact else []
+        return still, markers, prompt_opts
+    prompt_opts = find_interact_prompt_options(image, ocr, layout=layout) if watch_interact else []
+    return is_still_door_select(image, ocr, layout=layout), find_door_labels(image, ocr, layout=layout), prompt_opts
 
 
 def _wrap_deg(deg: float) -> float:
@@ -142,7 +237,7 @@ class DoorMemory:
         x_norm = marker.center[0] / max(1.0, float(frame_w))
         y_norm = marker.center[1] / max(1.0, float(frame_h))
         dist = _estimate_door_distance_m(y_norm)
-        rel_deg = (x_norm - 0.46) * _FOV_H_DEG
+        rel_deg = (x_norm - 0.47) * _FOV_H_DEG
         world_rad = math.radians(_wrap_deg(self.yaw_deg + rel_deg))
         wx = self.pos_x + dist * math.sin(world_rad)
         wz = self.pos_z + dist * math.cos(world_rad)
@@ -211,7 +306,7 @@ def scene_motion_diff(prev_thumb: np.ndarray | None, cur_thumb: np.ndarray | Non
     return float(np.mean(np.abs(cur_thumb.astype(np.float32) - prev_thumb.astype(np.float32))))
 
 
-def turn_camera_px(ctx: BotContext, total_px: int, *, chunk_max: int = 480, cooldown_s: float = 0.10) -> None:
+def turn_camera_px(ctx: BotContext, total_px: int, *, chunk_max: int = 600, cooldown_s: float = 0.06) -> None:
     """分段发送水平相对鼠标位移，避免单帧位移过大被 UE5 限速吞掉。"""
     rem = int(total_px)
     if rem == 0:
@@ -222,7 +317,7 @@ def turn_camera_px(ctx: BotContext, total_px: int, *, chunk_max: int = 480, cool
     while left > 0:
         chunk = min(step_limit, left)
         left -= chunk
-        ctx.move_rel(sign * chunk, 0, cooldown_s=(cooldown_s if left == 0 else 0.03))
+        ctx.move_rel(sign * chunk, 0, cooldown_s=(cooldown_s if left == 0 else 0.015))
 
 
 def hold_keys(
@@ -272,14 +367,8 @@ def select_best_door(
 
 
 def door_target_x_norm(y_norm: float) -> float:
-    """左越肩视角 3D 几何中轴补偿（门越近，人物正前方的门洞在屏幕上的水平投影越偏左）。"""
-    if y_norm >= 0.34:
-        return 0.485
-    if y_norm >= 0.25:
-        return 0.465
-    if y_norm >= 0.17:
-        return 0.440
-    return 0.425
+    """恒定 0.470（实机 3 张卡门框图验证：0.500 易撞左侧门柱，0.457/0.474 直穿成功，且恒定值杜绝门口突然拐弯）。"""
+    return 0.470
 
 
 def approach_target_x(
@@ -316,12 +405,14 @@ class DoorNavigator:
     reposition_step: int = 0
     prev_align_dx: float | None = None
     prev_align_turn: int = 0
+    prev_align_kind: str | None = None
     align_tries: int = 0
     door_walk_steps: int = 0
     recovery_count: int = 0
     unstuck_used_in_room: int = 0
     approached_door_recently: bool = False
     last_door_dx: float = 0.0
+    last_target_kind: str | None = None
     blind_approach_tries: int = 0
     portal_servo_tries: int = 0
     room_entered_at: float | None = None
@@ -341,6 +432,7 @@ class DoorNavigator:
         self.reposition_step = 0
         self.prev_align_dx = None
         self.prev_align_turn = 0
+        self.prev_align_kind = None
         self.align_tries = 0
         self.door_walk_steps = 0
         self.recovery_count = 0
@@ -348,34 +440,258 @@ class DoorNavigator:
             self.unstuck_used_in_room = 0
         self.approached_door_recently = False
         self.last_door_dx = 0.0
+        self.last_target_kind = None
         self.blind_approach_tries = 0
         self.portal_servo_tries = 0
         self.room_entered_at = None
         self.deprioritized_doors.clear()
 
-    def _turn(self, ctx: BotContext, total_px: int, *, cooldown_s: float = 0.10) -> None:
+    def _turn(self, ctx: BotContext, total_px: int, *, cooldown_s: float | None = None) -> None:
         """旋转视角并同步记入局部航向记忆（纯转视角不是走路，清空卡墙帧差缓存防低灵敏度误判撞墙）。"""
-        turn_camera_px(ctx, total_px, cooldown_s=(cooldown_s if not ctx.dry_run else 0.0))
+        cd = (0.04 if is_high_performance_mode() else 0.10) if cooldown_s is None else cooldown_s
+        turn_camera_px(ctx, total_px, cooldown_s=(cd if not ctx.dry_run else 0.0))
         self.memory.on_turn(total_px, self.px_per_norm)
         self.prev_nav_thumb = None
 
-    def _move(self, ctx: BotContext, keys: tuple[str, ...], duration_s: float, *, cooldown_s: float = 0.08) -> None:
+    def _move(self, ctx: BotContext, keys: tuple[str, ...], duration_s: float, *, cooldown_s: float | None = None) -> None:
         """执行方向键移动并同步估算局部 2D 坐标位移。"""
-        hold_keys(ctx, keys, duration_s, cooldown_s=cooldown_s)
+        cd = (0.04 if is_high_performance_mode() else 0.08) if cooldown_s is None else cooldown_s
+        hold_keys(ctx, keys, duration_s, cooldown_s=cd)
         self.memory.on_move(keys, duration_s)
 
-    def _update_turn_gain(self, dx_norm: float) -> None:
-        """闭环自校准鼠标灵敏度：响应低灵敏度机型，同时抑制反向过冲发散。"""
+    def _update_turn_gain(self, dx_norm: float, door_kind: str | None = None) -> None:
+        """闭环自校准鼠标灵敏度：仅在观测到同一扇门时更新，并严格限幅在 [1200, 5200] 彻底杜绝甩镜头失控。"""
         if self.prev_align_dx is None or self.prev_align_turn == 0:
             return
+        if door_kind is not None and self.prev_align_kind is not None and door_kind != self.prev_align_kind:
+            # 切换到了另一扇门，严禁跨门求差导致灵敏度增益暴涨
+            return
         delta_dx = self.prev_align_dx - dx_norm
-        if delta_dx * self.prev_align_turn > 0 and abs(delta_dx) >= 0.004:
-            observed = max(900.0, min(28000.0, abs(self.prev_align_turn / delta_dx)))
-            self.px_per_norm = self.px_per_norm * 0.40 + observed * 0.60
-        elif abs(self.prev_align_turn) >= 120 and abs(delta_dx) < 0.004 and dx_norm * self.prev_align_dx > 0:
-            self.px_per_norm = min(24000.0, self.px_per_norm * 1.75)
+        if delta_dx * self.prev_align_turn > 0 and abs(delta_dx) >= 0.006:
+            observed = max(1200.0, min(5200.0, abs(self.prev_align_turn / delta_dx)))
+            self.px_per_norm = max(1200.0, min(5200.0, self.px_per_norm * 0.45 + observed * 0.55))
+        elif abs(self.prev_align_turn) >= 240 and abs(delta_dx) < 0.004 and dx_norm * self.prev_align_dx > 0:
+            self.px_per_norm = min(5200.0, self.px_per_norm * 1.25)
         elif dx_norm * self.prev_align_dx < 0 or abs(dx_norm) > abs(self.prev_align_dx) + 0.015:
-            self.px_per_norm = max(900.0, self.px_per_norm * 0.65)
+            self.px_per_norm = max(1200.0, self.px_per_norm * 0.70)
+
+    def _sprint_toward_door(
+        self,
+        ctx: BotContext,
+        *,
+        target_kind: str,
+        init_y_norm: float,
+        init_dx_norm: float,
+        door_priority: tuple[str, ...],
+        layout: HilbertLayout,
+        ignore_supply_shop: bool = False,
+        watch_shop_interact: bool = False,
+        watch_heal_interact: bool = False,
+        max_duration_s: float = 3.8,
+    ) -> str:
+        """实机高速闭环冲刺穿门：持续按住 W + 轻点 Shift 冲刺，途中不停步动态纠偏并直穿进门。
+
+        返回：
+        - ``"entered"``：已成功穿过传送门进入下一房间；
+        - ``"shop_opened"``：途中触发 `[F] 购买`，已松开 W 并按下 F 打开补给商店；
+        - ``"healed"``：途中触发 `[F] 恢复生命值`，已松开 W 并按下 F 回血；
+        - ``"stuck"``：途中遇木箱/门框连续两拍静止，已立刻松键交给脱困；
+        - ``"continued"``：本段冲刺结束（仍留在选门态），交由下一拍继续微调。
+        """
+        ctx.check_stop()
+        ctx._guard_live_input(need_foreground=True)
+        t0 = ctx._clock()
+        is_shop_target = bool(watch_shop_interact and target_kind == "补给商店")
+        effective_max_s = min(float(max_duration_s), 1.8) if is_shop_target else float(max_duration_s)
+        deadline = t0 + max(1.0, effective_max_s)
+        last_hud_check = t0
+        last_y = float(init_y_norm)
+        last_dx = float(init_dx_norm)
+        lost_since: float | None = None
+        stuck_ticks = 0
+        prev_thumb = self.prev_nav_thumb
+        side_held: str | None = None
+
+        log.info(
+            "希尔伯特旅馆：锁定门牌「%s」(dx=%.3f, y=%.2f)，启动 W+Shift 闭环冲刺直穿...",
+            target_kind,
+            init_dx_norm,
+            init_y_norm,
+        )
+        ctx.input.key_down("W")
+        try:
+            # 初始存在显著偏斜时才同步按下 A/D 斜向起跑；近门（y<0.22）放宽至 0.095 杜绝门口一拐
+            init_thr = 0.095 if init_y_norm < 0.22 else 0.055
+            if abs(init_dx_norm) > init_thr:
+                side_held = "D" if init_dx_norm > 0 else "A"
+                ctx.input.key_down(side_held)
+            # 奔向补给商店时匀速步行（不按 Shift 冲刺），避免冲过 NPC `[F]` 交互判定区
+            if init_y_norm >= 0.22 and not is_shop_target:
+                ctx.input.press("SHIFT", hold_s=0.03)
+            while ctx._clock() < deadline:
+                ctx.check_stop()
+                try:
+                    f = ctx.grab()
+                except BlackFrameError:
+                    ctx.sleep(0.08)
+                    continue
+                img = f.image
+                now = ctx._clock()
+
+                # 每 ~0.22s、门牌已升顶消失或接近补给商店时立即检查 HUD 与 [F] 交互列表（兼容双行滚轮菜单）
+                watch_any = bool(watch_shop_interact or watch_heal_interact)
+                need_hud_check = is_shop_target or (now - last_hud_check) >= 0.22 or lost_since is not None
+                if need_hud_check:
+                    last_hud_check = now
+                    still_door, doors, prompt_opts = _read_door_hud_and_labels(
+                        img,
+                        ctx.ocr,
+                        layout,
+                        watch_interact=watch_any,
+                    )
+                    opt_labels = {o.label for o in prompt_opts}
+                    if watch_shop_interact and "购买" in opt_labels:
+                        log.info("希尔伯特旅馆：前进途中命中补给商店 [购买]（当前可见选项=%s），立即停步滚轮选中并按 F 打开商店", [o.label for o in prompt_opts])
+                        ctx.input.key_up("W")
+                        if side_held is not None:
+                            ctx.input.key_up(side_held)
+                            side_held = None
+                        select_and_press_interact(ctx, "购买", layout, initial_options=prompt_opts)
+                        return "shop_opened"
+                    if watch_heal_interact and "恢复生命值" in opt_labels and "购买" not in opt_labels:
+                        ctx.input.key_up("W")
+                        if side_held is not None:
+                            ctx.input.key_up(side_held)
+                            side_held = None
+                        # 补给房内停步瞬间「购买」常滞后 1 帧叠出在「恢复生命值」下方，停稳复核一次避免误点回血跳过商店
+                        if watch_shop_interact:
+                            ctx.sleep(0.25)
+                            try:
+                                f_chk = ctx.grab()
+                            except BlackFrameError:
+                                f_chk = None
+                            if f_chk is not None:
+                                opts_chk = find_interact_prompt_options(f_chk.image, ctx.ocr, layout=layout)
+                                if any(o.label == "购买" for o in opts_chk):
+                                    log.info("希尔伯特旅馆：停稳复核命中双行「购买」（选项=%s），优先滚轮选中并打开商店", [o.label for o in opts_chk])
+                                    select_and_press_interact(ctx, "购买", layout, initial_options=opts_chk)
+                                    return "shop_opened"
+                                if opts_chk:
+                                    prompt_opts = opts_chk
+                        log.info("希尔伯特旅馆：前进途中命中 [恢复生命值]，立即停步按 F 免费回血")
+                        select_and_press_interact(ctx, "恢复生命值", layout, initial_options=prompt_opts)
+                        return "healed"
+                    if not still_door:
+                        log.info("希尔伯特旅馆：冲刺 %.1fs 已成功穿门离开选门态！", now - t0)
+                        self.memory.on_move(("W",), now - t0)
+                        self.approached_door_recently = False
+                        self.blind_approach_tries = 0
+                        return "entered"
+                else:
+                    doors = find_door_labels(img, ctx.ocr, layout=layout)
+
+                # 途中纯场景帧差撞障快检（不误判飘发）
+                cur_thumb = frame_scene_thumb(img)
+                motion = scene_motion_diff(prev_thumb, cur_thumb)
+                prev_thumb = cur_thumb
+                if motion is not None and motion < 2.0:
+                    stuck_ticks += 1
+                    if stuck_ticks >= 2:
+                        # 奔向补给商店途中撞到圆桌/柜台时，先就地复核多行 [F] 列表并滚轮打开商店（绝不直接放弃去撞出口门！）
+                        if watch_shop_interact and target_kind == "补给商店":
+                            prompt_opts_now = find_interact_prompt_options(img, ctx.ocr, layout=layout)
+                            opt_labels_now = {o.label for o in prompt_opts_now}
+                            if "购买" in opt_labels_now or (last_y <= 0.28 and not prompt_opts_now):
+                                log.info(
+                                    "希尔伯特旅馆：抵达补给商店柜台前（options=%s），松键并尝试按 F 打开商店",
+                                    [o.label for o in prompt_opts_now] or "近距补给商店",
+                                )
+                                ctx.input.key_up("W")
+                                if side_held is not None:
+                                    ctx.input.key_up(side_held)
+                                    side_held = None
+                                if "购买" in opt_labels_now:
+                                    select_and_press_interact(ctx, "购买", layout, initial_options=prompt_opts_now)
+                                else:
+                                    ctx.sleep(0.10)
+                                    ctx.input.press("F", hold_s=0.08)
+                                return "shop_opened"
+                        log.info("希尔伯特旅馆：冲刺途中检测到前方受阻（motion=%.2f），立刻松键绕障", motion)
+                        self.prev_nav_thumb = None
+                        self.last_door_dx = last_dx
+                        return "stuck"
+                else:
+                    stuck_ticks = 0
+
+                if ignore_supply_shop:
+                    doors = [d for d in doors if d.kind != "补给商店"]
+                same = [d for d in doors if d.kind == target_kind]
+                pick = same[0] if same else select_best_door(doors, door_priority, deprioritized=self.deprioritized_doors)
+
+                # 门牌从顶消失后的短距直穿结果已足够接近，若已失视野则先清零旧偏差避免叠加误偏
+                if pick is not None:
+                    lost_since = None
+                    fw = max(1.0, float(img.shape[1]))
+                    fh = max(1.0, float(img.shape[0]))
+                    last_y = pick.center[1] / fh
+                    tx = door_target_x_norm(last_y)
+                    last_dx = (pick.center[0] / fw) - tx
+                    self.last_door_dx = last_dx
+                    self.memory.observe_marker(pick, img.shape[1], img.shape[0])
+                    if last_y <= 0.25:
+                        self.approached_door_recently = True
+
+                    # 极近贴门且严重偏斜 -> 立刻松键走门框避让，绝不硬撞门板
+                    if last_y < 0.14 and abs(last_dx) > 0.15:
+                        self.last_door_dx = last_dx
+                        return "stuck"
+
+                    # 冲刺途中不停步纠偏：中远距微拧镜头；近门（y<0.22）严格放宽至 0.095，杜绝门口无谓拐弯擦框
+                    strafe_thr = 0.095 if last_y < 0.22 else 0.055
+                    if abs(last_dx) > strafe_thr:
+                        want_side = "D" if last_dx > 0 else "A"
+                        if last_y >= 0.22:
+                            if side_held is not None:
+                                ctx.input.key_up(side_held)
+                                side_held = None
+                            steer_px = max(-360, min(360, int(round(last_dx * min(2400.0, self.px_per_norm * 0.65)))))
+                            if abs(steer_px) >= 40:
+                                ctx.move_rel(steer_px, 0, cooldown_s=0.0)
+                                self.memory.on_turn(steer_px, self.px_per_norm)
+                        else:
+                            if side_held != want_side:
+                                if side_held is not None:
+                                    ctx.input.key_up(side_held)
+                                ctx.input.key_down(want_side)
+                                side_held = want_side
+                    elif side_held is not None:
+                        ctx.input.key_up(side_held)
+                        side_held = None
+                else:
+                    if side_held is not None:
+                        ctx.input.key_up(side_held)
+                        side_held = None
+                    if lost_since is None:
+                        lost_since = now
+                    # 门牌刚从顶部飞出（临门最后一米）：普通门继续按住 W 冲刺最多 0.75s 直接穿门；
+                    # 补给商店标签升顶后立即短停（0.20s），绝不盲穿站在门前的女仆 NPC！
+                    if is_shop_target:
+                        grace = 0.20
+                        self.approached_door_recently = True
+                        self.last_target_kind = "补给商店"
+                    else:
+                        grace = 0.75 if (last_y <= 0.26 or self.approached_door_recently) else 0.35
+                    if (now - lost_since) >= grace:
+                        break
+        finally:
+            if side_held is not None:
+                ctx.input.key_up(side_held)
+            ctx.input.key_up("W")
+            ctx.sleep(0.04)
+
+        self.memory.on_move(("W",), ctx._clock() - t0)
+        self.prev_nav_thumb = prev_thumb
+        return "continued"
 
     def _servo_near_portal(self, ctx: BotContext, portal: NearPortal) -> None:
         """临门贴脸/边缘金门纯视觉伺服穿门。"""
@@ -461,12 +777,14 @@ class DoorNavigator:
         self.stuck_streak = 0
         self.approached_door_recently = False
         self.last_door_dx = 0.0
+        self.last_target_kind = None
         self.blind_approach_tries = 0
         self.portal_servo_tries = 0
 
         if failed_door_kind and self.recovery_count >= 2:
-            self.deprioritized_doors.add(failed_door_kind)
-            log.info("希尔伯特旅馆：门牌「%s」多次受阻，若有其他通畅出口将自动换门", failed_door_kind)
+            if not (getattr(self, "_watch_shop", False) and failed_door_kind == "补给商店"):
+                self.deprioritized_doors.add(failed_door_kind)
+                log.info("希尔伯特旅馆：门牌「%s」多次受阻，若有其他通畅出口将自动换门", failed_door_kind)
 
         # 仅在穷尽 5 次多方向物理脱困后仍完全卡死，才允许作为最后防线请求一次「脱离卡死」
         if self.recovery_count >= 5 and self.unstuck_used_in_room < 1:
@@ -482,9 +800,9 @@ class DoorNavigator:
 
         if kind == "doorframe":
             if self.recovery_count % 2 == 1:
-                log.info("希尔伯特旅馆：贴门扇/门框受阻（第 %d 阶），S 后退 0.85s + 向 %s 横移 0.85s 绕开门扇", self.recovery_count, primary)
-                self._move(ctx, ("S",), 0.85, cooldown_s=0.06)
-                self._move(ctx, (primary,), 0.85, cooldown_s=0.08)
+                log.info("希尔伯特旅馆：贴门扇/门框受阻（第 %d 阶），S 后退 0.45s + 向 %s 横移 0.45s 绕开门扇", self.recovery_count, primary)
+                self._move(ctx, ("S",), 0.45, cooldown_s=0.04)
+                self._move(ctx, (primary,), 0.45, cooldown_s=0.05)
             else:
                 log.info("希尔伯特旅馆：门框二次受阻（第 %d 阶），S 大步后退 1.30s + 向 %s 横移 1.05s 退回开阔区", self.recovery_count, secondary)
                 self._move(ctx, ("S",), 1.30, cooldown_s=0.06)
@@ -556,8 +874,11 @@ class DoorNavigator:
         door_priority: tuple[str, ...],
         layout: HilbertLayout,
         ignore_supply_shop: bool = False,
+        watch_shop_interact: bool = False,
+        watch_heal_interact: bool = False,
     ) -> str:
         """执行单拍寻门、对准、斜跑/横移进门或分场景物理脱困。"""
+        self._watch_shop = bool(watch_shop_interact)
         image = frame.image
         near_portal = detect_near_golden_portal(image, allow_mid_front=self.approached_door_recently)
         doors = find_door_labels(image, ctx.ocr, layout=layout)
@@ -591,8 +912,8 @@ class DoorNavigator:
             else:
                 self.room_entered_at = now_t
 
-        # 1) 最高优先级：贴脸巨型金门 / 屏幕左右边缘半入镜贴脸金门 -> 视觉伺服穿门
-        if near_portal is not None and near_portal.is_close_giant:
+        # 1) 贴脸巨型金门兜底：严格仅在视野内无门牌文字（门牌已升出顶边）时才启用，绝不压过真实门牌文字！
+        if best_door is None and near_portal is not None and near_portal.is_close_giant:
             self.scan_step = 0
             self.reposition_step = 0
             self.portal_servo_tries += 1
@@ -601,12 +922,8 @@ class DoorNavigator:
             self._servo_near_portal(ctx, near_portal)
             return "continued"
 
-        # 2) 临门中近金门接力（刚走近门导致门牌飞出屏幕顶，眼前正好是中近正前方金门）
-        if (
-            near_portal is not None
-            and self.approached_door_recently
-            and (best_door is None or (best_door.center[1] / max(1.0, float(image.shape[0]))) >= 0.22)
-        ):
+        # 2) 临门中近金门接力（仅当刚走近门导致门牌文字飞出屏幕顶时启用）
+        if best_door is None and near_portal is not None and self.approached_door_recently:
             self.scan_step = 0
             self.reposition_step = 0
             self.portal_servo_tries += 1
@@ -619,6 +936,7 @@ class DoorNavigator:
 
         # 3) 视野内有明确门牌 -> 越肩三区段进门（大偏斜转视角 / 远中距斜跑靠近 / 近距纯横移对正 / 对正直穿）
         if best_door is not None:
+            self.last_target_kind = best_door.kind
             self.scan_step = 0
             self.reposition_step = 0
             self.blind_approach_tries = 0
@@ -629,7 +947,7 @@ class DoorNavigator:
             target_x = door_target_x_norm(y_norm)
             dx_norm = (cx / fw) - target_x
 
-            self._update_turn_gain(dx_norm)
+            self._update_turn_gain(dx_norm, door_kind=best_door.kind)
 
             # 贴门卡边提前识别：门牌已升至极顶部 (y<0.14) 且明显偏斜 -> 直接按门框脱困，不硬撞门板
             if y_norm < 0.14 and abs(dx_norm) > 0.14:
@@ -652,7 +970,7 @@ class DoorNavigator:
                     self.stuck_streak = 0
                 self.prev_nav_thumb = cur_thumb
 
-            deadzone = 0.050 if (y_norm >= 0.28 or y_norm < 0.17) else 0.045
+            deadzone = 0.075 if y_norm < 0.22 else 0.042
             if abs(dx_norm) > deadzone:
                 side = "D" if dx_norm > 0 else "A"
 
@@ -665,6 +983,7 @@ class DoorNavigator:
                         turn_px = 240 if dx_norm > 0 else -240
                     self.prev_align_dx = dx_norm
                     self.prev_align_turn = turn_px
+                    self.prev_align_kind = best_door.kind
                     self.last_door_dx = dx_norm
                     log.info(
                         "希尔伯特旅馆：门牌「%s」近距斜看（dx=%.3f, target=%.2f, y=%.2f），先微退并转视角 %dpx 正对门洞（防斜撞门柱）",
@@ -679,8 +998,8 @@ class DoorNavigator:
                     self.prev_nav_thumb = None
                     return "continued"
 
-                # 3a) 中近距偏斜（0.16 <= y < 0.24 且门在视野前方 |dx|<=0.22）：纯横移 D/A 平移身体对正门洞，不拧镜头防擦门扇
-                if y_norm < 0.24 and abs(dx_norm) <= 0.22 and (self.align_tries >= 1 or abs(dx_norm) <= 0.14):
+                # 3a) 中近距偏斜（0.16 <= y < 0.20 且门在视野前方 |dx|<=0.22）：纯横移 D/A 平移身体对正门洞，不拧镜头防擦门扇
+                if y_norm < 0.20 and abs(dx_norm) <= 0.22 and (self.align_tries >= 1 or abs(dx_norm) <= 0.14):
                     shift_s = max(0.22, min(0.55, abs(dx_norm) * 2.3))
                     log.info(
                         "希尔伯特旅馆：门牌「%s」近距偏斜（dx=%.3f, target=%.2f, y=%.2f），%s 横移 %.2fs 对正门洞",
@@ -699,8 +1018,54 @@ class DoorNavigator:
                     self._move(ctx, (side,), shift_s, cooldown_s=0.08)
                     return "continued"
 
-                # 3b) 远中距中等偏斜（deadzone < |dx| <= 0.16）或已连转 2 次视角仍偏：边斜跑 W+D/W+A 边逼近，效率高且不依赖灵敏度！
-                if (y_norm >= 0.24 and abs(dx_norm) <= 0.16) or self.align_tries >= 2:
+                # 3b) 先居中再直跑：只要门牌尚未居中且 y>=0.20、视角对齐未满 2 次，一律先旋转镜头将门牌文字移到居中位置再直跑，避免斜跑卡门框！
+                if y_norm >= 0.20 and self.align_tries < 2:
+                    self.align_tries += 1
+                    turn_px = max(-2200, min(2200, int(round(dx_norm * self.px_per_norm))))
+                    if abs(turn_px) < 100:
+                        turn_px = 140 if dx_norm > 0 else -140
+                    self.prev_align_dx = dx_norm
+                    self.prev_align_turn = turn_px
+                    self.prev_align_kind = best_door.kind
+                    log.info(
+                        "希尔伯特旅馆：门牌「%s」先居中对准（dx=%.3f, target=%.2f, y=%.2f, 增益 %.0f），视角居中 (%d/2) -> %dpx",
+                        best_door.kind,
+                        dx_norm,
+                        target_x,
+                        y_norm,
+                        self.px_per_norm,
+                        self.align_tries,
+                        turn_px,
+                    )
+                    self._turn(ctx, turn_px, cooldown_s=0.07)
+                    return "continued"
+
+                # 3c) 已连续 2 次视角对齐仍略偏 -> 实机进入闭环冲刺边跑边纠偏，演练走斜跑
+                if (y_norm >= 0.20 and abs(dx_norm) <= 0.16) or self.align_tries >= 2:
+                    self.prev_align_dx = None
+                    self.prev_align_turn = 0
+                    self.prev_align_kind = None
+                    self.align_tries = 0
+                    self.last_door_dx = dx_norm
+                    if y_norm <= 0.26:
+                        self.approached_door_recently = True
+                    self.prev_nav_thumb = frame_scene_thumb(image)
+                    if not ctx.dry_run:
+                        sprint_res = self._sprint_toward_door(
+                            ctx,
+                            target_kind=best_door.kind,
+                            init_y_norm=y_norm,
+                            init_dx_norm=dx_norm,
+                            door_priority=door_priority,
+                            layout=layout,
+                            ignore_supply_shop=ignore_supply_shop,
+                            watch_shop_interact=watch_shop_interact,
+                            watch_heal_interact=watch_heal_interact,
+                        )
+                        if sprint_res == "stuck":
+                            obs_kind = "doorframe" if y_norm < 0.20 else "furniture"
+                            return self._recover_from_obstacle(ctx, kind=obs_kind, door_dx=self.last_door_dx, failed_door_kind=best_door.kind)
+                        return sprint_res
                     diag_s = max(0.45, min(0.95, abs(dx_norm) * 5.2))
                     log.info(
                         "希尔伯特旅馆：门牌「%s」偏斜（dx=%.3f, target=%.2f, y=%.2f），斜跑 W+%s %.2fs 边靠近边对正",
@@ -711,23 +1076,17 @@ class DoorNavigator:
                         side,
                         diag_s,
                     )
-                    self.prev_align_dx = None
-                    self.prev_align_turn = 0
-                    self.align_tries = 0
-                    self.last_door_dx = dx_norm
-                    if y_norm <= 0.26:
-                        self.approached_door_recently = True
-                    self.prev_nav_thumb = frame_scene_thumb(image)
                     self._move(ctx, ("W", side), diag_s, cooldown_s=0.08)
                     return "continued"
 
-                # 3c) 大偏斜（|dx| > 0.16）：先原地旋转视角把目标门带回正前方
+                # 3d) 兜底旋转视角
                 self.align_tries += 1
-                turn_px = max(-2800, min(2800, int(round(dx_norm * self.px_per_norm))))
+                turn_px = max(-2200, min(2200, int(round(dx_norm * self.px_per_norm))))
                 if turn_px == 0:
                     turn_px = 140 if dx_norm > 0 else -140
                 self.prev_align_dx = dx_norm
                 self.prev_align_turn = turn_px
+                self.prev_align_kind = best_door.kind
                 log.info(
                     "希尔伯特旅馆：门牌「%s」大幅偏斜 %.3f（target=%.2f, y=%.2f, 增益 %.0f），视角粗对准 (%d/2) -> %dpx",
                     best_door.kind,
@@ -738,13 +1097,14 @@ class DoorNavigator:
                     self.align_tries,
                     turn_px,
                 )
-                self._turn(ctx, turn_px, cooldown_s=0.10)
+                self._turn(ctx, turn_px, cooldown_s=0.07)
                 return "continued"
 
-            # 3d) 已精准对准越肩人物中轴 -> 稳步直穿
+            # 3d) 已精准对准越肩人物中轴 -> 实机启动 W+Shift 闭环冲刺直穿，演练保持单步推进
             self.align_tries = 0
             self.prev_align_dx = None
             self.prev_align_turn = 0
+            self.prev_align_kind = None
             self.last_door_dx = dx_norm
             self.door_walk_steps += 1
             if self.door_walk_steps > 10:
@@ -755,12 +1115,30 @@ class DoorNavigator:
                     failed_door_kind=best_door.kind,
                 )
 
+            if y_norm <= 0.26:
+                self.approached_door_recently = True
+            self.prev_nav_thumb = frame_scene_thumb(image)
+            if not ctx.dry_run:
+                sprint_res = self._sprint_toward_door(
+                    ctx,
+                    target_kind=best_door.kind,
+                    init_y_norm=y_norm,
+                    init_dx_norm=dx_norm,
+                    door_priority=door_priority,
+                    layout=layout,
+                    ignore_supply_shop=ignore_supply_shop,
+                    watch_shop_interact=watch_shop_interact,
+                    watch_heal_interact=watch_heal_interact,
+                )
+                if sprint_res == "stuck":
+                    obs_kind = "doorframe" if y_norm < 0.20 else "furniture"
+                    return self._recover_from_obstacle(ctx, kind=obs_kind, door_dx=self.last_door_dx, failed_door_kind=best_door.kind)
+                return sprint_res
+
             if y_norm <= 0.18:
                 walk_s = 1.10
-                self.approached_door_recently = True
             elif y_norm <= 0.26:
                 walk_s = 0.85
-                self.approached_door_recently = True
             else:
                 walk_s = 1.25
             log.info(
@@ -772,13 +1150,13 @@ class DoorNavigator:
                 walk_s,
                 self.door_walk_steps,
             )
-            self.prev_nav_thumb = frame_scene_thumb(image)
             self._move(ctx, ("W",), walk_s, cooldown_s=0.10)
             return "continued"
 
         # 4) 视野暂未识别到门牌
         self.prev_align_dx = None
         self.prev_align_turn = 0
+        self.prev_align_kind = None
         self.align_tries = 0
 
         cur_thumb = frame_scene_thumb(image)
@@ -795,85 +1173,91 @@ class DoorNavigator:
             self.stuck_streak = 0
         self.prev_nav_thumb = cur_thumb
 
-        # 4a) 临门盲区接力：刚在中近距对准大门前进后门牌正常升出顶边，先补冲最多 2 步直穿，绝不立刻乱扫！
+        # 4a) 临门盲区接力：刚居中直跑后门牌正常升出顶边，纯直线 W 补冲最多 2 步，绝不在门口左右乱拐；
+        # 若刚锁定的目标是「补给商店」，禁止盲目 W 穿人！优先检查 [F] 购买，否则微退 S 0.28s 再复核。
         if self.approached_door_recently and self.blind_approach_tries < 2:
+            if getattr(self, "_watch_shop", False) and self.last_target_kind == "补给商店":
+                log.info("希尔伯特旅馆：「补给商店」标签已升出屏幕顶，禁止盲目 W 接力穿人，改为原地/微退检测 [F] 购买")
+                self.approached_door_recently = False
+                self.blind_approach_tries = 0
+                self.scan_step = 0
+                self.prev_nav_thumb = None
+                opts = find_interact_prompt_options(image, ctx.ocr, layout=layout)
+                if any(o.label == "购买" for o in opts):
+                    select_and_press_interact(ctx, "购买", layout, initial_options=opts)
+                    return "shop_opened"
+                self._move(ctx, ("S",), 0.28, cooldown_s=0.08)
+                if not ctx.dry_run:
+                    try:
+                        f_back = ctx.grab()
+                    except BlackFrameError:
+                        return "continued"
+                    opts_back = find_interact_prompt_options(f_back.image, ctx.ocr, layout=layout)
+                    if any(o.label == "购买" for o in opts_back):
+                        select_and_press_interact(ctx, "购买", layout, initial_options=opts_back)
+                        return "shop_opened"
+                return "continued"
             self.blind_approach_tries += 1
             self.scan_step = 0
-            if abs(self.last_door_dx) > 0.03:
-                side = "D" if self.last_door_dx > 0 else "A"
-                shift_s = max(0.20, min(0.42, abs(self.last_door_dx) * 2.0))
-                log.info(
-                    "希尔伯特旅馆：门牌已升出屏幕顶（临门接力 %d/2），先 %s 微调 %.2fs 后直穿进门",
-                    self.blind_approach_tries,
-                    side,
-                    shift_s,
-                )
-                self._move(ctx, (side,), shift_s, cooldown_s=0.06)
-            else:
-                log.info("希尔伯特旅馆：门牌已升出屏幕顶（临门接力 %d/2），正前方直穿进门", self.blind_approach_tries)
-            self._move(ctx, ("W",), 0.95, cooldown_s=0.10)
+            self.last_door_dx = 0.0
+            log.info("希尔伯特旅馆：门牌已升出屏幕顶（临门接力 %d/2），纯直线正前方直穿进门", self.blind_approach_tries)
+            self._move(ctx, ("W",), 0.75, cooldown_s=0.06)
             return "continued"
         if self.approached_door_recently:
             self.approached_door_recently = False
             self.blind_approach_tries = 0
+            self.scan_step = 0
+            self.prev_nav_thumb = None
+            log.info("希尔伯特旅馆：临门直穿未进房，先后退 0.65s 拉出完整门牌视野再居中直穿（不原地转圈）")
+            self._move(ctx, ("S",), 0.65, cooldown_s=0.06)
+            return "continued"
 
-        # 4b) 门位记忆一键回看：之前已经记住了门的方位（如绕障/撞柱丢视野），直接精准转头看回门洞，告别反复转圈！
-        if not self.survey_pending and self.memory.recall_tries < 2:
+        # 4b) 门位记忆一键回看：仅在估算偏角 <=105° 且距离合理（<=14m，排除撞墙/后退航位漂移）时短距回看
+        if not self.survey_pending and self.memory.recall_tries < 1:
             recalled = self.memory.best_target_bearing(door_priority, deprioritized=self.deprioritized_doors)
-            if recalled is not None:
+            if recalled is not None and abs(recalled[1]) <= 105.0 and recalled[2] <= 14.0:
                 td, need_deg, dist_m = recalled
                 self.memory.recall_tries += 1
                 self.scan_step = 0
                 if abs(need_deg) < 8.0 and abs(self.last_door_dx) > 0.03:
-                    # 航位推算认为已在正前但仍未看见门（常因实机低灵敏度未转到位）-> 沿上次偏斜方向继续补转
                     turn_px = 420 if self.last_door_dx > 0 else -420
                 else:
-                    turn_px = max(-3600, min(3600, int(round((need_deg / _FOV_H_DEG) * self.px_per_norm))))
+                    turn_px = max(-2200, min(2200, int(round((need_deg / _FOV_H_DEG) * self.px_per_norm))))
                     if abs(turn_px) < 220:
                         turn_px = 360 if (need_deg >= 0) else -360
                 log.info(
-                    "希尔伯特旅馆：记忆定位回看「%s」（估算方位 %+.0f°，距离 %.1fm，第 %d/2 次）-> %dpx",
+                    "希尔伯特旅馆：记忆定位回看「%s」（估算方位 %+.0f°，距离 %.1fm）-> %dpx",
                     td.kind,
                     need_deg,
                     dist_m,
-                    self.memory.recall_tries,
                     turn_px,
                 )
                 if dist_m <= 4.8:
-                    # 离记住的门很近却丢了视野（大概率贴在门柱/花瓶旁或门牌顶出屏幕上沿），先微退拉出视野再转头正对门洞
-                    self._move(ctx, ("S",), 0.45, cooldown_s=0.06)
-                self._turn(ctx, turn_px, cooldown_s=0.14)
+                    self._move(ctx, ("S",), 0.40, cooldown_s=0.05)
+                self._turn(ctx, turn_px, cooldown_s=0.08)
                 self.prev_nav_thumb = None
                 return "continued"
 
-        # 4c) 远距信标（非原地初扫时）：先追门旁「住宿激励」或远距金光门洞拉近距离待门牌显现
+        # 4c) 远距文字信标（严格只信文字，不再追容易误判壁灯/壁画的「远处金光块」！）
         if not self.survey_pending:
             far_inc = find_world_beacon(image, ctx.ocr, ("住宿激励", "住宿激"), layout=layout)
             if far_inc is not None:
                 self.scan_step = 0
-                log.info("希尔伯特旅馆：远处暂未出字，先朝门旁「住宿激励」信标拉近距离")
+                log.info("希尔伯特旅馆：远处暂未出全门牌，先朝门旁文字信标「住宿激励」拉近距离")
                 approach_target_x(ctx, far_inc.center[0], image.shape[1], walk_s=0.90, px_per_norm=self.px_per_norm)
                 return "continued"
 
-            gold_blobs = find_golden_door_blobs(image, layout=layout)
-            if gold_blobs:
-                self.scan_step = 0
-                _, gx, _ = gold_blobs[0]
-                log.info("希尔伯特旅馆：远处检测到金光门洞 x=%d，先拉近距离待门牌显示", gx)
-                approach_target_x(ctx, gx, image.shape[1], walk_s=0.85, px_per_norm=self.px_per_norm)
-                return "continued"
-
-        # 4d) 原地有序环视扫描：第 1 步先微左看避开人物头遮挡，随后按自适应步长原地扫完一圈（绝不提前乱走）
+        # 4d) 原地有序快扫（严格按门牌文字搜寻）：7 步（1 左看 + 6 × ~0.50*px_per_norm）完整覆盖 360°（避免半圈漏看身后门）
         self.scan_step += 1
-        sweep_px = max(900, min(3600, int(round(0.45 * self.px_per_norm))))
+        sweep_px = max(1400, min(2800, int(round(0.55 * self.px_per_norm))))
         if self.scan_step == 1:
-            left_peek = -max(520, min(1400, int(round(0.22 * self.px_per_norm))))
-            log.info("希尔伯特旅馆：原地环视寻门，先微向左看避开人物头遮挡 (%d/7 -> %dpx)...", self.scan_step, left_peek)
-            self._turn(ctx, left_peek, cooldown_s=0.16)
+            left_peek = -max(520, min(1100, int(round(0.22 * self.px_per_norm))))
+            log.info("希尔伯特旅馆：原地文字快扫寻门，先微向左看避开人物头遮挡 (%d/7 -> %dpx)...", self.scan_step, left_peek)
+            self._turn(ctx, left_peek, cooldown_s=0.07)
             return "continued"
         if self.scan_step <= 7:
-            log.info("希尔伯特旅馆：原地水平环视寻门 (%d/7 -> +%dpx)...", self.scan_step, sweep_px)
-            self._turn(ctx, sweep_px, cooldown_s=0.16)
+            log.info("希尔伯特旅馆：原地水平文字快扫寻门 (%d/7 -> +%dpx)...", self.scan_step, sweep_px)
+            self._turn(ctx, sweep_px, cooldown_s=0.07)
             return "continued"
 
         # 扫完一圈仍无门 -> 结束原地初扫态，执行 4 向换位探索绕开柱子/屏风/墙角，绝不直接脱离卡死
@@ -1036,23 +1420,24 @@ class PreInteractNavigator:
             self.last_beacon_dx = dx_norm
 
             if abs(dx_norm) > 0.20:
-                turn_px = max(-2200, min(2200, int(round(dx_norm * min(8000.0, px_per_norm)))))
+                turn_px = max(-1800, min(1800, int(round(dx_norm * min(5200.0, px_per_norm)))))
                 log.info("希尔伯特旅馆：交互目标「%s」偏斜 %.2f，先转向 %dpx 对准", beacon.label, dx_norm, turn_px)
-                turn_camera_px(ctx, turn_px, cooldown_s=0.10 if not ctx.dry_run else 0.0)
+                turn_camera_px(ctx, turn_px, cooldown_s=0.07 if not ctx.dry_run else 0.0)
                 self.prev_thumb = None
                 return
 
+            run_s = 0.85 if not ctx.dry_run else 0.42
             if abs(dx_norm) > 0.07:
                 side = "D" if dx_norm > 0 else "A"
-                log.info("希尔伯特旅馆：交互目标「%s」略偏（dx=%.2f），短步斜跑 W+%s 逼近并监测 [F]", beacon.label, dx_norm, side)
-                hit = move_watching_interact(ctx, ("W", side), 0.42, _PRE_INTERACT_PROMPTS, layout)
+                log.info("希尔伯特旅馆：交互目标「%s」略偏（dx=%.2f），斜跑 W+%s 逼近并高频监测 [F]", beacon.label, dx_norm, side)
+                hit = move_watching_interact(ctx, ("W", side), run_s, _PRE_INTERACT_PROMPTS, layout, poll_s=0.08)
             else:
-                log.info("希尔伯特旅馆：交互目标「%s」已对准，短步前进并监测 [F]", beacon.label)
-                hit = move_watching_interact(ctx, ("W",), 0.42, _PRE_INTERACT_PROMPTS, layout)
+                log.info("希尔伯特旅馆：交互目标「%s」已对准，快跑前进并高频监测 [F]", beacon.label)
+                hit = move_watching_interact(ctx, ("W",), run_s, _PRE_INTERACT_PROMPTS, layout, poll_s=0.08)
             if hit is not None:
                 log.info("希尔伯特旅馆：前进途中命中 [%s]，立即按 F 激活", hit)
                 self.reset_room()
-                ctx.press("F", cooldown_s=0.7 if not ctx.dry_run else 0.0)
+                ctx.press("F", cooldown_s=0.55 if not ctx.dry_run else 0.0)
             return
 
         # 未见目标浮标（门尚未解锁！绝不能一直盲目按 W 往前顶红叉门！）
