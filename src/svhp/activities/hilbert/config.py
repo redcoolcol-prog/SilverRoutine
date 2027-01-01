@@ -46,9 +46,9 @@ DOOR_PRIORITY_TABLE: dict[str, tuple[str, ...]] = {
 }
 
 CARD_STRATEGY_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("smart_damage", "输出优先（主控适配 + 伤害/暴击/攻击/易伤/破盾 + 高稀有度）"),
-    ("smart", "均衡智能（默认，主控适配 + 综合输出/生存权重 + 高稀有度）"),
-    ("smart_survival", "稳健生存（主控适配 + 护盾/生命/回复/减伤/化解 + 高稀有度）"),
+    ("smart_damage", "输出优先（金 > 紫 > 蓝，同品质优先输出）"),
+    ("smart", "均衡智能（金 > 紫 > 蓝，同品质兼顾输出和生存）"),
+    ("smart_survival", "稳健生存（金 > 紫 > 蓝，同品质优先生存）"),
     ("first", "极速固定选第 1 张"),
 )
 

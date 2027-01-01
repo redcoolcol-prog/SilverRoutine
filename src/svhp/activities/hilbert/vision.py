@@ -209,6 +209,7 @@ class HilbertLayout:
     roi_combat_obj: NormBox = (0.01, 0.21, 0.20, 0.31)           # 战斗左侧目标：击败所有敌人: x/y / 限时击败更多的敌人 / 击败xxx
     roi_combat_hints: NormBox = (0.89, 0.43, 1.00, 0.63)         # 战斗右侧：简化模式 / 锁定 / 化解 / 闪避 Shift
     roi_combat_top: NormBox = (0.40, 0.01, 0.60, 0.19)           # 战斗顶部：倒计时 / 累计击败 / Boss 名称
+    roi_combat_start: NormBox = (0.32, 0.19, 0.68, 0.43)         # 自动开战时中央短暂显示「战斗开始」
     roi_explore_br: NormBox = (0.89, 0.84, 0.99, 0.99)           # 脱战探索右下键位：跳跃 / 冲刺 / 缓行
 
     # ---------- 选卡三选一 & 催化剂重塑 ----------
@@ -225,17 +226,18 @@ class HilbertLayout:
     event_advance_pos: tuple[int, int] = (960, 860)              # 推进对话安全点击点
 
     # ---------- 补给商店 ----------
-    roi_shop_list: NormBox = (0.01, 0.10, 0.32, 0.92)            # 左侧商品列表（催化剂 / 礼宾卡 / 纪念品）
+    roi_shop_list: NormBox = (0.01, 0.10, 0.67, 0.93)            # 左侧商品列表，覆盖全部七列，避开右侧详情
     roi_shop_detail: NormBox = (0.71, 0.11, 0.98, 0.72)          # 右侧详情标题与效果说明区
     roi_shop_detail_price: NormBox = (0.78, 0.81, 0.92, 0.87)    # 右侧详情下方价格或「已售罄」
     roi_shop_buy_btn: NormBox = (0.76, 0.88, 0.96, 0.96)         # 右下「购买」按钮（实测 1663, 988）
-    # 左侧 3 行商品格子（行 0: 催化剂 3 列，行 1: 礼宾卡 3 列，行 2: 纪念品 3 列）
+    # 首屏可见的完整商品格。礼宾卡多于七张时会占用第三行。
     shop_row_ys: tuple[int, int, int] = (270, 540, 815)
-    shop_col_xs: tuple[int, int, int] = (122, 296, 470)
+    shop_col_xs: tuple[int, ...] = (122, 296, 470, 644, 818, 992, 1166)
 
     # ---------- 寻门、房间信标与住宿激励 ----------
     # 上沿扩至 y=0.02 以覆盖贴门卡边时门牌升至极顶部（实测 y≈0.037..0.079），左右避开左上 HUD 与右上 [B]
     roi_world_markers: NormBox = (0.18, 0.02, 0.88, 0.58)        # 视野中景与近距门牌/沙漏/事件/住宿激励/退房离店浮标区
+    roi_shop_beacon: NormBox = (0.00, 0.01, 0.97, 0.56)         # 进补给房时商人可能与左上角的楼层、任务文字重叠
     roi_gold_door_scan: NormBox = (0.12, 0.22, 0.88, 0.66)       # 远距纯视觉金光门洞检测区
     roi_incentive_buttons: NormBox = (0.22, 0.64, 0.78, 0.76)    # 住宿激励底部：放弃 / 单倍领取 / 双倍领取
 
@@ -308,7 +310,7 @@ def _safe_crop(image: np.ndarray, rect: PixelRect) -> np.ndarray:
 def _normalize_door_kind(text: str) -> str | None:
     """将 OCR 门牌文本归一化为标准房型名称，过滤掉「钩索」等干扰词。"""
     clean = str(text or "").strip().replace(" ", "")
-    if not clean or "钩索" in clean or "交互" in clean or "房间" in clean:
+    if not clean or any(word in clean for word in ("钩索", "交互", "房间", "开启")):
         return None
     for std_name, aliases in _DOOR_LABEL_ALIASES:
         for alias in aliases:
@@ -335,17 +337,7 @@ def parse_room_progress(
     layout: HilbertLayout = DEFAULT_LAYOUT,
 ) -> tuple[int, int] | None:
     """解析局内左上角 `进度 x/12`，返回 `(current, total)`。"""
-    lines = ocr.read(image, roi=layout.roi_run_hud)
-    for ln in lines:
-        if ln.confidence < 0.65:
-            continue
-        m = _PROGRESS_RE.search(ln.text.replace(" ", ""))
-        if not m:
-            continue
-        cur, tot = int(m.group(1)), int(m.group(2))
-        if 0 <= cur <= tot and 1 <= tot <= 30:
-            return cur, tot
-    return None
+    return _parse_room_progress_from_lines(ocr.read(image, roi=layout.roi_run_hud))
 
 
 def parse_run_currency(
@@ -427,6 +419,9 @@ _INTERACT_PROMPT_TARGETS: tuple[str, ...] = (
     "购买",
     "希尔伯特旅馆",
     "住宿激励",
+    "领取奖励",
+    "开启宝箱",
+    "领取",
 )
 
 
@@ -555,6 +550,11 @@ def find_interact_prompt(
     return None
 
 
+def has_door_task(lines, *, min_confidence: float = 0.65) -> bool:
+    """仅匹配左上任务文字。缩放后「一」常被识别为间隔号，或把整句拆成两行。"""
+    return find_text(lines, ("选择一扇门", "扇门进入下"), min_confidence=min_confidence) is not None
+
+
 def is_still_door_select(
     image: np.ndarray,
     ocr: OcrEngine,
@@ -568,7 +568,7 @@ def is_still_door_select(
         hud = ocr.read(image, roi=layout.roi_run_hud, use_cache=False, scale=0.75)
     else:
         hud = ocr.read(image, roi=layout.roi_run_hud)
-    return find_text(hud, ["选择一扇门进入下一房间", "选择一扇门"], min_confidence=0.65) is not None
+    return has_door_task(hud)
 
 
 def is_still_pre_interact(
@@ -630,6 +630,19 @@ def find_world_beacon(
     else:
         lines = ocr.read(image, roi=layout.roi_world_markers)
     return find_text(lines, list(targets), min_confidence=min_confidence)
+
+
+def find_supply_merchant(
+    image: np.ndarray, ocr: OcrEngine, *, layout: HilbertLayout = DEFAULT_LAYOUT,
+) -> MatchResult | None:
+    """仅在补给房内定位商人。边缘被任务栏盖住的残字只用于转向，购买另看 [F] 提示。"""
+    lines = ocr.read(image, roi=layout.roi_shop_beacon, use_cache=False)
+    merchant = find_text(lines, "补给商店", min_confidence=0.65)
+    if merchant is not None:
+        return merchant
+    width = image.shape[1]
+    edge = [ln for ln in lines if ln.center[0] < width * 0.20 or ln.center[0] > width * 0.88]
+    return find_text(edge, "商店", min_confidence=0.78)
 
 
 def _adaptive_gold_thresholds(hsv: np.ndarray) -> dict[str, int]:
@@ -738,12 +751,14 @@ def find_blue_checkout_portal(
     if h < 120 or w < 160:
         return None
     s = h / 1080.0
-    x0, y0, x1, y1 = int(round(w * 0.18)), int(round(h * 0.24)), int(round(w * 0.88)), int(round(h * 0.64))
+    x0, y0, x1, y1 = int(w * 0.025), int(h * 0.24), int(w * 0.975), int(h * 0.64)
     crop = image[y0:y1, x0:x1]
     if crop.size == 0:
         return None
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    mask = ((hsv[:, :, 0] >= 100) & (hsv[:, :, 0] <= 140) & (hsv[:, :, 1] >= 75) & (hsv[:, :, 2] >= 160)).astype(np.uint8) * 255
+    # 大厅边缘实测远门的饱和度、亮度中位数约 66、149。保留低亮蓝紫色，
+    # 再用连通区域的覆盖率排除角色发丝、零散反光及横向的激励宝箱。
+    mask = cv2.inRange(hsv, (100, 38, 128), (140, 255, 255))
     k = max(3, int(round(7 * s)))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
     num, _, stats, _ = cv2.connectedComponentsWithStats(mask)
@@ -753,7 +768,13 @@ def find_blue_checkout_portal(
         bx, by, bw, bh, area = stats[i]
         if area < min_area or bw <= 0:
             continue
-        if not (1.15 * bw <= bh <= 4.5 * bw):
+        if not (1.15 * bw <= bh <= 4.5 * bw) or area < 0.45 * bw * bh:
+            continue
+        if x0 + bx + bw // 2 < 0.20 * w and y0 + by + bh // 2 < 0.35 * h:
+            continue
+        # 蓝发也会形成纵向色块，门内应有一部分亮纹，不能只靠闭运算拼出的轮廓。
+        patch = hsv[by:by + bh, bx:bx + bw]
+        if cv2.countNonZero(cv2.inRange(patch, (100, 25, 160), (140, 255, 255))) < 0.08 * bw * bh:
             continue
         if best is None or area > best[0]:
             best = (int(area), int(x0 + bx + bw // 2), int(y0 + by + bh // 2))
@@ -994,32 +1015,9 @@ def detect_near_golden_portal(
     return best_mid
 
 
-def _score_card_ocr_keywords(
-    image: np.ndarray,
-    ocr: OcrEngine,
-    *,
-    strategy: str,
-    layout: HilbertLayout = DEFAULT_LAYOUT,
-) -> list[float]:
-    """读取三选一卡片文本区，按流派策略计算每张卡的关键词加权分。"""
-    n_cards = len(layout.card_centers_x)
-    scores = [0.0] * n_cards
-    lines = ocr.read(image, roi=layout.roi_card_texts)
-    if not lines:
-        return scores
-
-    texts: list[list[str]] = [[] for _ in range(n_cards)]
-    for ln in lines:
-        if ln.confidence < 0.60:
-            continue
-        txt = ln.text.strip()
-        if not txt:
-            continue
-        cx_box = ln.center[0]
-        best_i = min(range(n_cards), key=lambda i: abs(layout.card_centers_x[i] - cx_box))
-        if abs(layout.card_centers_x[best_i] - cx_box) <= 220:
-            texts[best_i].append(txt)
-
+def _score_card_ocr_keywords(texts: list[str], *, strategy: str) -> list[float]:
+    """复用当前帧每张卡的文字，按流派策略计算关键词分。"""
+    scores = [0.0] * len(texts)
     if strategy == "smart_damage":
         w_dmg, w_surv, w_core, cap = 0.85, 0.10, 0.45, 3.6
     elif strategy == "smart_survival":
@@ -1028,10 +1026,9 @@ def _score_card_ocr_keywords(
         # "smart" 均衡智能：兼顾输出与生存综合权重
         w_dmg, w_surv, w_core, cap = 0.42, 0.38, 0.40, 2.6
 
-    for idx, chunks in enumerate(texts):
-        if not chunks:
+    for idx, blob in enumerate(texts):
+        if not blob:
             continue
-        blob = " ".join(chunks)
         dmg_hits = sum(1 for kw in _CARD_DAMAGE_KEYWORDS if kw in blob)
         surv_hits = sum(1 for kw in _CARD_SURVIVAL_KEYWORDS if kw in blob)
         core_hits = sum(1 for kw in _CARD_CORE_KEYWORDS if kw in blob)
@@ -1168,6 +1165,7 @@ def choose_best_card_index(
     *,
     strategy: str = "smart",
     ocr: OcrEngine | None = None,
+    offer_texts: list[str] | None = None,
     layout: HilbertLayout = DEFAULT_LAYOUT,
     build_profile: object | None = None,
     room_progress: tuple[int, int] | None = None,
@@ -1175,23 +1173,25 @@ def choose_best_card_index(
 ) -> int:
     """三选一智能选卡（返回 0/1/2）：
     - ``strategy == "first"`` 时固定选第 1 张（0）；
-    - **全局品质硬优先**：金色 (30+) > 紫色 (20+) > 蓝色 (10+) > 未知 (0+)，适用于催化剂 / 礼宾卡 / 纪念品；
+    - 催化剂、礼宾卡、纪念品先按 金 > 紫 > 蓝 > 未知 筛选最高品质；
     - 同品质内再按「催化剂主控适配图标栏」与角色构筑模板/流派关键词分（输出优先/均衡/稳健生存）择优。
     """
     if strategy == "first" or image is None or image.size == 0 or image.ndim < 3:
         return 0
 
     n_cards = len(layout.card_centers_x)
-    rarity_scores = [0.0] * n_cards
+    tiers = [_detect_card_rarity_tier(image, cx)[0] for cx in layout.card_centers_x]
+    highest = max(tiers)
+    candidates = [i for i, tier in enumerate(tiers) if tier == highest]
+    if len(candidates) == 1:
+        return candidates[0]
     fit_scores = [0.0] * n_cards
 
-    for idx, cx in enumerate(layout.card_centers_x):
-        tier, _label, conf = _detect_card_rarity_tier(image, cx)
-        rarity_scores[idx] = float(tier) * 10.0 + conf
-
     if "催化剂" in card_kind:
-        for idx, cx in enumerate(layout.card_centers_x):
-            bar = _safe_crop(image, (cx - 130, 690, cx + 130, 760))
+        sx, sy = image.shape[1] / 1920, image.shape[0] / 1080
+        for idx in candidates:
+            cx = layout.card_centers_x[idx]
+            bar = _safe_crop(image, (round((cx - 130) * sx), round(690 * sy), round((cx + 130) * sx), round(760 * sy)))
             if bar.size == 0:
                 continue
             hsv = cv2.cvtColor(bar, cv2.COLOR_BGR2HSV)
@@ -1209,13 +1209,15 @@ def choose_best_card_index(
             if raw_bar >= 0.18:
                 fit_scores[idx] = 2.2 + raw_bar
 
-    ocr_scores = _score_card_ocr_keywords(image, ocr, strategy=strategy, layout=layout) if ocr is not None else [0.0] * n_cards
-    if ocr is not None and build_profile is not None:
+    if offer_texts is None:
+        offer_texts = read_card_offer_texts(image, ocr, layout=layout)
+    ocr_scores = _score_card_ocr_keywords(offer_texts, strategy=strategy)
+    if build_profile is not None:
         from .profiles import resolve_build_profile, score_text_for_profile
 
         prof = resolve_build_profile(build_profile)
-        card_texts = read_card_offer_texts(image, ocr, layout=layout)
-        for idx, blob in enumerate(card_texts):
+        for idx in candidates:
+            blob = offer_texts[idx]
             if not blob:
                 continue
             p_score, _ = score_text_for_profile(
@@ -1225,17 +1227,10 @@ def choose_best_card_index(
                 room_progress=room_progress,
                 stat_state=stat_state,  # type: ignore[arg-type]
             )
-            # 限幅在 [-4.0, +4.5] 内，精细区分同品质卡片并回避陷阱，同时保持 金>紫>蓝 优先级
+            # 构筑偏好和主控适配只用于同品质比较。
             ocr_scores[idx] = max(-4.0, min(4.5, ocr_scores[idx] * 0.35 + p_score * 0.45))
 
-    totals = [rarity_scores[i] + fit_scores[i] + ocr_scores[i] for i in range(n_cards)]
-    best_idx = 0
-    best_total = totals[0]
-    for idx in range(1, n_cards):
-        if totals[idx] > best_total + 1e-6:
-            best_total = totals[idx]
-            best_idx = idx
-    return best_idx if best_total > 0.0 else 0
+    return max(candidates, key=lambda i: fit_scores[i] + ocr_scores[i])
 
 
 def choose_best_recommend_row(
@@ -1334,35 +1329,18 @@ def _has_red_dot(image: np.ndarray, rect: PixelRect) -> bool:
     patch = _safe_crop(image, rect)
     if patch.size == 0:
         return False
-    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-    mask_hsv = (
-        ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 168))
-        & (hsv[:, :, 1] >= 130)
-        & (hsv[:, :, 2] >= 160)
-    )
-    if int(np.count_nonzero(mask_hsv)) >= 45:
-        return True
-
-    # HDR 洗白/降饱和兜底：相对通道红度 R - max(G, B) 显著且局部亮度高于邻域背景
-    b = patch[:, :, 0].astype(np.float32)
-    g = patch[:, :, 1].astype(np.float32)
-    r = patch[:, :, 2].astype(np.float32)
-    max_gb = np.maximum(g, b)
-    red_excess = r - max_gb
-    val = hsv[:, :, 2].astype(np.float32)
-    med_red = float(np.median(red_excess))
-    med_val = float(np.median(val))
-    mask_rel = (
-        (red_excess >= 42.0)
-        & (red_excess >= med_red + 26.0)
-        & (r >= 135.0)
-        & (r > max_gb * 1.25)
-        & ((val >= med_val + 10.0) | (r >= 170.0))
-    )
-    rel_px = int(np.count_nonzero(mask_rel))
-    total_px = max(1, int(patch.shape[0] * patch.shape[1]))
-    # 红点是局部圆点，排除整块均匀泛红背景误判
-    return 40 <= rel_px <= int(total_px * 0.45)
+    # 红木柜边和文字阴影也含有不少暖色像素。只接受紧凑的红色连通域，
+    # 不累计散点。降饱和画面用红通道与另两通道的差值保留真实红点。
+    hue, _, value = cv2.split(cv2.cvtColor(patch, cv2.COLOR_BGR2HSV))
+    blue, green, red = cv2.split(patch[:, :, :3].astype(np.int16))
+    mask = ((hue <= 9) | (hue >= 171)) & (value >= 135) & (red - np.maximum(blue, green) >= 42)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    for _, _, width, height, area in stats[1:]:
+        if not (7 <= width <= 26 and 7 <= height <= 26):
+            continue
+        if 0.65 <= width / height <= 1.55 and area >= max(40, 0.48 * width * height):
+            return True
+    return False
 
 
 def _has_green_checkmark(body: np.ndarray) -> bool:
@@ -1719,9 +1697,12 @@ def parse_shop_items(
     lines = ocr.read(image, roi=layout.roi_shop_list)
     categories = ("催化剂", "礼宾卡", "纪念品")
     # 实测 3 行价格 y 约在 384 / 664 / 943，名称在 344 / 622 / 896，已售罄文案在 271 / 551 / 831
-    price_y_bands = ((350, 415), (630, 695), (910, 975))
-    name_y_bands = ((315, 358), (595, 642), (870, 918))
+    price_y_bands = ((350, 415), (630, 695), (895, 975))
+    name_y_bands = ((315, 358), (595, 642), (850, 918))
     sold_y_bands = ((200, 345), (480, 625), (760, 905))
+    # 续行不再显示分类标题。此时「纪念品」标题位于第三行商品下方，价格比常规行高约 34 像素。
+    if any(ln.text.strip() == "纪念品" and ln.center[0] < 180 and ln.center[1] > 900 for ln in lines):
+        categories = ("催化剂", "礼宾卡", "礼宾卡")
 
     items: list[ShopSlotItem] = []
     for row_idx, (cat, py_band, ny_band, sy_band) in enumerate(zip(categories, price_y_bands, name_y_bands, sold_y_bands)):
@@ -1803,8 +1784,11 @@ def is_event_dialog_visible(
 
 def _parse_room_progress_from_lines(lines: list[OcrBox]) -> tuple[int, int] | None:
     """从已读取的左上 HUD OCR 行直接解析 `进度 x/12`，避免重复调用 OCR。"""
+    # 战斗目标也会显示 0/12、10/12 等计数，且「击败所有敌人」和数字可能分行。
+    if any("击败" in ln.text for ln in lines) and not any("进度" in ln.text for ln in lines):
+        return None
     for ln in lines:
-        if ln.confidence < 0.65:
+        if ln.confidence < 0.65 or "击败" in ln.text:
             continue
         m = _PROGRESS_RE.search(ln.text.replace(" ", ""))
         if not m:
@@ -1905,7 +1889,7 @@ def _detect_hilbert_page_parallel(
 
     if has_progress:
         prog_hud = _parse_room_progress_from_lines(run_hud)
-        if find_text(run_hud, ["选择一扇门进入下一房间", "选择一扇门"], min_confidence=0.68) is not None:
+        if has_door_task(run_hud, min_confidence=0.68):
             return PageStatus("room_door_select", "局内脱战：等待选择下一扇门", ("选择一扇门",))
         if find_text(run_hud, ["与目标交互后开启战斗", "与目标交互后进行随机事件", "与目标交互"], min_confidence=0.65) is not None:
             return PageStatus("room_pre_interact", "局内等待与目标交互开启战斗或事件", ("与目标交互",))
@@ -2044,7 +2028,7 @@ def detect_hilbert_page(
     has_progress = find_text(run_hud, ["进度"], min_confidence=0.68) is not None
     if has_progress:
         prog_hud = _parse_room_progress_from_lines(run_hud)
-        if find_text(run_hud, ["选择一扇门进入下一房间", "选择一扇门"], min_confidence=0.68) is not None:
+        if has_door_task(run_hud, min_confidence=0.68):
             return PageStatus("room_door_select", "局内脱战：等待选择下一扇门", ("选择一扇门",))
         if find_text(run_hud, ["与目标交互后开启战斗", "与目标交互后进行随机事件", "与目标交互"], min_confidence=0.65) is not None:
             return PageStatus("room_pre_interact", "局内等待与目标交互开启战斗或事件", ("与目标交互",))
