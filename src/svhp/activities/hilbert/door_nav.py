@@ -27,6 +27,7 @@ from .vision import (
     detect_near_golden_portal,
     find_interact_prompt,
     find_interact_prompt_options,
+    find_quick_interact_options,
     find_world_beacon,
     has_door_task,
     parse_room_progress,
@@ -40,11 +41,28 @@ CHAR_X_NORM = 0.365
 
 # 极限兜底超时（秒）：仅当门不在眼前且长时间完全无法脱困时才考虑最后兜底脱离卡死
 _EXTREME_STUCK_TIMEOUT_S = 75.0
+_SCAN_BUDGET_S = 5.0  # 单个站位连续看不到门牌的时间上限，下一次观测仍优先处理门牌。
+# 各步相对起始俯仰的试探位移。在最大偏移处多看两个方向，覆盖转身后的大厅，再分两步回正。
+_SCAN_PITCH_OFFSETS = (0, 1440, 2880, 2880, 2880, 1440, 0, 0, 0)
 
 # 航位推算粗估常量（左越肩视角水平视野约 90°，直行移速约 4.2m/s，横/后移约 3.4m/s）
 _FOV_H_DEG = 90.0
 _WALK_SPEED_FWD = 4.2
 _WALK_SPEED_SIDE = 3.4
+
+
+_SUPPLY_PROMPTS = ("购买", "恢复生命值")
+_PRE_INTERACT_PROMPTS = ("开启战斗", "开启事件")
+_INTERACT_F_INTERVAL_S = 0.09
+
+
+def supply_target(options: list[InteractPromptOption], *, buy: bool, heal: bool) -> str | None:
+    """同时出现时优先购买，禁用或已经处理的选项不再触发。"""
+    if buy and any(o.label == "购买" for o in options):
+        return "购买"
+    if heal and any(o.label == "恢复生命值" for o in options):
+        return "恢复生命值"
+    return None
 
 
 def select_and_press_interact(
@@ -54,6 +72,7 @@ def select_and_press_interact(
     *,
     initial_options: list[InteractPromptOption] | None = None,
     max_scrolls: int = 3,
+    wait_after: bool = True,
 ) -> bool:
     """复用命中帧，目标已选中就立即按 F，多行时先滚轮选中目标。"""
     if ctx.dry_run:
@@ -63,6 +82,7 @@ def select_and_press_interact(
         return True
 
     opts = initial_options
+    supply = target in _SUPPLY_PROMPTS
     for step in range(max_scrolls + 2):
         ctx.check_stop()
         if opts is None:
@@ -71,27 +91,112 @@ def select_and_press_interact(
             except BlackFrameError:
                 ctx.sleep(0.08)
                 continue
-            opts = find_interact_prompt_options(f.image, ctx.ocr, layout=layout)
+            read_options = find_quick_interact_options if supply else find_interact_prompt_options
+            opts = read_options(f.image, ctx.ocr, layout=layout)
         hit = next((o for o in opts if o.label == target), None)
         if hit is None:
             return False
         if hit.selected or len(opts) == 1:
             log.info("希尔伯特旅馆：交互项「%s」已选中（选项数=%d），按 F 确认", target, len(opts))
-            ctx.press("F", hold_s=0.08, cooldown_s=0.0)
-            ctx.sleep(0.60)
+            ctx.press("F", hold_s=0.05 if supply or not wait_after else 0.08, cooldown_s=0.0)
+            if not supply and wait_after:
+                ctx.sleep(0.60)
             return True
         if step >= max_scrolls + 1:
             log.warning("希尔伯特旅馆：多次滚轮后仍未确认「%s」高亮选中，重新观察", target)
             return False
-        clicks = -1 if step < max_scrolls else 1
+        selected = next((o for o in opts if o.selected), None)
+        if selected is not None:
+            clicks = 1 if hit.center[1] < selected.center[1] else -1
+        else:
+            clicks = -1 if step < max_scrolls else 1
         log.info("希尔伯特旅馆：交互列表存在多选项，滚轮切换至「%s」（clicks=%d）", target, clicks)
+        ctx._guard_live_input(need_foreground=True)
         if hasattr(ctx.input, "scroll_wheel"):
             ctx.input.scroll_wheel(clicks)
         else:
             ctx.input.scroll(0, 0, clicks)
-        ctx.sleep(0.12)
+        ctx.sleep(0.075 if supply else 0.12)
         opts = None
     return False
+
+
+def _press_supply(
+    ctx: BotContext, layout: HilbertLayout, options: list[InteractPromptOption], target: str | None,
+) -> str:
+    if target and select_and_press_interact(ctx, target, layout, initial_options=options):
+        return "shop_opened" if target == "购买" else "healed"
+    return "continued"
+
+
+def _move_pressing_interact(
+    ctx: BotContext, key: str, duration_s: float, prompts: tuple[str, ...], layout: HilbertLayout,
+    *, lock: LabelLock | None = None,
+) -> str | None:
+    """已锁定可交互目标。起步即连按 F，只有识别到对应提示才返回命中。"""
+    if ctx.dry_run:
+        hold_keys(ctx, (key,), duration_s, cooldown_s=0.0)
+        return None
+    ctx._guard_live_input(need_foreground=True)
+    supply = prompts[0] in _SUPPLY_PROMPTS
+    pre_interact = prompts[0] in _PRE_INTERACT_PROMPTS
+    log.info("希尔伯特旅馆：靠近「%s」，按住 %s 连按 F", prompts[0], key)
+    start = ctx._clock()
+    end = start + duration_s
+    track_until = start + (2.4 if pre_interact else 1.15)
+    missed_task = False
+    ctx.input.key_down(key)
+    try:
+        while True:
+            ctx._guard_live_input(need_foreground=True)
+            next_press = ctx._clock() + _INTERACT_F_INTERVAL_S
+            # 第一下在首次抓帧之前。后续将截图和小区域 OCR 放在两次按键的间隙。
+            ctx.input.press("F", hold_s=0.035)
+            try:
+                frame = ctx.grab()
+                opts = find_quick_interact_options(frame.image, ctx.ocr, layout=layout)
+                if (
+                    "购买" in prompts and len(opts) == 1 and opts[0].label == "恢复生命值"
+                    and opts[0].center[1] < frame.image.shape[0] * 0.505
+                ):
+                    # 只有上排时，下排购买可能还在淡入。
+                    frame = ctx.grab()
+                    opts = find_quick_interact_options(frame.image, ctx.ocr, layout=layout)
+            except BlackFrameError:
+                return None
+            if opts:
+                labels = {o.label for o in opts}
+                target = next((p for p in prompts if p in labels), None)
+                if target and select_and_press_interact(ctx, target, layout, initial_options=opts, wait_after=False):
+                    return target
+                return None
+            # 预按成功时可能根本拍不到 F 提示。换页后不再发按键。
+            if supply:
+                title = ctx.ocr.read(frame.image, roi=layout.roi_shop_title, use_cache=False)
+                if find_text(title, "商店", exact=True) is not None:
+                    return None
+            else:
+                task = ctx.ocr.read(frame.image, roi=layout.roi_door_task, use_cache=False)
+                still_here = find_text(task, "与目标交互" if pre_interact else ("交互后结算", "选择一扇门", "扇门进入下"))
+                if not still_here and (task or missed_task):
+                    return None
+                missed_task = not still_here
+            now = ctx._clock()
+            # 同一浮标仍在前方时续走，省去停步后重新识别的时间。目标出画或偏离时不再续走。
+            if key == "W" and lock is not None and now < track_until:
+                marker = lock.locate(frame.image)
+                if marker is not None:
+                    x, y = marker.center
+                    if 0.31 < x / frame.image.shape[1] < 0.54 and y > 0.14 * frame.image.shape[0]:
+                        end = min(track_until, max(end, now + 0.18))
+            if now >= end:
+                return None
+            if next_press > now:
+                ctx.sleep(min(end, next_press) - now)
+            if ctx._clock() >= end:
+                return None
+    finally:
+        ctx.input.key_up(key)
 
 
 def _read_door_status(
@@ -277,14 +382,18 @@ def scene_motion_diff(prev_thumb: np.ndarray | None, cur_thumb: np.ndarray | Non
     return float(np.mean(np.abs(cur_thumb.astype(np.float32) - prev_thumb.astype(np.float32))))
 
 
-def turn_camera_px(ctx: BotContext, total_px: int, *, chunk_max: int = 480, cooldown_s: float = 0.06) -> None:
-    """分段发送相对鼠标位移，大幅环视与小幅校正使用不同步幅。"""
-    rem = int(total_px)
-    if rem == 0:
+def turn_camera_px(
+    ctx: BotContext, total_px: int, *, chunk_max: int = 480, cooldown_s: float = 0.06,
+    sweep_dy: int | None = None,
+) -> None:
+    """环视时同步调整俯仰，沿同一直线连续分段移动。对准与冲刺保留原有的精调节奏。"""
+    total_y = sweep_dy or 0
+    extent = max(abs(total_px), abs(total_y))
+    if not extent:
         return
     step_limit = max(120, abs(int(chunk_max)))
-    sign = 1 if rem > 0 else -1
-    left = abs(rem)
+    left = extent
+    sent_x = sent_y = 0
     raw_move = getattr(ctx.input, "move_rel", None)
     use_paced = False
     if raw_move is not None and not ctx.dry_run:
@@ -297,18 +406,22 @@ def turn_camera_px(ctx: BotContext, total_px: int, *, chunk_max: int = 480, cool
     while left > 0:
         chunk = min(step_limit, left)
         left -= chunk
-        cd = cooldown_s if left == 0 else 0.015
+        x = round(total_px * (extent - left) / extent)
+        y = round(total_y * (extent - left) / extent)
+        dx, dy = x - sent_x, y - sent_y
+        sent_x, sent_y = x, y
+        cd = cooldown_s if left == 0 else (0.0 if sweep_dy is not None else 0.015)
         if use_paced:
             ctx._guard_live_input(need_foreground=True)
             # 大范围环视可加大步幅，近门精调保留小步以控制惯性。
-            stride = 96 if abs(rem) >= 1200 else 40
+            stride = 96 if sweep_dy is not None or extent >= 1200 else 40
             steps = max(2, min(16, (chunk + stride - 1) // stride)) if chunk >= 40 else 1
-            log.info("[实机] 视角移动 rel=(%d, 0) steps=%d", sign * chunk, steps)
-            raw_move(sign * chunk, 0, steps=steps)
+            log.info("[实机] 视角移动 rel=(%d, %d) steps=%d", dx, dy, steps)
+            raw_move(dx, dy, steps=steps)
             if cd > 0:
                 ctx.sleep(cd)
         else:
-            ctx.move_rel(sign * chunk, 0, cooldown_s=cd)
+            ctx.move_rel(dx, dy, cooldown_s=cd)
 
 
 def hold_keys(
@@ -398,6 +511,8 @@ class DoorNavigator:
     prev_nav_thumb: np.ndarray | None = None
     stuck_streak: int = 0
     scan_step: int = 0
+    scan_started_at: float | None = None
+    probe_offset: int = 0
     reposition_step: int = 0
     prev_align_dx: float | None = None
     prev_align_turn: int = 0
@@ -418,6 +533,7 @@ class DoorNavigator:
     pitch_deg: float | None = None
     pitch_tries: int = 0
     room_progress: tuple[int, int] | None = None
+    merchant_lock: LabelLock | None = None
 
     def mark_post_reward_survey(self) -> None:
         """奖励领取等待结束后标记：进入选门态先原地观察/定位门位再开始移动。"""
@@ -426,6 +542,7 @@ class DoorNavigator:
     def reset_room(self, *, reset_unstuck_quota: bool = True) -> None:
         """进入新房间或脱离卡死归位后重置本房临时寻门状态（保留已校准的鼠标灵敏度）。"""
         self.memory.reset()
+        self.merchant_lock = None
         self.camera_wide = False
         self.pitch_deg = None
         self.pitch_tries = 0
@@ -434,6 +551,8 @@ class DoorNavigator:
         self.prev_nav_thumb = None
         self.stuck_streak = 0
         self.scan_step = 0
+        self.scan_started_at = None
+        self.probe_offset = 0
         self.reposition_step = 0
         self.prev_align_dx = None
         self.prev_align_turn = 0
@@ -452,10 +571,12 @@ class DoorNavigator:
         self.room_entered_at = None
         self.deprioritized_doors.clear()
 
-    def _turn(self, ctx: BotContext, total_px: int, *, cooldown_s: float | None = None) -> None:
+    def _turn(
+        self, ctx: BotContext, total_px: int, *, cooldown_s: float | None = None, sweep_dy: int | None = None,
+    ) -> None:
         """旋转视角并同步记入局部航向记忆（纯转视角不是走路，清空卡墙帧差缓存防低灵敏度误判撞墙）。"""
         cd = (0.04 if is_high_performance_mode() else 0.10) if cooldown_s is None else cooldown_s
-        turn_camera_px(ctx, total_px, cooldown_s=(cd if not ctx.dry_run else 0.0))
+        turn_camera_px(ctx, total_px, cooldown_s=(cd if not ctx.dry_run else 0.0), sweep_dy=sweep_dy)
         self.memory.on_turn(total_px, self.px_per_norm)
         self.prev_nav_thumb = None
 
@@ -482,21 +603,22 @@ class DoorNavigator:
         self.camera_wide = True
         return ctx.grab()
 
-    def _level_view(self, ctx: BotContext, image: np.ndarray, *, has_marker: bool) -> bool:
-        """转后重新观测。没有竖线时先试抬头，仍无参照再向下找，兼顾镜头朝天和朝地。"""
+    def _level_view(self, ctx: BotContext, image: np.ndarray, *, has_marker: bool, sweeping: bool = False) -> bool:
+        """优先使用实测俯角。寻门时把无参照的试探交给环视，避免贴墙时反复原地抬头低头。"""
         if not self.camera_wide:
             return False
         if self.pitch_deg is not None and -4 <= self.pitch_deg <= 10:
             return False
         self.pitch_deg = estimate_pitch(image)
-        if self.pitch_tries >= 6:
-            return False
+        if self.pitch_deg is not None:
+            self.probe_offset = 0
         if self.pitch_deg is None:
-            if has_marker:
+            if has_marker or sweeping or (self.pitch_tries and not self.probe_offset):
                 return False
-            # 连续抬头两次仍看不到墙或门牌时，镜头可能已经到达仰角上限。
-            dy = -1600 if self.pitch_tries < 2 else 1600
-        elif -4 <= self.pitch_deg <= 10:
+            # 退房走独立流程，没有水平快扫。一次抬头试探无果就回到原高度。
+            dy = -self.probe_offset if self.probe_offset else -1600
+            self.probe_offset += dy
+        elif -4 <= self.pitch_deg <= 10 or self.pitch_tries >= 3:
             return False
         else:
             dy = int(np.clip((4.0 - self.pitch_deg) * 78, -1920, 1920))
@@ -539,8 +661,9 @@ class DoorNavigator:
         *,
         portal_body: bool = False,
         press_on_hit: bool = False,
+        prepress: bool = True,
     ) -> str | None:
-        """大角度先转再看，近距短步。命中交互立即松键，按配置直接按 F 或交回调用方。"""
+        """大角度先转再看，近距短步。已确认且允许交互的目标起步就连按 F。"""
         y, dx = self.aim_at(center, frame.image)
         merchant = "购买" in prompts
         if portal_body:
@@ -557,7 +680,7 @@ class DoorNavigator:
         # 此时继续向前会擦肩而过，先沿屏幕横向小步靠近。
         near_side = not portal_body and y < (0.245 if merchant else 0.17) and 0.065 < abs(dx) < 0.30
         if not near_side and abs(dx) > (0.035 if y >= 0.22 else 0.05):
-            self._turn(ctx, self._steer_px(dx, running=False), cooldown_s=0.14)
+            self._turn(ctx, self._steer_px(dx, running=False), cooldown_s=0.04 if merchant else 0.14)
             if abs(dx) > 0.08:
                 return None
         if near_side:
@@ -567,7 +690,11 @@ class DoorNavigator:
             key = "W"
             duration = 1.15 if y >= 0.33 else (0.62 if y >= 0.23 else 0.28)
         if merchant:
-            duration = min(duration, 0.15 if y < 0.245 else (0.25 if y < 0.33 else 0.50))
+            duration = min(duration, 0.24 if y < 0.245 else (0.42 if y < 0.33 else 0.75))
+        if press_on_hit and prepress and not portal_body:
+            return _move_pressing_interact(
+                ctx, key, duration, prompts, layout, lock=self.merchant_lock if merchant else None,
+            )
         return move_watching_interact(
             ctx, (key,), duration, prompts, layout, poll_s=0.035, press_on_hit=press_on_hit,
         )
@@ -618,17 +745,24 @@ class DoorNavigator:
         返回：
         - ``"entered"``：已成功穿过传送门进入下一房间；
         - ``"sim_arrived"``：模拟模式下已抵达安全停门线 ``stop_y_norm``，已立即松键停步（绝不进门）；
-        - ``"shop_opened"``：途中触发 `[F] 购买`，已松开 W 并按下 F 打开补给商店；
-        - ``"healed"``：途中触发 `[F] 恢复生命值`，已松开 W 并按下 F 回血；
+        - ``"shop_opened"``：途中触发 `[F] 购买`，已按 F 打开补给商店；
+        - ``"healed"``：途中触发 `[F] 恢复生命值`，已按 F 回血；
         - ``"stuck"``：途中遇木箱/门框连续两拍静止，已立刻松键交给脱困；
         - ``"continued"``：本段冲刺结束（仍留在选门态），交由下一拍继续微调。
         """
         ctx.check_stop()
         ctx._guard_live_input(need_foreground=True)
+        # 房内商人走专用接近逻辑。房外同名出口仍按普通门直穿，模拟停门不触发交互。
+        if watch_shop_interact and target_kind == "补给商店" and stop_y_norm is None:
+            prompts = _SUPPLY_PROMPTS if watch_heal_interact else ("购买",)
+            hit = _move_pressing_interact(ctx, "W", min(max_duration_s, 0.75), prompts, layout)
+            if hit == "购买":
+                return "shop_opened"
+            return "healed" if hit == "恢复生命值" else "continued"
         t0 = ctx._clock()
-        is_shop_target = bool(watch_shop_interact and target_kind == "补给商店")
-        effective_max_s = min(float(max_duration_s), 1.8) if is_shop_target else float(max_duration_s)
-        deadline = t0 + max(0.6 if stop_y_norm is not None else 1.0, effective_max_s)
+        watch_any = bool(watch_shop_interact or watch_heal_interact) and stop_y_norm is None
+        watch_supply = watch_any and target_kind == "补给商店"
+        deadline = t0 + max(0.6 if stop_y_norm is not None else 1.0, float(max_duration_s))
         last_hud_check = last_motion_check = last_frame_time = t0
         last_steer = t0 - 1.0
         last_ocr = t0
@@ -662,8 +796,7 @@ class DoorNavigator:
 
         ctx.input.key_down("W")
         try:
-            # 奔向补给商店或安全模拟停门时匀速步行（不按 Shift 冲刺），避免冲过目标
-            if init_y_norm >= 0.24 and not is_shop_target and stop_y_norm is None:
+            if init_y_norm >= 0.24 and stop_y_norm is None:
                 ctx.input.press("SHIFT", hold_s=0.03)
             while ctx._clock() < deadline:
                 ctx._guard_live_input(need_foreground=True)
@@ -682,43 +815,26 @@ class DoorNavigator:
                 img = f.image
                 now = last_frame_time = ctx._clock()
 
+                # 进补给房时，不让门牌跟踪、房号 OCR 和 HUD 轮询间隔挡住短暂的回血提示。
+                if watch_supply:
+                    opts = find_quick_interact_options(img, ctx.ocr, layout=layout)
+                    target = supply_target(opts, buy=watch_shop_interact, heal=watch_heal_interact)
+                    if target:
+                        return _press_supply(ctx, layout, opts, target)
+
                 pick = lock.locate(img) if lock is not None else None
-                watch_any = bool(watch_shop_interact or watch_heal_interact) and stop_y_norm is None
                 same_room_hud = False
                 hud_interval = 0.22 if pick is None or watch_shop_interact else 0.50
                 if missing_hud:
                     hud_interval = 0.12
-                if is_shop_target or now - last_hud_check >= hud_interval or lost_since is not None:
+                if now - last_hud_check >= hud_interval or lost_since is not None:
                     last_hud_check = now
                     still_door, next_task, progress, prompt_opts = _read_door_status(
-                        img, ctx.ocr, layout, watch_interact=watch_any,
+                        img, ctx.ocr, layout, watch_interact=watch_any and not watch_supply,
                     )
-                    opt_labels = {o.label for o in prompt_opts}
-                    if watch_any and watch_shop_interact and "购买" in opt_labels:
-                        log.info("希尔伯特旅馆：前进途中命中补给商店 [购买]（当前可见选项=%s），立即停步滚轮选中并按 F 打开商店", [o.label for o in prompt_opts])
-                        release_forward()
-                        if select_and_press_interact(ctx, "购买", layout, initial_options=prompt_opts):
-                            return "shop_opened"
-                        return "continued"
-                    if watch_any and watch_heal_interact and "恢复生命值" in opt_labels and "购买" not in opt_labels:
-                        release_forward()
-                        # 主目标「购买」有时晚一帧出现在回血下方，命中主目标就马上交互。
-                        if watch_shop_interact:
-                            try:
-                                f_chk = ctx.grab()
-                            except BlackFrameError:
-                                f_chk = None
-                            if f_chk is not None:
-                                opts_chk = find_interact_prompt_options(f_chk.image, ctx.ocr, layout=layout)
-                                if any(o.label == "购买" for o in opts_chk):
-                                    if select_and_press_interact(ctx, "购买", layout, initial_options=opts_chk):
-                                        return "shop_opened"
-                                    return "continued"
-                                prompt_opts = opts_chk
-                        log.info("希尔伯特旅馆：前进途中命中 [恢复生命值]，立即停步按 F 免费回血")
-                        if select_and_press_interact(ctx, "恢复生命值", layout, initial_options=prompt_opts):
-                            return "healed"
-                        return "continued"
+                    target = supply_target(prompt_opts, buy=watch_shop_interact, heal=watch_heal_interact)
+                    if target:
+                        return _press_supply(ctx, layout, prompt_opts, target)
                     if (
                         not still_door and not next_task and progress is None and pick is None
                         and self.approached_door_recently and stop_y_norm is None
@@ -775,7 +891,7 @@ class DoorNavigator:
                     # 已足以判定撞到门扇，不必再向前顶两次。过场、购物、演练均不走此分支。
                     if (
                         pick is None and lost_since is not None and last_y <= 0.18
-                        and self.approached_door_recently and not is_shop_target and stop_y_norm is None
+                        and self.approached_door_recently and stop_y_norm is None
                         and same_room_hud
                         and motion_interval >= 0.32 and motion is not None and motion < 3.4
                     ):
@@ -784,15 +900,6 @@ class DoorNavigator:
                         return "stuck"
                     stuck_ticks = stuck_ticks + 1 if motion is not None and motion < 2.0 else 0
                     if stuck_ticks >= 2:
-                        # 奔向补给商店途中撞到圆桌/柜台时，先就地复核多行 [F] 列表并滚轮打开商店（绝不直接放弃去撞出口门！）
-                        if stop_y_norm is None and watch_shop_interact and target_kind == "补给商店":
-                            prompt_opts_now = find_interact_prompt_options(img, ctx.ocr, layout=layout)
-                            opt_labels_now = {o.label for o in prompt_opts_now}
-                            if "购买" in opt_labels_now:
-                                release_forward()
-                                if select_and_press_interact(ctx, "购买", layout, initial_options=prompt_opts_now):
-                                    return "shop_opened"
-                                return "continued"
                         log.info("希尔伯特旅馆：冲刺途中检测到前方受阻（motion=%.2f），立刻松键绕障", motion)
                         self.prev_nav_thumb = None
                         self.last_door_dx = last_dx
@@ -851,14 +958,7 @@ class DoorNavigator:
                         if (now - lost_since) >= 0.08:
                             log.info("希尔伯特旅馆：[模拟停门] 途中暂失门牌视野，安全松键停止")
                             break
-                    # 门牌刚从顶部飞出（临门最后一米）：普通门继续按住 W 冲刺最多 0.75s 直接穿门；
-                    # 补给商店标签升顶后立即短停（0.20s），绝不盲穿站在门前的女仆 NPC！
-                    elif is_shop_target:
-                        grace = 0.20
-                        self.approached_door_recently = True
-                        self.last_target_kind = "补给商店"
-                        if (now - lost_since) >= grace:
-                            break
+                    # 门牌刚从顶部飞出（临门最后一米），继续按住 W 冲刺最多 0.75s 直接穿门。
                     else:
                         grace = 0.75 if last_y <= 0.26 and abs(last_dx) < 0.06 else 0.18
                         if (now - lost_since) >= grace:
@@ -1025,8 +1125,35 @@ class DoorNavigator:
         self._turn(ctx, 1200 if side == "D" else -1200, cooldown_s=0.12)
         return "continued"
 
+    def _scan_for_doors(self, ctx: BotContext) -> str:
+        """首轮微左看，随后向右覆盖一圈。换位后接着扫，避免低帧率下一直重复同一段视野。"""
+        self.scan_step += 1
+        dx = max(1600, min(4200, round(0.48 * self.px_per_norm)))
+        if self.scan_step == 1 and not self.reposition_step:
+            dx = -max(520, min(1100, round(0.22 * self.px_per_norm)))
+
+        dy = 0
+        if self.camera_wide and self.pitch_deg is None and not self.pitch_tries:
+            # 先侧看一次排除正对墙壁。仍无参照才逐步探高并回正，下个站位反向探低。
+            # 使用累计目标值，任何时刻都能收回未完成的试探，避免多轮叠加后一直看地板。
+            direction = 1 if self.reposition_step % 2 else -1
+            offset = direction * _SCAN_PITCH_OFFSETS[self.scan_step - 1]
+            dy = offset - self.probe_offset
+            self.probe_offset = offset
+        log.info("希尔伯特旅馆：环视寻门 (%d/%d)，转向 %+d，俯仰 %+d", self.scan_step, len(_SCAN_PITCH_OFFSETS), dx, dy)
+        self._turn(ctx, dx, sweep_dy=dy, cooldown_s=0.05)
+        return "continued"
+
     def _reposition_to_find_doors(self, ctx: BotContext) -> str:
-        """一圈扫完仍被柱子/屏风/墙角挡住看不到门时，主动换站位再看，绝不立刻脱离卡死！"""
+        """一圈扫完或本站超时，收回未确认的俯仰试探，换位后重新测量。"""
+        if self.probe_offset:
+            self._turn(ctx, 0, sweep_dy=-self.probe_offset, cooldown_s=0.04)
+        self.probe_offset = 0
+        self.pitch_deg = None
+        self.pitch_tries = 0
+        self.scan_started_at = None
+        self.survey_pending = False
+        self.scan_step = 0
         moves: tuple[tuple[tuple[str, ...], float, str], ...] = (
             (("S",), 1.15, "后退远离贴墙盲区"),
             (("D",), 1.15, "向右横移绕开正前柱子"),
@@ -1072,6 +1199,14 @@ class DoorNavigator:
         if ignore_supply_shop and self.last_target_kind == "补给商店":
             # 购物后 NPC 已不再是目标，不能按近门保持航向的逻辑接着向柜台走。
             self.reset_room(reset_unstuck_quota=False)
+        # 商人就在身边时，即使当前也看到了出口，也要先处理这一帧的交互。
+        in_supply = self.room_progress is None or self.room_progress[0] in (4, 10) or self.last_target_kind == "补给商店"
+        opts = []
+        if not sim_mode and (self._watch_shop or (watch_heal_interact and in_supply)):
+            opts = find_quick_interact_options(frame.image, ctx.ocr, layout=layout)
+            target = supply_target(opts, buy=self._watch_shop, heal=watch_heal_interact)
+            if target:
+                return _press_supply(ctx, layout, opts, target)
         try:
             frame = self._prepare_camera(ctx, frame, layout)
         except BlackFrameError:
@@ -1111,7 +1246,13 @@ class DoorNavigator:
         )
         if ignore_supply_shop:
             doors = [d for d in doors if d.kind != "补给商店"]
-        if self._level_view(ctx, image, has_marker=bool(doors)):
+        now_t = ctx._clock()
+        if doors or self.approached_door_recently:
+            self.scan_started_at = None
+            self.probe_offset = 0
+        elif self.scan_started_at is None:
+            self.scan_started_at = now_t
+        if self._level_view(ctx, image, has_marker=bool(doors), sweeping=True):
             return "continued"
         if self.approached_door_recently and self.last_target_kind:
             # 近门门牌会先从画面顶边消失，此时旁边的门牌还可见。保持最后的航向，
@@ -1158,7 +1299,6 @@ class DoorNavigator:
         )
 
         # 极限时间兜底（75s）：仅在正式模式、门不在眼前且长时间无法脱困时作为最后防线触发一次
-        now_t = ctx._clock()
         if self.room_entered_at is None:
             self.room_entered_at = now_t
         elif not sim_mode and not ctx.dry_run and (now_t - self.room_entered_at) >= _EXTREME_STUCK_TIMEOUT_S:
@@ -1191,13 +1331,15 @@ class DoorNavigator:
             self.reposition_step = 0
             self.blind_approach_tries = 0
             y_norm, dx_norm = self._aim(best_door, image)
-            if self._watch_shop and best_door.kind == "补给商店" and y_norm <= 0.33:
+            if self._watch_shop and best_door.kind == "补给商店" and (y_norm <= 0.33 or opts):
                 # 搜店兜底也必须分段贴近。旧的 1.8s 长按会穿过 NPC，一路走到后面的出口。
                 self.approached_door_recently = y_norm <= 0.28 and abs(dx_norm) < 0.12
                 self.last_door_dx = dx_norm
                 self.prev_nav_thumb = None
-                targets = ("购买", "恢复生命值") if watch_heal_interact else ("购买",)
-                hit = self.approach_interaction(ctx, frame, best_door.center, targets, layout, press_on_hit=True)
+                targets = _SUPPLY_PROMPTS if watch_heal_interact else ("购买",)
+                hit = self.approach_interaction(
+                    ctx, frame, best_door.center, targets, layout, press_on_hit=True, prepress=not opts,
+                )
                 if hit == "购买":
                     return "shop_opened"
                 return "healed" if hit == "恢复生命值" else "continued"
@@ -1360,24 +1502,14 @@ class DoorNavigator:
                 self.blind_approach_tries = 0
                 self.scan_step = 0
                 self.prev_nav_thumb = None
-                opts = find_interact_prompt_options(image, ctx.ocr, layout=layout)
-                if any(o.label == "购买" for o in opts):
-                    select_and_press_interact(ctx, "购买", layout, initial_options=opts)
+                targets = _SUPPLY_PROMPTS if watch_heal_interact else ("购买",)
+                if opts:
+                    hit = move_watching_interact(ctx, ("S",), 0.28, targets, layout, poll_s=0.035, press_on_hit=True)
+                else:
+                    hit = _move_pressing_interact(ctx, "S", 0.28, targets, layout)
+                if hit == "购买":
                     return "shop_opened"
-                if move_watching_interact(
-                    ctx, ("S",), 0.28, ("购买",), layout, poll_s=0.035, press_on_hit=True,
-                ):
-                    return "shop_opened"
-                if not ctx.dry_run:
-                    try:
-                        f_back = ctx.grab()
-                    except BlackFrameError:
-                        return "continued"
-                    opts_back = find_interact_prompt_options(f_back.image, ctx.ocr, layout=layout)
-                    if any(o.label == "购买" for o in opts_back):
-                        select_and_press_interact(ctx, "购买", layout, initial_options=opts_back)
-                        return "shop_opened"
-                return "continued"
+                return "healed" if hit == "恢复生命值" else "continued"
             self.blind_approach_tries += 1
             self.scan_step = 0
             log.info("希尔伯特旅馆：门牌已升出屏幕顶（临门接力 %d/2），纯直线正前方直穿进门", self.blind_approach_tries)
@@ -1418,6 +1550,11 @@ class DoorNavigator:
                 self.prev_nav_thumb = None
                 return "continued"
 
+        # 先处理本帧门牌、临门接力与记忆回看，再判断本站是否需要换位。
+        if self.scan_started_at is not None and now_t - self.scan_started_at >= _SCAN_BUDGET_S:
+            log.info("希尔伯特旅馆：本站 %.1fs 未见门牌，提前换位", now_t - self.scan_started_at)
+            return self._reposition_to_find_doors(ctx)
+
         # 有计划地复核远处文字信标，不在每帧重复扫描大范围文字。
         if not self.survey_pending and (self.scan_step == 4 or not self.camera_wide):
             far_inc = find_world_beacon(image, ctx.ocr, ("住宿激励", "住宿激"), layout=layout)
@@ -1427,26 +1564,11 @@ class DoorNavigator:
                 approach_target_x(ctx, far_inc.center[0], image.shape[1], walk_s=(0.45 if sim_mode else 0.90), px_per_norm=self.px_per_norm)
                 return "continued"
 
-        # 先左看，随后向右逐段扫描。若本轮始终没有门牌，下一步换位。
-        self.scan_step += 1
-        sweep_px = max(1600, min(4200, int(round(0.48 * self.px_per_norm))))
-        if self.scan_step == 1:
-            left_peek = -max(520, min(1100, int(round(0.22 * self.px_per_norm))))
-            log.info("希尔伯特旅馆：原地文字快扫寻门，先微向左看避开人物头遮挡 (%d/9 -> %dpx)...", self.scan_step, left_peek)
-            self._turn(ctx, left_peek, cooldown_s=0.07)
-            return "continued"
-        if self.scan_step <= 9:
-            log.info("希尔伯特旅馆：原地水平文字快扫寻门 (%d/9 -> +%dpx)...", self.scan_step, sweep_px)
-            self._turn(ctx, sweep_px, cooldown_s=0.07)
-            return "continued"
-
-        # 扫完一圈仍无门 -> 结束原地初扫态，执行 4 向换位探索绕开柱子/屏风/墙角，绝不直接脱离卡死
-        self.survey_pending = False
-        self.scan_step = 0
+        if self.scan_step < len(_SCAN_PITCH_OFFSETS):
+            return self._scan_for_doors(ctx)
         return self._reposition_to_find_doors(ctx)
 
 
-_PRE_INTERACT_PROMPTS: tuple[str, ...] = ("开启战斗", "开启事件")
 _PRE_INTERACT_BEACONS: tuple[str, ...] = (
     "随机事件",
     "首领战斗",
@@ -1467,7 +1589,7 @@ def move_watching_interact(
     poll_s: float = 0.12,
     press_on_hit: bool = False,
 ) -> str | None:
-    """按住单个或多个方向键移动期间高频监测 `[F]` 交互提示，一出现立刻松键急停并返回命中文案。
+    """移动中监测交互提示。补给交互先按 F，其他交互先松方向键。
 
     press_on_hit 为真时，在同一帧选定交互项并按 F。退房等需要额外判断的操作由调用方决定。
     """
@@ -1483,6 +1605,8 @@ def move_watching_interact(
     pressed: list[str] = []
     hit = None
     options: list[InteractPromptOption] = []
+    supply = bool(expected_prompts) and all(p in _SUPPLY_PROMPTS for p in expected_prompts)
+    read_options = find_quick_interact_options if supply else find_interact_prompt_options
     try:
         for k in clean:
             ctx.input.key_down(k)
@@ -1492,8 +1616,8 @@ def move_watching_interact(
             remaining = end - ctx._clock()
             if remaining > 0:
                 ctx.sleep(min(poll_s, remaining))
-            # 短步可能比一次截图还短。到时先松键，最后一帧的交互提示仍要读取。
-            if ctx._clock() >= end:
+            # 盲退搜索补给时，末帧命中也要按住方向键确认。其他交互到时先停步再读末帧。
+            if ctx._clock() >= end and not (supply and press_on_hit):
                 while pressed:
                     ctx.input.key_up(pressed.pop())
             try:
@@ -1501,9 +1625,11 @@ def move_watching_interact(
             except BlackFrameError:
                 break
             if press_on_hit:
-                options = find_interact_prompt_options(f.image, ctx.ocr, layout=layout)
+                options = read_options(f.image, ctx.ocr, layout=layout)
                 labels = {o.label for o in options}
                 hit = next((p for p in expected_prompts if p in labels), None)
+                if hit and supply:
+                    return hit if select_and_press_interact(ctx, hit, layout, initial_options=options) else None
             else:
                 prompt = find_interact_prompt(f.image, ctx.ocr, layout=layout)
                 hit = prompt if prompt in expected_prompts else None
@@ -1524,7 +1650,7 @@ class PreInteractNavigator:
 
     核心防呆机制：
     - 当左侧任务提示框仍显示「与目标交互后...」时，前方出口门尚未解锁（红叉封锁）；
-    - 采用越肩短步贴近（target_x≈0.40，步长 0.42s）并全程高频监测 [F]，避免一步冲过电话机/沙漏；
+    - 对准电话机或沙漏后按住 W 连按 F，跟踪同一浮标，发现任务切换就结束移动；
     - 一旦走过头导致目标浮标从视野消失（seen_beacon=True 且当前无浮标），立刻停止按 W 往前顶锁着的门，
       优先按 S 后退（边退边测 [F]）退回交互圈，仍未见目标则有序环视+换位找回；
     - 移动途中若遇前台桌/矮茶几挡路（纯场景帧差静止），1 阶尝试前跳越障+侧绕，2 阶后退大弧线绕行。
@@ -1624,13 +1750,19 @@ class PreInteractNavigator:
                 self.prev_thumb = None
                 return
 
-            run_s = 0.85 if not ctx.dry_run else 0.42
-            log.info("希尔伯特旅馆：交互目标「%s」已对准，纯 W 前进并高频监测 [F]", beacon.label)
-            hit = move_watching_interact(ctx, ("W",), run_s, _PRE_INTERACT_PROMPTS, layout, poll_s=0.08)
+            # 仅在「与目标交互」任务阶段执行。选门阶段同名的战斗门不需要按 F。
+            target = "开启事件" if "事件" in beacon.label else "开启战斗"
+            if prompt:
+                hit = move_watching_interact(ctx, ("W",), 0.42, (target,), layout, poll_s=0.04, press_on_hit=True)
+            else:
+                marker = DoorMarker(target, beacon.label, beacon.center, beacon.confidence)
+                hit = _move_pressing_interact(
+                    ctx, "W", 0.95 if not ctx.dry_run else 0.42, (target,), layout,
+                    lock=LabelLock.acquire(image, marker),
+                )
             if hit is not None:
-                log.info("希尔伯特旅馆：前进途中命中 [%s]，立即按 F 激活", hit)
                 self.reset_room()
-                ctx.press("F", cooldown_s=0.55 if not ctx.dry_run else 0.0)
+                ctx.sleep(0.20)
             return
 
         # 未见目标浮标（门尚未解锁！绝不能一直盲目按 W 往前顶红叉门！）

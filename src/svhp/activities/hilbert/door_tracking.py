@@ -104,14 +104,26 @@ def read_nav_labels(
     if not isinstance(ocr, OcrEngine):
         return find_door_labels(image, ocr, layout=layout)
     labels = _labels(image)
-    if 0 < len(labels) <= 10:
+    if len(labels) > 10:
+        return find_door_labels(image, ocr, layout=layout)
+    # 只在拼图时跳过右侧奖励提示与左下角的固定字样，保留复杂场景回退和边缘跟踪。
+    if labels:
+        h, w = image.shape[:2]
+        labels = [
+            label for label in labels
+            if not (label.x > 0.89 * w and 0.35 * h < label.y < 0.45 * h)
+            and not (label.x < 0.09 * w and label.y > 0.76 * h)
+        ]
+    if labels:
         row_h, col_w = 64, 272
         strip = np.zeros((len(labels) * row_h, col_w, 3), dtype=np.uint8)
         for i, label in enumerate(labels):
             cx, cy = label.x, label.y
             pad = label.width // 2 + 20
-            left, top = max(0, cx - pad), max(0, cy - 26)
-            chip = image[top:cy + 26, left:cx + pad]
+            # 远处两字门牌常与上下方的奖励文字紧邻，按实际字高裁切，避免 OCR 串行。
+            half_h = min(26, label.height // 2 + 8)
+            left, top = max(0, cx - pad), max(0, cy - half_h)
+            chip = image[top:cy + half_h, left:cx + pad]
             ox, oy = col_w // 2 + left - cx, i * row_h + row_h // 2 + top - cy
             strip[oy:oy + chip.shape[0], ox:ox + chip.shape[1]] = chip
         markers = []
@@ -130,7 +142,7 @@ def read_nav_labels(
                 full = find_door_labels(image, ocr, layout=layout)
                 markers.extend(d for d in full if d.kind == expected_kind)
             return markers
-    if full_fallback or len(labels) > 10:
+    if full_fallback:
         return find_door_labels(image, ocr, layout=layout)
     return []
 

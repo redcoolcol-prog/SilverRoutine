@@ -36,8 +36,10 @@ from .door_nav import (
     move_watching_interact,
     scene_motion_diff,
     select_and_press_interact,
+    supply_target,
     turn_camera_px,
 )
+from .door_tracking import LabelLock
 from .profiles import (
     CharacterBuildProfile,
     DamageFormulaState,
@@ -51,6 +53,7 @@ from .replay import HilbertReplayRecorder
 from .shop_catalog import shop_effect
 from .vision import (
     DEFAULT_LAYOUT,
+    DoorMarker,
     HilbertLayout,
     ShopSlotItem,
     choose_best_card_index,
@@ -66,6 +69,7 @@ from .vision import (
     find_interact_prompt,
     find_interact_prompt_options,
     find_supply_merchant,
+    find_quick_interact_options,
     find_world_beacon,
     has_refill_risk,
     is_hilbert_combat,
@@ -193,30 +197,77 @@ _INCENTIVE_PROMPTS: tuple[str, ...] = ("住宿激励", "领取奖励", "开启�
 
 def _approach_incentive_chest(
     ctx: BotContext, frame, nav: DoorNavigator, center: tuple[int, int], layout: HilbertLayout,
+    *, prepress: bool = True,
 ) -> bool:
-    """只响应奖励交互，检测到就立即按 F，避免误触相邻退房门。"""
-    hit = nav.approach_interaction(ctx, frame, center, _INCENTIVE_PROMPTS, layout, press_on_hit=True)
+    """宝箱与退房门同时可见时，先确认奖励提示，避免误退房。"""
+    hit = nav.approach_interaction(
+        ctx, frame, center, _INCENTIVE_PROMPTS, layout, press_on_hit=True, prepress=prepress,
+    )
     return hit in _INCENTIVE_PROMPTS
 
 
-def _after_shop_approach(ctx: BotContext, layout: HilbertLayout) -> CapturedFrame | None:
-    """移动中按 F 后，只有仍在选门界面才追补一次。已进店或过场时不再移动。"""
+def _after_shop_approach(
+    ctx: BotContext, layout: HilbertLayout, target: str = "购买",
+) -> CapturedFrame | None:
+    """购买与回血都先按后查。新画面仍在选门且同一项仍高亮时，快速补按一次。"""
     if ctx.dry_run:
         return None
     try:
+        prev = ctx.last_frame
+        # 等按键反馈时方向键已在接近动作的 finally 中释放。
+        ctx.sleep(0.055)
         frame = ctx.grab()
+        if prev is not None and frame.source == "wgc" and frame.timestamp == prev.timestamp:
+            # 抓到按键前的旧帧时先短等一帧，减少回到整页识别的次数。
+            ctx.sleep(0.035)
+            frame = ctx.grab()
+            if frame.timestamp == prev.timestamp:
+                return None
+        opts = find_quick_interact_options(frame.image, ctx.ocr, layout=layout)
+        if not opts and target == "购买":
+            # 开店动画先隐藏交互栏，选门任务还会残留几帧。此时不要后退或重按。
+            ctx.sleep(0.15)
+            return ctx.grab()
+        if not any(o.label == target and o.selected for o in opts):
+            return frame
         if not is_still_door_select(frame.image, ctx.ocr, layout=layout):
             return frame
-        opts = find_interact_prompt_options(frame.image, ctx.ocr, layout=layout)
-        if any(o.label == "购买" for o in opts):
-            select_and_press_interact(ctx, "购买", layout, initial_options=opts)
-        else:
-            # 角色可能因惯性滑过商人。微退时也全程监测，避免转身重扫整间房。
-            log.info("希尔伯特旅馆：仍在选门界面，短退重找 [购买] 提示")
-            move_watching_interact(ctx, ("S",), 0.28, ("购买",), layout, poll_s=0.035, press_on_hit=True)
+        log.info("希尔伯特旅馆：「%s」提示仍在，补按一次 F", target)
+        ctx.press("F", hold_s=0.05, cooldown_s=0.15)
         return ctx.grab()
     except (BlackFrameError, CaptureError):
         return None
+
+
+def _approach_merchant(
+    ctx: BotContext, nav: DoorNavigator, frame: CapturedFrame, layout: HilbertLayout, *,
+    attempt: int, heal: bool, prepress: bool,
+) -> str | None:
+    """房内有商人浮标才边走边连按。搜索和盲退时只响应实际出现的交互项。"""
+    targets = ("购买", "恢复生命值") if heal else ("购买",)
+    tracked = nav.merchant_lock.locate(frame.image) if nav.merchant_lock is not None else None
+    if tracked is not None:
+        center = tracked.center
+    else:
+        nav.merchant_lock = None
+        merchant = find_supply_merchant(frame.image, ctx.ocr, layout=layout, heal_fallback=heal)
+        center = merchant.center if merchant else None
+        if merchant is not None and "补给商店" in merchant.label:
+            marker = DoorMarker("补给商店", merchant.label, merchant.center, merchant.confidence)
+            nav.merchant_lock = LabelLock.acquire(frame.image, marker)
+        elif merchant is not None and "恢复生命值" not in merchant.label:
+            prepress = False
+    if center is not None:
+        return nav.approach_interaction(
+            ctx, frame, center, targets, layout, press_on_hit=True, prepress=prepress,
+        )
+    if attempt in (4, 8):
+        return move_watching_interact(
+            ctx, ("S",), 0.38, targets, layout, poll_s=0.025, press_on_hit=True,
+        )
+    log.info("希尔伯特旅馆：搜寻「购买」（%d/%d）", attempt, _SHOP_NPC_MAX_ATTEMPTS)
+    turn_camera_px(ctx, -1600 if attempt <= 2 else 2050, cooldown_s=0.06 if not ctx.dry_run else 0.0)
+    return None
 
 
 def _sidestep_around_obstacle(ctx: BotContext, direction: str = "A") -> None:
@@ -1900,6 +1951,8 @@ def _run_hilbert_impl(
             prog = parse_room_progress(frame.image, ctx.ocr, layout=layout)
             if prog is not None and prog != last_room_key:
                 last_room_key = prog
+                # 随机事件没有战斗阶段，若在这里先更新房号，后续选门就不会再触发换房重置。
+                door_nav.reset_room()
                 pre_nav.reset_room()
                 _reset_shop_room_guard()
                 _reset_event_guard()
@@ -1957,77 +2010,67 @@ def _run_hilbert_impl(
 
             # 补给商店房：先读取多行 `[F]` 交互列表（兼容蛋糕桌「恢复生命值」与商店 NPC「购买」叠层）
             room_key = prog or last_room_key or (0, 12)
-            prompt_opts = find_interact_prompt_options(frame.image, ctx.ocr, layout=layout)
+            read_prompt = find_quick_interact_options if room_key[0] in (4, 10) else find_interact_prompt_options
+            prompt_opts = read_prompt(frame.image, ctx.ocr, layout=layout)
             opt_labels = {o.label for o in prompt_opts}
             prompt = next((o.label for o in prompt_opts if o.selected), None)
 
-            # 1) 若开启自动购物且本房尚未逛过、交互列表中已出现「购买」，优先滚轮选中并打开商店（不被上方「恢复生命值」遮蔽）
-            if cfg.supply_buy and room_key not in supply_shopped_rooms and "购买" in opt_labels:
-                log.info("希尔伯特旅馆：靠近补给商店 NPC，滚轮选中「购买」并按 F 打开商店（选项=%s）", [o.label for o in prompt_opts])
-                select_and_press_interact(ctx, "购买", layout, initial_options=prompt_opts)
-                if not ctx.dry_run:
-                    try:
-                        cur_f = ctx.grab()
-                    except (BlackFrameError, CaptureError):
-                        cur_f = None
-                    if cur_f is not None and detect_hilbert_page(cur_f.image, ctx.ocr, layout=layout).page == "shop":
-                        pending_frame = cur_f
-                continue
-
-            # 2) 免费回血（若未进入商店且尚未回血）
-            if cfg.supply_heal and "恢复生命值" in opt_labels and room_key not in supply_healed_rooms:
-                log.info("希尔伯特旅馆：补给房免费恢复生命值，按 F 回血")
-                if select_and_press_interact(ctx, "恢复生命值", layout, initial_options=prompt_opts):
-                    supply_healed_rooms.add(room_key)
-                continue
-
-            # 3) 若开启自动购物且本房尚未逛过，走近「补给商店」NPC（已回血时仅监测「购买」，避免反复被蛋糕桌拦停）；
-            # 在 4/12、10/12 补给房内部且尚未尝试完前，绝不直接落入 door_nav 误穿战斗门漏逛商店！
+            buy = cfg.supply_buy and room_key not in supply_shopped_rooms
+            heal = cfg.supply_heal and room_key not in supply_healed_rooms
             is_shop_interior = bool(
                 room_key[0] in (4, 10)
                 or room_key in supply_healed_rooms
                 or "恢复生命值" in opt_labels
                 or "购买" in opt_labels
             )
-            if (
-                cfg.supply_buy and is_shop_interior and room_key not in supply_shopped_rooms
-                and shop_npc_retries < _SHOP_NPC_MAX_ATTEMPTS
-            ):
-                npc_beacon = find_supply_merchant(frame.image, ctx.ocr, layout=layout)
-                if npc_beacon is not None:
+            target = supply_target(prompt_opts, buy=buy, heal=heal)
+            seek_shop = buy and is_shop_interior and shop_npc_retries < _SHOP_NPC_MAX_ATTEMPTS
+            if not buy and heal and is_shop_interior and not prompt_opts and shop_npc_retries < _SHOP_NPC_MAX_ATTEMPTS:
+                cake = find_world_beacon(frame.image, ctx.ocr, ("恢复生命值",), layout=layout)
+                if cake is not None:
                     shop_npc_retries += 1
-                    watch_targets = (
-                        ("购买",)
-                        if (not cfg.supply_heal or room_key in supply_healed_rooms)
-                        else ("购买", "恢复生命值")
+                    hit = door_nav.approach_interaction(
+                        ctx, frame, cake.center, ("恢复生命值",), layout, press_on_hit=True,
                     )
-                    hit_p = door_nav.approach_interaction(
-                        ctx, frame, npc_beacon.center, watch_targets, layout, press_on_hit=True,
-                    )
-                    if hit_p == "恢复生命值":
+                    if hit:
+                        pending_frame = _after_shop_approach(ctx, layout, hit)
                         supply_healed_rooms.add(room_key)
-                    elif hit_p == "购买":
-                        pending_frame = _after_shop_approach(ctx, layout)
                     continue
-                if room_key in supply_healed_rooms or room_key[0] in (4, 10):
-                    shop_npc_retries += 1
-                    log.info("希尔伯特旅馆：补给房尚未逛店，搜寻「购买」（%d/%d）", shop_npc_retries, _SHOP_NPC_MAX_ATTEMPTS)
-                    # 入房时商人常在镜头左边的任务栏下。先转向让浮标露出，不要先退离交互圈。
-                    if shop_npc_retries in (4, 8):
-                        if move_watching_interact(ctx, ("S",), 0.38, ("购买",), layout, poll_s=0.04, press_on_hit=True):
-                            continue
+            if target or seek_shop:
+                # 转向、回血和接近商人之间只检查交互栏与选门任务，避免每步重新识别整页。
+                cur_f = frame
+                search_limit = min(shop_npc_retries + 4, _SHOP_NPC_MAX_ATTEMPTS)
+                while target or (seek_shop and shop_npc_retries < search_limit):
+                    if target:
+                        if not select_and_press_interact(ctx, target, layout, initial_options=prompt_opts):
+                            break
                     else:
-                        turn_camera_px(ctx, -1600 if shop_npc_retries <= 2 else 2050, cooldown_s=0.10 if not ctx.dry_run else 0.0)
-                    if not ctx.dry_run:
+                        shop_npc_retries += 1
+                        target = _approach_merchant(
+                            ctx, door_nav, cur_f, layout, attempt=shop_npc_retries, heal=heal,
+                            prepress=not prompt_opts,
+                        )
+                    if target:
+                        cur_f = _after_shop_approach(ctx, layout, target)
+                        if target == "恢复生命值":
+                            supply_healed_rooms.add(room_key)
+                            heal = False
+                        if target == "购买" or not seek_shop or cur_f is None:
+                            pending_frame = cur_f
+                            break
+                    elif ctx.dry_run:
+                        break
+                    else:
                         try:
                             cur_f = ctx.grab()
                         except (BlackFrameError, CaptureError):
-                            cur_f = None
-                        if cur_f is not None:
-                            opts_chk = find_interact_prompt_options(cur_f.image, ctx.ocr, layout=layout)
-                            if any(o.label == "购买" for o in opts_chk):
-                                select_and_press_interact(ctx, "购买", layout, initial_options=opts_chk)
-                    continue
+                            break
+                    prompt_opts = find_quick_interact_options(cur_f.image, ctx.ocr, layout=layout)
+                    target = supply_target(prompt_opts, buy=buy, heal=heal)
+                    if not target and not is_still_door_select(cur_f.image, ctx.ocr, layout=layout):
+                        pending_frame = cur_f
+                        break
+                continue
 
             # 可选住宿激励宝箱（仅当用户明确开启单倍/双倍时才走近按 F；全程监测 [F] 并防走过头）
             if cfg.incentive_mode != "skip" and room_key not in incentive_done_rooms:
@@ -2047,7 +2090,9 @@ def _run_hilbert_impl(
                         "希尔伯特旅馆：用户已启用住宿激励领取，走近宝箱并实时监测 [F]（尝试 %d/16）",
                         inc_search_retries,
                     )
-                    opened = _approach_incentive_chest(ctx, frame, door_nav, inc_beacon.center, layout)
+                    opened = _approach_incentive_chest(
+                        ctx, frame, door_nav, inc_beacon.center, layout, prepress=not prompt_opts,
+                    )
                     inc_approached_recently = not opened
                     continue
                 if inc_approached_recently and inc_search_retries < 16:
@@ -2094,8 +2139,8 @@ def _run_hilbert_impl(
             # 越肩居中寻门与闭环冲刺穿门（仅在补给房内部 4/12、10/12 或已见交互提示时启用防穿人模式；
             # 3/12、9/12 门外「补给商店」是出口门牌，必须正常直穿进房！）
             ignore_shop = room_key in supply_shopped_rooms or (is_shop_interior and not cfg.supply_buy)
-            watch_shop = bool(cfg.supply_buy and room_key not in supply_shopped_rooms and is_shop_interior)
-            watch_heal = bool(cfg.supply_heal and room_key not in supply_healed_rooms)
+            watch_shop = buy and is_shop_interior
+            watch_heal = heal
             if prog is not None:
                 door_nav.room_progress = prog
             if ctx.dry_run:
@@ -2131,17 +2176,15 @@ def _run_hilbert_impl(
                     ctx.press("ESC", cooldown_s=0.6)
                     break
                 if nav_act == "healed":
-                    ctx.sleep(0.35)
-                    try:
-                        healed_f = ctx.grab()
-                        real_prog = parse_room_progress(healed_f.image, ctx.ocr, layout=layout)
-                    except (BlackFrameError, CaptureError):
-                        real_prog = None
-                    if real_prog is not None:
-                        room_key = real_prog
-                        last_room_key = real_prog
+                    pending_frame = _after_shop_approach(ctx, layout, "恢复生命值")
+                    if pending_frame is not None:
+                        real_prog = parse_room_progress(pending_frame.image, ctx.ocr, layout=layout)
+                        if real_prog is not None and real_prog != last_room_key:
+                            # 穿门途中直接命中蛋糕桌，下一轮已看不到房号变化，必须在这里清掉上一房的计时。
+                            door_nav.reset_room()
+                            _reset_shop_room_guard()
+                            last_room_key = room_key = real_prog
                     supply_healed_rooms.add(room_key)
-                    watch_heal = False
                     break
                 if nav_act == "shop_opened":
                     pending_frame = _after_shop_approach(ctx, layout)
@@ -2210,7 +2253,9 @@ def _run_hilbert_impl(
                 checkout_reward_seen = True
                 _reset_checkout_nav_state(reset_unstuck_quota=False)
                 checkout_entered_at = ctx._clock()
-                _approach_incentive_chest(ctx, frame, door_nav, inc_beacon.center, layout)
+                _approach_incentive_chest(
+                    ctx, frame, door_nav, inc_beacon.center, layout, prepress=not prompt and exit_beacon is None,
+                )
                 continue
             need_checkout_inc = pending_reward and (checkout_reward_seen or checkout_inc_retries < 3)
 
@@ -2311,15 +2356,18 @@ def _run_hilbert_impl(
                     log.info("希尔伯特旅馆：远处未出退房门牌，先向蓝门靠近 %s（连试 %d/%d）", center, checkout_blue_streak, _CHECKOUT_BLUE_STALL_LIMIT)
                 # 奖励未处理前即使途中先看到 [F] 退房离店，也只停步，不执行退房。
                 prompts = (*_INCENTIVE_PROMPTS, "退房离店") if need_checkout_inc else ("退房离店",)
+                press_exit = not need_checkout_inc and exit_beacon is not None and not prompt and inc_beacon is None
                 hit = door_nav.approach_interaction(
                     ctx, frame, center, prompts, layout, portal_body=blue_portal is not None,
+                    press_on_hit=press_exit,
                 )
                 if hit in _INCENTIVE_PROMPTS and need_checkout_inc:
                     _reset_checkout_nav_state(reset_unstuck_quota=False)
                     ctx.press("F", cooldown_s=0.65 if not ctx.dry_run else 0.0)
                 elif hit == "退房离店" and not need_checkout_inc:
                     _reset_checkout_nav_state(reset_unstuck_quota=False)
-                    ctx.press("F", cooldown_s=0.8 if not ctx.dry_run else 0.0)
+                    if not press_exit:
+                        ctx.press("F", cooldown_s=0.8 if not ctx.dry_run else 0.0)
             elif inc_beacon and checkout_spin_steps < 2:
                 # 只见宝箱时先重新观察它左侧，避免向宝箱盲跑。
                 checkout_spin_steps += 1
