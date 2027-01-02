@@ -5,9 +5,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from svhp.activities.hilbert import runner
 from svhp.activities.hilbert.combat import COMBAT_PRESETS, CombatActions, Rotation, create_rotation
+from svhp.activities.hilbert.combat.detective import DetectiveRotation
 from svhp.activities.hilbert.config import COMBAT_PRESET_OPTIONS, VALID_COMBAT_PRESETS, HilbertConfig
 from svhp.activities.hilbert.replay import CombatTrace
+from svhp.activities.hilbert.vision import PageStatus
 from svhp.capture import CapturedFrame
 from svhp.coords import CanvasTransform
 from svhp.engine import BotContext
@@ -39,6 +42,25 @@ def test_registered_presets_roundtrip_and_get_fresh_instances():
         first = create_rotation(key)
         assert isinstance(first, role)
         assert first is not create_rotation(key)
+
+
+def test_cards_follow_run_while_combos_reset_per_fight(monkeypatch):
+    pages = iter(["card_select", "combat", "combat", "result_summary", "combat"])
+    monkeypatch.setattr(runner, "detect_hilbert_page", lambda *a, **kw: PageStatus(next(pages), "", ("礼宾卡选择",)))
+    monkeypatch.setattr(runner, "read_card_offer_texts", lambda *a, **kw: ["猎狼时节", "猎鹿时节", ""])
+    monkeypatch.setattr(runner, "_handle_result_summary", lambda *a, **kw: "retry")
+    seen = []
+
+    def fight(ctx, cfg, layout, *, selected_cards, **kwargs):
+        rotation = create_rotation(cfg.combat_preset, selected_cards)
+        assert isinstance(rotation, DetectiveRotation)
+        seen.append((rotation.card, rotation.burst_index))
+        rotation.burst_index = 2
+
+    monkeypatch.setattr(runner, "_run_hilbert_combat", fight)
+    cfg = HilbertConfig(start_mode="in_game", combat_preset="detective", card_strategy="first", max_rounds=2)
+    runner.run_hilbert(_context(), cfg, max_loops=5)
+    assert seen == [("猎狼时节", 0), ("猎狼时节", 0), (None, 0)]
 
 
 @pytest.mark.parametrize(("prompt", "counter"), [("dodge", "SHIFT"), ("parry", "right")])
