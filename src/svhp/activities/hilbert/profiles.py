@@ -334,7 +334,7 @@ class ShopItemEvaluation:
 BUILTIN_BUILD_PROFILES: dict[str, CharacterBuildProfile] = {
     "cinderella": CharacterBuildProfile(
         id="cinderella",
-        display_name="灰姑娘 · 燃烧普攻/重击/淬火直伤",
+        display_name="灰姑娘 · 普攻与重击",
         combat_preset="cinderella",
         description="围绕普攻/重击、淬火爆发、燃烧/暴击/最终伤害/攻速构筑；跳过纯治疗低收益催化剂与负收益陷阱。",
         preferred_keywords=(
