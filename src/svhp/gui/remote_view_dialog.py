@@ -180,8 +180,9 @@ class RemoteViewDialog(QDialog):
         self.lbl_qr_image = QLabel("未开启")
         self.lbl_qr_image.setFixedSize(148, 148)
         self.lbl_qr_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        qr_idle_bg = T.NIGHT if T.is_light_theme() else "rgba(10, 15, 28, 190)"
         self.lbl_qr_image.setStyleSheet(
-            f"background: rgba(10, 15, 28, 190); border: 1px solid {T.SILVER_LO}; "
+            f"background: {qr_idle_bg}; border: 1px solid {T.SILVER_LO}; "
             f"border-radius: 8px; color: {T.MIST};"
         )
         qr_col.addWidget(self.lbl_qr_image, 0, Qt.AlignmentFlag.AlignHCenter)
@@ -312,8 +313,9 @@ class RemoteViewDialog(QDialog):
         if not clean_url:
             self.lbl_qr_image.clear()
             self.lbl_qr_image.setText("未开启")
+            qr_idle_bg = T.NIGHT if T.is_light_theme() else "rgba(10, 15, 28, 190)"
             self.lbl_qr_image.setStyleSheet(
-                f"background: rgba(10, 15, 28, 190); border: 1px solid {T.SILVER_LO}; "
+                f"background: {qr_idle_bg}; border: 1px solid {T.SILVER_LO}; "
                 f"border-radius: 8px; color: {T.MIST};"
             )
             self.lbl_qr_target.setText("开启后可使用手机相机或微信扫右侧二维码直接打开网页。")

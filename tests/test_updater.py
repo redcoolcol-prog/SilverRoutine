@@ -1101,3 +1101,63 @@ def test_prerelease_to_stable_upgrade_flow(tmp_path, pre_ver: str):
     removed = cleanup_old_update_artifacts(app_root)
     assert any("patches/current" in x for x in removed)
     assert not patch_cur.exists()
+
+
+def test_min_recommended_version_parsing_and_strong_update_detection():
+    """验证 min_recommended_version 从 API 正文注释 / 静态镜像 / 清单解析及强提醒判定。"""
+    from svhp.updater import (
+        UpdateCheckResult,
+        check_for_updates,
+        fetch_update_manifest,
+        is_strongly_recommended_update,
+    )
+
+    # 1) API 通道从 Release body 隐藏注释解析 min_recommended_version
+    api_payload = {
+        "tag_name": "v1.0.35",
+        "html_url": "https://github.com/redcoolcol-prog/SilverRoutine/releases/tag/v1.0.35",
+        "body": "<!-- svhp:min_recommended_version=1.0.34 -->\n重要更新说明",
+        "assets": [],
+    }
+    res_old = check_for_updates(
+        "1.0.33",
+        opener=lambda req, timeout=3.5: _FakeResponse(json.dumps(api_payload).encode("utf-8"), url=req.full_url),
+    )
+    assert res_old.ok and res_old.has_update
+    assert res_old.min_recommended_version == "1.0.34"
+    assert is_strongly_recommended_update(res_old) is True
+
+    # 当前已满足建议最低版本（1.0.34 >= 1.0.34），仍提示普通更新但不强制提醒
+    res_ok_base = check_for_updates(
+        "1.0.34",
+        opener=lambda req, timeout=3.5: _FakeResponse(json.dumps(api_payload).encode("utf-8"), url=req.full_url),
+    )
+    assert res_ok_base.has_update is True
+    assert is_strongly_recommended_update(res_ok_base) is False
+
+    # 2) 静态镜像 JSON 与 update-manifest.json 均兼容该字段（旧清单缺失时安全返回空）
+    manifest_bytes = json.dumps(
+        {
+            "version": "1.0.35",
+            "tag": "v1.0.35",
+            "min_recommended_version": "1.0.35",
+            "assets": [],
+        }
+    ).encode("utf-8")
+    m = fetch_update_manifest(
+        UpdateCheckResult(
+            ok=True,
+            current_version="1.0.34",
+            latest_version="v1.0.35",
+            has_update=True,
+            manifest_url="https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.35/update-manifest.json",
+        ),
+        public_key_hex="",
+        opener=lambda req, timeout=20.0: _FakeResponse(manifest_bytes, url=req.full_url),
+    )
+    assert m is not None and m.min_recommended_version == "1.0.35"
+
+    # 无效或空字段安全返回 False
+    assert is_strongly_recommended_update(
+        UpdateCheckResult(ok=True, current_version="1.0.33", latest_version="v1.0.35", has_update=True, min_recommended_version="bad")
+    ) is False

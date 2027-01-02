@@ -20,7 +20,7 @@ from svhp.activities.map_radar.prefs import (
     load_map_radar_prefs,
     save_map_radar_prefs,
 )
-from svhp.capture import open_window_source
+from svhp.capture import BlackFrameError, open_window_source
 from svhp.config import (
     DEFAULT_RADAR_FPS_TIER,
     RADAR_FPS_TIERS,
@@ -41,8 +41,10 @@ from svhp.copilot.map_radar import (
     PICKUP_TOAST_COLLECT_RADIUS_PX,
     CollectionProgress,
     ExternalMapMeta,
+    IndoorFloorLocalizer,
     MinimapConfig,
     RadarLocalizer,
+    RadarPose,
     SurfaceRoute,
     apply_coord_overrides,
     crop_minimap_circle,
@@ -50,15 +52,18 @@ from svhp.copilot.map_radar import (
     detect_interact_prompt,
     detect_lost_package_toast,
     detect_obtained_banner,
+    find_nearest_indoor_scene_by_entry,
     find_nearest_uncollected,
     format_distance_m,
     get_auto_collect_tier,
     get_interact_words_for_tier,
     inspect_external_map_pack,
+    is_indoor_minimap_style,
     is_minimap_patch_visible,
     load_external_map_bundle,
     load_world_map_bgr,
     open_external_html_map,
+    parse_ingame_big_map_hint,
     pick_auto_collect_candidate,
     pick_lost_package_candidate,
     pick_nearby_indoor_entry,
@@ -72,7 +77,7 @@ from svhp.copilot.radar_overlay import (
     decide_overlay_state,
     is_vk_pressed,
 )
-from svhp.window import fast_window_state, find_game_windows
+from svhp.window import fast_window_state, find_game_windows, get_foreground_window
 
 
 class _RadarBridge(QObject):
@@ -84,6 +89,8 @@ class _RadarBridge(QObject):
     radar_ready = Signal(object, list, object, str)
     bigmap_ready = Signal(object, object, list, object, str)
     radar_auto_collect = Signal(str, str, int)
+    radar_indoor_sync = Signal(object, object, bool)
+    radar_toast = Signal(str, str)
 
 
 class MapRadarController(QObject):
@@ -126,6 +133,8 @@ class MapRadarController(QObject):
         self._bridge.bigmap_ready.connect(self._on_bigmap_ready)
         self._bridge.radar_update.connect(self._on_radar_update)
         self._bridge.radar_auto_collect.connect(self._on_radar_auto_collect)
+        self._bridge.radar_indoor_sync.connect(self._on_radar_indoor_auto_sync)
+        self._bridge.radar_toast.connect(self._on_radar_toast)
 
         self._radar_stop = threading.Event()
         self._radar_thread: threading.Thread | None = None
@@ -143,10 +152,16 @@ class MapRadarController(QObject):
         self._radar_sync_filter: bool = True
         self._radar_indoor_scene = None
         self._radar_indoor_floor = None
+        self._radar_indoor_unmapped: bool = False
+        self._radar_manual_indoor_seq: int = 0
+        self._radar_manual_indoor_until: float = 0.0
         self._radar_enabled_cats: set[str] | None = None
         self._radar_enabled_item_ids: set[str] | None = None
         self._radar_last_pose = None
         self._radar_last_render_key = None
+        self._radar_overlay_hwnd: int = 0
+        self._radar_last_topmost_t: float = 0.0
+        self._radar_was_compact: bool = False
         self._preview_cache_key = None
         self._preview_cache_id: str | None = None
         self._bigmap_last_key = None
@@ -532,12 +547,28 @@ class MapRadarController(QObject):
         self._radar_last_render_key = None
         self._save_prefs()
 
-    def _apply_indoor_view(self, scene, floor, *, sync_bigmap: bool = True, toast: bool = False) -> None:
+    def _apply_indoor_view(
+        self,
+        scene,
+        floor,
+        *,
+        sync_bigmap: bool = True,
+        toast: bool = False,
+        manual: bool = True,
+    ) -> None:
         self._radar_indoor_scene = scene
         self._radar_indoor_floor = floor
+        if scene is not None and floor is not None:
+            self._radar_indoor_unmapped = False
+        if manual:
+            self._radar_manual_indoor_seq += 1
+            self._radar_manual_indoor_until = time.monotonic() + 4.0
         self._radar_last_render_key = None
+        self._preview_cache_key = None
         if self._radar_overlay is not None:
             self._radar_overlay.set_indoor_view(scene, floor)
+            if hasattr(self._radar_overlay, "set_indoor_unmapped"):
+                self._radar_overlay.set_indoor_unmapped(self._radar_indoor_unmapped)
             if toast:
                 if scene is not None and floor is not None:
                     self._radar_overlay.show_collect_toast(f"{scene.name}·{floor.label}", prefix="🏢 切层")
@@ -546,8 +577,34 @@ class MapRadarController(QObject):
         if sync_bigmap and self._radar_bigmap is not None and hasattr(self._radar_bigmap, "sync_indoor_view"):
             self._radar_bigmap.sync_indoor_view(scene, floor)
 
+    def _on_radar_indoor_auto_sync(self, scene, floor, indoor_unmapped: bool) -> None:
+        """响应后台视觉定位器自动检测到的进出下水道、自动上下切层或无底图大型室内锚定状态。"""
+        prev_sid = self._radar_indoor_scene.id if self._radar_indoor_scene is not None else ""
+        prev_fid = self._radar_indoor_floor.id if self._radar_indoor_floor is not None else ""
+        new_sid = scene.id if scene is not None else ""
+        new_fid = floor.id if floor is not None else ""
+        unmapped_changed = bool(indoor_unmapped) != self._radar_indoor_unmapped
+        self._radar_indoor_unmapped = bool(indoor_unmapped)
+
+        if (prev_sid, prev_fid) != (new_sid, new_fid):
+            self._apply_indoor_view(scene, floor, sync_bigmap=True, toast=True, manual=False)
+            if scene is not None and floor is not None:
+                self._log(f"已自动切入室内定位：{scene.name} · {floor.label}")
+            else:
+                self._log("已自动返回地表大世界定位。")
+        elif unmapped_changed:
+            self._radar_last_render_key = None
+            if self._radar_overlay is not None and hasattr(self._radar_overlay, "set_indoor_unmapped"):
+                self._radar_overlay.set_indoor_unmapped(self._radar_indoor_unmapped)
+            if self._radar_indoor_unmapped:
+                self._log("检测到大型室内平面图（当前离线地图包无该建筑楼层底图），已锚定入口位置防飞点。")
+
+    def _on_radar_toast(self, title: str, prefix: str) -> None:
+        if self._radar_overlay is not None:
+            self._radar_overlay.show_collect_toast(title, duration_s=3.5, prefix=prefix)
+
     def _on_radar_indoor_view_changed(self, scene, floor) -> None:
-        self._apply_indoor_view(scene, floor, sync_bigmap=False, toast=False)
+        self._apply_indoor_view(scene, floor, sync_bigmap=False, toast=False, manual=True)
         if scene is not None and floor is not None:
             self._log(f"小雷达已同步室内视图：{scene.name} · {floor.label}")
 
@@ -579,7 +636,7 @@ class MapRadarController(QObject):
             self._log(msg)
             return True, msg
 
-        # 当前在地表：1) 优先按玩家坐标寻找附近 220px 内有未收集点的室内入口
+        # 当前在地表：1) 优先按玩家坐标寻找附近 220px 内有未收集点的室内入口；其次不限收集状态
         chosen_scene = None
         chosen_floor = None
         if self._radar_last_pose is not None:
@@ -594,6 +651,11 @@ class MapRadarController(QObject):
             if hit is not None and hit[0].floors:
                 chosen_scene = hit[0]
                 chosen_floor = chosen_scene.floors[-1] if step < 0 else chosen_scene.floors[0]
+            else:
+                any_hit = find_nearest_indoor_scene_by_entry(self._radar_last_pose, scenes, threshold_px=220.0)
+                if any_hit is not None and any_hit[0].floors:
+                    chosen_scene = any_hit[0]
+                    chosen_floor = chosen_scene.floors[-1] if step < 0 else chosen_scene.floors[0]
 
         # 2) 若附近无入口，但当前追踪目标属于某室内场景，则直达该目标所在楼层
         if chosen_scene is None and self._radar_target_id:
@@ -1060,13 +1122,39 @@ class MapRadarController(QObject):
         f_was_down = False
         stable_vis_streak = 0
         static_streak = 0
+        fg_miss_streak = 0
+        was_fg_active = False
+        effective_in_hud = False
+        hud_miss_streak = 0
         last_emit_sig = None
         pending_collect: tuple[str, str, int, float, tuple[str, ...]] | None = None
         last_obtained_probe_m = 0.0
         last_obtained_id = ""
         last_lp_toast_id = ""
+        indoor_localizers: dict[str, IndoorFloorLocalizer] = {}
+        indoor_style_streak = 0
+        surface_style_streak = 0
+        last_bigmap_probe_t = 0.0
+        bigmap_calibrated_in_visit = False
+        hud_return_streak = 0
+        worker_scene = self._radar_indoor_scene
+        worker_floor = self._radar_indoor_floor
+        worker_unmapped = False
+        seen_manual_seq = self._radar_manual_indoor_seq
         try:
             while not self._radar_stop.is_set():
+                # 同步用户通过快捷键或 F9 手动切换的室内场景/楼层
+                cur_manual_seq = self._radar_manual_indoor_seq
+                if cur_manual_seq != seen_manual_seq:
+                    seen_manual_seq = cur_manual_seq
+                    worker_scene = self._radar_indoor_scene
+                    worker_floor = self._radar_indoor_floor
+                    worker_unmapped = False
+                    if worker_scene is not None and worker_scene.id in indoor_localizers:
+                        indoor_localizers[worker_scene.id].set_preferred_floor(
+                            worker_floor.id if worker_floor is not None else None
+                        )
+
                 st = fast_window_state(cur_hwnd) if cur_hwnd else None
                 if st is None:
                     wins = [w for w in find_game_windows(include_minimized=False)]
@@ -1095,9 +1183,23 @@ class MapRadarController(QObject):
                     is_fg, origin, csize = st
 
                 if not is_fg:
+                    # 若当前前台窗口是雷达浮窗自身（如按 F11 切交互态点击/拖动），视为仍在游戏中不隐藏
+                    ov_hwnd = self._radar_overlay_hwnd
+                    if ov_hwnd and get_foreground_window() == ov_hwnd:
+                        is_fg = True
+
+                if not is_fg:
+                    fg_miss_streak += 1
+                    # 前台状态防抖：单帧焦点瞬变（系统通知/输入法/游戏切图）绝不立刻隐藏浮窗，连续 2 帧确认才淡出
+                    if was_fg_active and fg_miss_streak < 2:
+                        time.sleep(0.15)
+                        continue
+                    was_fg_active = False
                     f_was_down = False
                     stable_vis_streak = 0
                     static_streak = 0
+                    effective_in_hud = False
+                    hud_miss_streak = 0
                     sig_bg = (None, False, False, False, origin, csize)
                     if last_emit_sig != sig_bg:
                         last_emit_sig = sig_bg
@@ -1105,11 +1207,18 @@ class MapRadarController(QObject):
                     time.sleep(0.25)
                     continue
 
+                fg_miss_streak = 0
+                was_fg_active = True
+
                 t_start = time.perf_counter()
-                in_hud = False
+                now_m = time.monotonic()
+                raw_in_hud = False
                 pose = None
                 cur_frame_img = None
                 prev_pose_obj = loc.last_pose
+                grab_black = False
+                grab_failed = False
+                bm_hit_this_frame = False
                 try:
                     # 2K/4K 高分屏下跳过整帧 1080p 重采样，由 crop_minimap_circle 仅缩放左上角小地图块
                     if getattr(source, "kind", "") == "wgc":
@@ -1119,29 +1228,257 @@ class MapRadarController(QObject):
                     cur_frame_img = frame.image
                     patch, mask = crop_minimap_circle(cur_frame_img, loc.cfg)
                     if stable_vis_streak > 0 and (stable_vis_streak % 3) != 0:
-                        in_hud = True
+                        raw_in_hud = True
                     else:
-                        in_hud = is_minimap_patch_visible(patch)
-                    if in_hud:
-                        pose = loc.localize(patch, mask)
+                        raw_in_hud = is_minimap_patch_visible(patch, relaxed=effective_in_hud)
+                    if raw_in_hud:
+                        hud_return_streak = min(hud_return_streak + 1, 10)
+                        if hud_return_streak >= 3:
+                            bigmap_calibrated_in_visit = False
+                        is_indoor_patch = is_indoor_minimap_style(patch, mask)
+                        if is_indoor_patch:
+                            indoor_style_streak = min(indoor_style_streak + 1, 60)
+                            surface_style_streak = 0
+                            # 连续 2 帧为室内平面图且尚未绑定场景时：
+                            # 仅在紧邻已知下水道入口（<=75px ≈ 25m）时自动切入；
+                            # 严禁跨 4 个下水道做无先验盲猜（环河警局等无底图建筑直角走廊会误匹配到其他城区下水道！），
+                            # 初始在室内或传送进下水道时引导玩家按一下游戏 M 大地图实现 100% 零误判精准校准。
+                            if worker_scene is None and indoor_style_streak >= 2 and meta.indoor_scenes:
+                                en_match = find_nearest_indoor_scene_by_entry(
+                                    loc.last_pose,
+                                    meta.indoor_scenes,
+                                    threshold_px=75.0,
+                                )
+                                if en_match is not None and en_match[0].floors:
+                                    worker_scene = en_match[0]
+                                    worker_floor = worker_scene.floors[0]
+                                    worker_unmapped = False
+                                    self._bridge.radar_indoor_sync.emit(worker_scene, worker_floor, False)
+
+                            if worker_scene is not None:
+                                iloc = indoor_localizers.get(worker_scene.id)
+                                if iloc is None:
+                                    iloc = IndoorFloorLocalizer(pack, worker_scene, loc.cfg)
+                                    indoor_localizers[worker_scene.id] = iloc
+                                hint_xy = (loc.last_pose.x, loc.last_pose.y) if loc.last_pose is not None else None
+                                in_res = iloc.localize(
+                                    patch,
+                                    mask,
+                                    preferred_floor_id=(worker_floor.id if worker_floor is not None else None),
+                                    hint_world_xy=hint_xy,
+                                )
+                                if in_res is not None:
+                                    hit_fl, in_pose = in_res
+                                    # 多层下水道（如中心环塔 B1~B4 底图 99% 重叠）智能楼层吸附：
+                                    # 若当前命中楼层附近 140px 内无未收集点，但同场景另一楼层在 90px 内有未收集点，自动吸附至有点的楼层
+                                    if (
+                                        len(worker_scene.floors) > 1
+                                        and now_m >= self._radar_manual_indoor_until
+                                    ):
+                                        cur_has_near = any(
+                                            m.indoor_scene_id == worker_scene.id
+                                            and m.indoor_floor_id == hit_fl.id
+                                            and m.id not in self._radar_progress.collected
+                                            and abs(m.x - in_pose.x) <= 140.0
+                                            and abs(m.y - in_pose.y) <= 140.0
+                                            and math.hypot(m.x - in_pose.x, m.y - in_pose.y) <= 140.0
+                                            for m in markers
+                                        )
+                                        if not cur_has_near:
+                                            best_alt: tuple[float, str] | None = None
+                                            for m in markers:
+                                                if (
+                                                    m.indoor_scene_id != worker_scene.id
+                                                    or not m.indoor_floor_id
+                                                    or m.indoor_floor_id == hit_fl.id
+                                                    or m.id in self._radar_progress.collected
+                                                ):
+                                                    continue
+                                                dx_m, dy_m = m.x - in_pose.x, m.y - in_pose.y
+                                                if abs(dx_m) > 95.0 or abs(dy_m) > 95.0:
+                                                    continue
+                                                dm = math.hypot(dx_m, dy_m)
+                                                if dm <= 95.0 and (best_alt is None or dm < best_alt[0]):
+                                                    best_alt = (dm, m.indoor_floor_id)
+                                            if best_alt is not None:
+                                                alt_fl = next((f for f in worker_scene.floors if f.id == best_alt[1]), None)
+                                                if alt_fl is not None:
+                                                    hit_fl = alt_fl
+                                    pose = in_pose
+                                    loc.set_external_pose(in_pose)
+                                    if worker_unmapped or worker_floor is None or hit_fl.id != worker_floor.id:
+                                        worker_floor = hit_fl
+                                        worker_unmapped = False
+                                        self._bridge.radar_indoor_sync.emit(worker_scene, worker_floor, False)
+                                else:
+                                    # 室内楼层暂未匹配到时仅刷新朝向，严禁回退地表盲搜飞点
+                                    loc.update_heading_only(patch)
+                            elif indoor_style_streak >= 2:
+                                # 无楼层底图的大型建筑室内（如环河警局）：锚定入口前最后可靠坐标并仅更新朝向
+                                if not worker_unmapped:
+                                    worker_unmapped = True
+                                    self._bridge.radar_indoor_sync.emit(None, None, True)
+                                loc.update_heading_only(patch)
+                            else:
+                                # 室内过渡首帧仅做局部追踪，禁止金字塔盲搜防飞点
+                                pose = loc.localize(patch, mask, allow_pyramid_fallback=False)
+                        else:
+                            indoor_style_streak = 0
+                            # 当前已在室内模式时，禁止地表金字塔盲搜（防止大黄圈偶发抖动把玩家拉飞到海边暗区）
+                            allow_pyr = (worker_scene is None) and (not worker_unmapped)
+                            pose = loc.localize(patch, mask, allow_pyramid_fallback=allow_pyr)
+                            if pose is not None:
+                                surface_style_streak = min(surface_style_streak + 1, 60)
+                                if worker_unmapped:
+                                    worker_unmapped = False
+                                    self._bridge.radar_indoor_sync.emit(None, None, False)
+                                elif (
+                                    worker_scene is not None
+                                    and surface_style_streak >= 2
+                                    and now_m >= self._radar_manual_indoor_until
+                                ):
+                                    if worker_scene.id in indoor_localizers:
+                                        indoor_localizers[worker_scene.id].reset()
+                                    worker_scene = None
+                                    worker_floor = None
+                                    self._bridge.radar_indoor_sync.emit(None, None, False)
+                            else:
+                                surface_style_streak = 0
+                    else:
+                        hud_return_streak = 0
+                        if (
+                            not bigmap_calibrated_in_visit
+                            and cur_frame_img is not None
+                            and (now_m - last_bigmap_probe_t) >= 0.55
+                        ):
+                            # 玩家在游戏内按 M 打开大地图时，静默无感校准：OCR 读城区+楼层 + ORB 秒定精确世界坐标
+                            last_bigmap_probe_t = now_m
+                            try:
+                                if lazy_ocr is None:
+                                    from svhp.vision import get_default_ocr_engine
+
+                                    lazy_ocr = get_default_ocr_engine()
+                                is_bm, bm_sc, bm_fl, bm_lbl = parse_ingame_big_map_hint(
+                                    cur_frame_img,
+                                    lazy_ocr,
+                                    meta.indoor_scenes,
+                                )
+                                if is_bm:
+                                    bm_hit_this_frame = True
+                                    bigmap_calibrated_in_visit = True
+                                    bm_xy = loc.localize_ingame_big_map(cur_frame_img)
+                                    prev_th = loc.last_pose.theta_deg if loc.last_pose is not None else 0.0
+                                    if bm_sc is not None and bm_fl is not None:
+                                        worker_scene = bm_sc
+                                        worker_floor = bm_fl
+                                        worker_unmapped = False
+                                        iloc = indoor_localizers.get(bm_sc.id)
+                                        if iloc is None:
+                                            iloc = IndoorFloorLocalizer(pack, bm_sc, loc.cfg)
+                                            indoor_localizers[bm_sc.id] = iloc
+                                        if bm_xy is not None:
+                                            seeded = iloc.seed_world_pose(bm_fl, (bm_xy[0], bm_xy[1]), theta_deg=prev_th)
+                                            if seeded is not None:
+                                                loc.set_external_pose(seeded)
+                                                pose = seeded
+                                            self._bridge.log_line.emit(
+                                                f"已通过游戏大地图校准：{bm_sc.name}·{bm_fl.label} ({int(round(bm_xy[0]))}, {int(round(bm_xy[1]))}，内点 {bm_xy[2]})",
+                                                logging.INFO,
+                                            )
+                                            self._bridge.radar_toast.emit(f"{bm_sc.name}·{bm_fl.label}", "🎯 已校准")
+                                        else:
+                                            iloc.set_preferred_floor(bm_fl.id)
+                                            self._bridge.log_line.emit(
+                                                f"已通过游戏大地图锁定楼层：{bm_sc.name}·{bm_fl.label}",
+                                                logging.INFO,
+                                            )
+                                            self._bridge.radar_toast.emit(f"{bm_sc.name}·{bm_fl.label}", "🎯 锁定层")
+                                        self._bridge.radar_indoor_sync.emit(worker_scene, worker_floor, False)
+                                    elif bm_lbl:
+                                        # 环河警局等无楼层底图的大型建筑室内：彻底清空旧下水道状态并锚定真实建筑坐标
+                                        if worker_scene is not None and worker_scene.id in indoor_localizers:
+                                            indoor_localizers[worker_scene.id].reset()
+                                        worker_scene = None
+                                        worker_floor = None
+                                        worker_unmapped = True
+                                        if bm_xy is not None:
+                                            cal_p = RadarPose(bm_xy[0], bm_xy[1], prev_th, 0.95, "bigmap_cal")
+                                            loc.set_external_pose(cal_p)
+                                            pose = cal_p
+                                            self._bridge.log_line.emit(
+                                                f"已通过游戏大地图校准室内建筑：{bm_lbl} ({int(round(bm_xy[0]))}, {int(round(bm_xy[1]))})",
+                                                logging.INFO,
+                                            )
+                                            self._bridge.radar_toast.emit(bm_lbl, "🎯 已校准")
+                                        self._bridge.radar_indoor_sync.emit(None, None, True)
+                                    elif bm_xy is not None:
+                                        # 地表大地图校准
+                                        cal_p = RadarPose(bm_xy[0], bm_xy[1], prev_th, 0.95, "bigmap_cal")
+                                        loc.set_external_pose(cal_p)
+                                        pose = cal_p
+                                        if worker_scene is not None or worker_unmapped:
+                                            if worker_scene is not None and worker_scene.id in indoor_localizers:
+                                                indoor_localizers[worker_scene.id].reset()
+                                            worker_scene = None
+                                            worker_floor = None
+                                            worker_unmapped = False
+                                            self._bridge.radar_indoor_sync.emit(None, None, False)
+                                        self._bridge.log_line.emit(
+                                            f"已通过游戏大地图校准地表位置：({int(round(bm_xy[0]))}, {int(round(bm_xy[1]))}，内点 {bm_xy[2]})",
+                                            logging.INFO,
+                                        )
+                                        self._bridge.radar_toast.emit(
+                                            f"({int(round(bm_xy[0]))}, {int(round(bm_xy[1]))})",
+                                            "🎯 已校准",
+                                        )
+                            except Exception:
+                                pass
+                except BlackFrameError:
+                    pose = None
+                    grab_black = True
                 except Exception:
                     pose = None
-                tracking_ok = in_hud and (pose is not None)
+                    grab_failed = True
+
+                # HUD 可见性迟滞去抖：
+                # - 抓到黑屏切图或确认打开游戏大地图(M)时立即缩胶囊；
+                # - 跑图偶发抓图异常或单帧阴影/特效遮挡金环时，需连续 4 帧未见小地图才缩胶囊，彻底消除闪烁！
+                if raw_in_hud:
+                    hud_miss_streak = 0
+                    effective_in_hud = True
+                elif grab_black or bm_hit_this_frame or bigmap_calibrated_in_visit:
+                    hud_miss_streak = 4
+                    effective_in_hud = False
+                else:
+                    hud_miss_streak += 1
+                    if hud_miss_streak >= 4:
+                        effective_in_hud = False
+
+                tracking_ok = raw_in_hud and (pose is not None)
                 if tracking_ok:
                     stable_vis_streak = min(stable_vis_streak + 1, 300)
                     if pose is prev_pose_obj:
                         static_streak = min(static_streak + 1, 60)
                     else:
                         static_streak = 0
-                else:
+                elif not grab_failed:
                     stable_vis_streak = 0
                     static_streak = 0
                 shown_pose = pose if pose is not None else loc.last_pose
+                in_hud = effective_in_hud
 
                 f_down = is_vk_pressed(ord("F"))
                 f_pressed = f_down and not f_was_down
                 f_was_down = f_down
                 now_m = time.monotonic()
+
+                in_indoor_ctx = worker_scene is not None and worker_floor is not None
+                auto_markers = (
+                    [m for m in markers if m.indoor_scene_id == worker_scene.id]
+                    if in_indoor_ctx
+                    else markers
+                )
+                auto_hide_indoor = False if in_indoor_ctx else self._radar_hide_indoor
 
                 if pending_collect is not None and now_m >= pending_collect[3] and cur_frame_img is not None:
                     mid, mname, mdist, _, words = pending_collect
@@ -1154,11 +1491,11 @@ class MapRadarController(QObject):
                 elif f_pressed and in_hud and shown_pose is not None and cur_frame_img is not None:
                     cand = pick_auto_collect_candidate(
                         shown_pose,
-                        markers,
+                        auto_markers,
                         self._radar_progress.collected,
                         target_id=self._radar_target_id,
                         radius_px=AUTO_COLLECT_RADIUS_PX,
-                        hide_indoor=self._radar_hide_indoor,
+                        hide_indoor=auto_hide_indoor,
                         skipped_ids=self._radar_progress.skipped,
                         enabled_cats=(self._radar_enabled_cats if self._radar_sync_filter else None),
                         enabled_item_ids=(self._radar_enabled_item_ids if self._radar_sync_filter else None),
@@ -1181,73 +1518,77 @@ class MapRadarController(QObject):
                             except Exception:
                                 pass
                 elif (
-                    in_hud
-                    and shown_pose is not None
+                    shown_pose is not None
                     and cur_frame_img is not None
                     and (now_m - last_obtained_probe_m) >= 0.55
                 ):
                     sync_cats_p = self._radar_enabled_cats if self._radar_sync_filter else None
                     sync_items_p = self._radar_enabled_item_ids if self._radar_sync_filter else None
-                    lp_cand = pick_lost_package_candidate(
-                        shown_pose,
-                        markers,
-                        self._radar_progress.collected,
-                        target_id=self._radar_target_id,
-                        radius_px=PICKUP_TOAST_COLLECT_RADIUS_PX,
-                        hide_indoor=self._radar_hide_indoor,
-                        skipped_ids=self._radar_progress.skipped,
-                        enabled_cats=sync_cats_p,
-                        enabled_item_ids=sync_items_p,
-                    )
-                    if lp_cand is None:
-                        last_lp_toast_id = ""
-                    elif lp_cand[0].id != last_lp_toast_id:
-                        last_obtained_probe_m = now_m
-                        try:
-                            if lazy_ocr is None:
-                                from svhp.vision import get_default_ocr_engine
+                    if in_hud:
+                        lp_cand = pick_lost_package_candidate(
+                            shown_pose,
+                            auto_markers,
+                            self._radar_progress.collected,
+                            target_id=self._radar_target_id,
+                            radius_px=PICKUP_TOAST_COLLECT_RADIUS_PX,
+                            hide_indoor=auto_hide_indoor,
+                            skipped_ids=self._radar_progress.skipped,
+                            enabled_cats=sync_cats_p,
+                            enabled_item_ids=sync_items_p,
+                        )
+                        if lp_cand is None:
+                            last_lp_toast_id = ""
+                        elif lp_cand[0].id != last_lp_toast_id:
+                            last_obtained_probe_m = now_m
+                            try:
+                                if lazy_ocr is None:
+                                    from svhp.vision import get_default_ocr_engine
 
-                                lazy_ocr = get_default_ocr_engine()
-                            if detect_lost_package_toast(cur_frame_img, lazy_ocr):
-                                last_lp_toast_id = lp_cand[0].id
-                                self._bridge.radar_auto_collect.emit(
-                                    lp_cand[0].id,
-                                    lp_cand[0].name,
-                                    int(round(lp_cand[1])),
-                                )
-                                continue
-                        except Exception:
-                            pass
+                                    lazy_ocr = get_default_ocr_engine()
+                                if detect_lost_package_toast(cur_frame_img, lazy_ocr):
+                                    last_lp_toast_id = lp_cand[0].id
+                                    self._bridge.radar_auto_collect.emit(
+                                        lp_cand[0].id,
+                                        lp_cand[0].name,
+                                        int(round(lp_cand[1])),
+                                    )
+                                    continue
+                            except Exception:
+                                pass
 
-                    obt_cand = pick_obtained_reward_candidate(
-                        shown_pose,
-                        markers,
-                        self._radar_progress.collected,
-                        target_id=self._radar_target_id,
-                        radius_px=OBTAINED_COLLECT_RADIUS_PX,
-                        hide_indoor=self._radar_hide_indoor,
-                        skipped_ids=self._radar_progress.skipped,
-                        enabled_cats=sync_cats_p,
-                        enabled_item_ids=sync_items_p,
-                    )
-                    if obt_cand is None:
-                        last_obtained_id = ""
-                    elif obt_cand[0].id != last_obtained_id:
-                        last_obtained_probe_m = now_m
-                        try:
-                            if lazy_ocr is None:
-                                from svhp.vision import get_default_ocr_engine
+                    # 「已获得」结算横幅：打开密码保险箱/觅闻锁箱或播开箱特写时小地图会暂时隐藏 (in_hud=False)，
+                    # 因此只要不在游戏大地图界面，无论 in_hud 真假均允许检测「已获得」横幅并同时覆盖宝箱与解谜点位
+                    if in_hud or not bigmap_calibrated_in_visit:
+                        obt_cand = pick_obtained_reward_candidate(
+                            shown_pose,
+                            auto_markers,
+                            self._radar_progress.collected,
+                            target_id=self._radar_target_id,
+                            radius_px=OBTAINED_COLLECT_RADIUS_PX,
+                            hide_indoor=auto_hide_indoor,
+                            skipped_ids=self._radar_progress.skipped,
+                            enabled_cats=sync_cats_p,
+                            enabled_item_ids=sync_items_p,
+                            include_chests=True,
+                        )
+                        if obt_cand is None:
+                            last_obtained_id = ""
+                        elif obt_cand[0].id != last_obtained_id:
+                            last_obtained_probe_m = now_m
+                            try:
+                                if lazy_ocr is None:
+                                    from svhp.vision import get_default_ocr_engine
 
-                                lazy_ocr = get_default_ocr_engine()
-                            if detect_obtained_banner(cur_frame_img, lazy_ocr):
-                                last_obtained_id = obt_cand[0].id
-                                self._bridge.radar_auto_collect.emit(
-                                    obt_cand[0].id,
-                                    obt_cand[0].name,
-                                    int(round(obt_cand[1])),
-                                )
-                        except Exception:
-                            pass
+                                    lazy_ocr = get_default_ocr_engine()
+                                if detect_obtained_banner(cur_frame_img, lazy_ocr):
+                                    last_obtained_id = obt_cand[0].id
+                                    self._bridge.radar_auto_collect.emit(
+                                        obt_cand[0].id,
+                                        obt_cand[0].name,
+                                        int(round(obt_cand[1])),
+                                    )
+                            except Exception:
+                                pass
 
                 if cur_frame_img is not None:
                     prev_frame_img = cur_frame_img
@@ -1327,6 +1668,10 @@ class MapRadarController(QObject):
                 hide_skipped=self._radar_hide_skipped,
             )
         self._radar_overlay.set_clickthrough(True)
+        try:
+            self._radar_overlay_hwnd = int(self._radar_overlay.winId())
+        except Exception:
+            self._radar_overlay_hwnd = 0
         if self._radar_bigmap is not None:
             self._radar_bigmap.set_data(self._radar_pack, world_bgr, self._radar_markers, self._radar_meta)
         self._radar_last_render_key = None
@@ -1390,19 +1735,39 @@ class MapRadarController(QObject):
         else:
             sync_cats = self._radar_enabled_cats if self._radar_sync_filter else None
             sync_items = self._radar_enabled_item_ids if self._radar_sync_filter else None
+            in_indoor_pv = self._radar_indoor_scene is not None and self._radar_indoor_floor is not None
+            pv_candidates = (
+                [m for m in self._radar_markers if m.indoor_scene_id == self._radar_indoor_scene.id]
+                if in_indoor_pv
+                else self._radar_markers
+            )
             preview_hit = None if dec.compact else pick_preview_marker(
                 lp,
-                self._radar_markers,
+                pv_candidates,
                 self._radar_progress.collected,
                 target_id=self._radar_target_id,
                 threshold_px=RADAR_PREVIEW_DIST_PX,
-                hide_indoor=(False if self._radar_indoor_floor is not None else self._radar_hide_indoor),
+                hide_indoor=(False if in_indoor_pv else self._radar_hide_indoor),
                 skipped_ids=self._radar_progress.skipped,
                 enabled_cats=sync_cats,
                 enabled_item_ids=sync_items,
                 include_explore=self._radar_sync_filter,
             )
             preview_id = preview_hit[0].id if preview_hit is not None else None
+            # 预览展开迟滞（进 <=70px 展开，退 >84px 才收起），消除临界距离跑动时浮窗高度 346↔542 来回抽动
+            if (
+                preview_id is None
+                and not dec.compact
+                and lp is not None
+                and self._preview_cache_id
+                and not self._preview_cache_id.startswith("entry:")
+                and self._preview_cache_id not in self._radar_progress.collected
+                and self._preview_cache_id not in self._radar_progress.skipped
+            ):
+                prev_m = next((m for m in pv_candidates if m.id == self._preview_cache_id), None)
+                if prev_m is not None and prev_m.image_rel:
+                    if math.hypot(prev_m.x - lp.x, prev_m.y - lp.y) <= (RADAR_PREVIEW_DIST_PX + 14.0):
+                        preview_id = prev_m.id
             if preview_id is None and not dec.compact and self._radar_indoor_floor is None and self._radar_meta.indoor_scenes:
                 en_hit = pick_nearby_indoor_entry(
                     lp,
@@ -1430,10 +1795,16 @@ class MapRadarController(QObject):
             self._radar_hide_indoor,
             self._radar_sync_filter,
             indoor_key,
+            self._radar_indoor_unmapped,
             self._radar_overlay.clickthrough,
             int(round(self._radar_view_radius_px)),
         )
+        now_top = time.monotonic()
         if self._radar_last_render_key == rkey and self._radar_overlay.isVisible():
+            if game_fg and (now_top - self._radar_last_topmost_t) >= 2.0:
+                self._radar_last_topmost_t = now_top
+                if hasattr(self._radar_overlay, "ensure_topmost"):
+                    self._radar_overlay.ensure_topmost()
             return
         self._radar_last_render_key = rkey
 
@@ -1494,9 +1865,20 @@ class MapRadarController(QObject):
             skipped_ids=self._radar_progress.skipped,
             user_notes=self._radar_progress.notes,
         )
-        if not self._radar_overlay.isVisible():
+        was_visible = self._radar_overlay.isVisible()
+        if not was_visible:
             self._radar_overlay.show()
             self._radar_overlay.set_clickthrough(self._radar_overlay.clickthrough)
+            try:
+                self._radar_overlay_hwnd = int(self._radar_overlay.winId())
+            except Exception:
+                pass
+            self._radar_last_topmost_t = now_top
+        elif (self._radar_was_compact and not dec.compact) or (game_fg and (now_top - self._radar_last_topmost_t) >= 2.0):
+            if hasattr(self._radar_overlay, "ensure_topmost"):
+                self._radar_overlay.ensure_topmost()
+            self._radar_last_topmost_t = now_top
+        self._radar_was_compact = bool(dec.compact)
 
     def _pick_quick_hotkey_target(self):
         """穿透态 mark/skip 快捷键选点：优先 ≤90px 内追踪目标，否则在全筛选可见点位中平层优先取最近。"""
@@ -1514,17 +1896,13 @@ class MapRadarController(QObject):
             t = next((x for x in self._radar_markers if x.id == self._radar_target_id), None)
             if t is not None and (
                 not in_indoor
-                or (t.indoor_scene_id == self._radar_indoor_scene.id and t.indoor_floor_id == self._radar_indoor_floor.id)
+                or t.indoor_scene_id == self._radar_indoor_scene.id
             ):
                 td = math.hypot(t.x - pose.x, t.y - pose.y)
                 if td <= 90.0:
                     return (t, td)
         candidates = (
-            [
-                m for m in self._radar_markers
-                if m.indoor_scene_id == self._radar_indoor_scene.id
-                and m.indoor_floor_id == self._radar_indoor_floor.id
-            ]
+            [m for m in self._radar_markers if m.indoor_scene_id == self._radar_indoor_scene.id]
             if in_indoor
             else self._radar_markers
         )

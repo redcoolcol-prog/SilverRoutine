@@ -3452,3 +3452,167 @@ def test_after_shopping_unlock_npc_and_aim_at_exit():
     )
     assert nav.last_target_kind == "战斗" and nav.unstuck_used_in_room == 1
     assert backend.actions and all(a["kind"] == "move_rel" and a["dx"] > 0 for a in backend.actions)
+
+
+def test_checkout_back_of_blue_portal_triggers_bypass_then_unstuck_and_exits():
+    """回归：12/12 终局走到蓝门背面（无退房浮标、仅有蓝门色块与门顶钩索提示）时，
+    应先执行分级物理绕门（右绕/左绕/大退并冷却蓝门盲吸），穷尽后自动 ESC→脱离卡死复位并成功退房。"""
+    blue_img = _blank_frame()
+    # 在画面正中绘制 12/12 发光蓝门矩形（BGR: 高 B/G）
+    blue_img[300:640, 860:1040] = (235, 175, 45)
+    plain_img = _blank_frame()
+
+    hud = [
+        ("进度", _box(77, 131), 0.99),
+        ("12/12", _box(93, 167), 0.99),
+        ("交互后结算本局", _box(150, 306), 0.99),
+    ]
+    back_of_door = [*hud, ("钩索", _box(940, 220), 0.95)]
+    pause_menu = [
+        ("暂停中", _box(160, 80), 0.99),
+        ("继续", _box(190, 860), 0.99),
+        ("退出战斗", _box(190, 985), 0.99),
+        ("脱离卡死", _box(1786, 986), 0.99),
+    ]
+    front_prompt = [*hud, ("退房离店", _box(1060, 560), 0.99)]
+
+    state = {"phase": "back"}
+
+    class _DynamicCheckoutSource:
+        def __init__(self, ocr_ref: _ScriptedOcr) -> None:
+            self._ocr = ocr_ref
+            self.frames = 0
+
+        def grab(self) -> CapturedFrame:
+            self.frames += 1
+            if state["phase"] == "back":
+                img, lines = blue_img, back_of_door
+            elif state["phase"] == "pause":
+                img, lines = plain_img, pause_menu
+            else:
+                img, lines = plain_img, front_prompt
+            self._ocr.entries = lines
+            return CapturedFrame(
+                image=img,
+                client_image=img,
+                transform=CanvasTransform.identity(1920, 1080),
+                source="test",
+            )
+
+        def close(self) -> None:
+            pass
+
+    class _ReactorInput(DryRunInput):
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if key == "ESC" and state["phase"] == "back":
+                state["phase"] = "pause"
+
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if state["phase"] == "pause" and x >= 1600 and y >= 900:
+                state["phase"] = "front"
+
+    ocr = _ScriptedOcr()
+    backend = _ReactorInput()
+    ctx = BotContext(
+        _DynamicCheckoutSource(ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=True,
+        stop_check=lambda: False,
+        **_fast_time_kwargs(),
+    )
+    run_hilbert(
+        ctx,
+        HilbertConfig(start_mode="in_game", incentive_mode="skip", auto_claim_rewards=False),
+        max_loops=25,
+    )
+
+    held_keys = [a["key"] for a in backend.actions if a["kind"] == "key_down"]
+    pressed_keys = [a["key"] for a in backend.actions if a["kind"] == "press"]
+    clicks = [(a["x"], a["y"]) for a in backend.actions if a["kind"] == "click"]
+
+    # 1) 分级物理绕门：依次执行过右绕 (S+D) 与左绕 (S+A)
+    assert "S" in held_keys and "D" in held_keys and "A" in held_keys
+    # 2) 穷尽 3 轮绕门后主动按 ESC 并点击「脱离卡死」复位
+    assert "ESC" in pressed_keys
+    assert any(x >= 1600 and y >= 900 for x, y in clicks)
+    # 3) 复位到达门正面后按 F 退房（此前绝未在门背面误按 F 触发钩索）
+    assert "F" in pressed_keys
+    assert pressed_keys.index("ESC") < pressed_keys.index("F")
+
+
+def test_checkout_timeout_triggers_pause_unstuck_escape():
+    """回归：12/12 终局大厅累计超过 45s 仍未触发退房时，自动触发 ESC→脱离卡死复位。"""
+    img = _blank_frame()
+    hud = [
+        ("进度", _box(77, 131), 0.99),
+        ("12/12", _box(93, 167), 0.99),
+        ("交互后结算本局", _box(150, 306), 0.99),
+    ]
+    pause_menu = [
+        ("暂停中", _box(160, 80), 0.99),
+        ("继续", _box(190, 860), 0.99),
+        ("脱离卡死", _box(1786, 986), 0.99),
+    ]
+    front_prompt = [*hud, ("退房离店", _box(1060, 560), 0.99)]
+
+    t_box = [0.0]
+
+    def _clock() -> float:
+        t_box[0] += 8.0
+        return t_box[0]
+
+    state = {"phase": "lost"}
+
+    class _Src:
+        def __init__(self, ocr_ref: _ScriptedOcr) -> None:
+            self._ocr = ocr_ref
+
+        def grab(self) -> CapturedFrame:
+            lines = hud if state["phase"] == "lost" else (pause_menu if state["phase"] == "pause" else front_prompt)
+            self._ocr.entries = lines
+            return CapturedFrame(
+                image=img,
+                client_image=img,
+                transform=CanvasTransform.identity(1920, 1080),
+                source="test",
+            )
+
+        def close(self) -> None:
+            pass
+
+    class _Inp(DryRunInput):
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if key == "ESC" and state["phase"] == "lost":
+                state["phase"] = "pause"
+
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if state["phase"] == "pause" and x >= 1600 and y >= 900:
+                state["phase"] = "front"
+
+    ocr = _ScriptedOcr()
+    backend = _Inp()
+    ctx = BotContext(
+        _Src(ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=True,
+        stop_check=lambda: False,
+        sleep_fn=lambda _s: None,
+        clock_fn=_clock,
+    )
+    run_hilbert(
+        ctx,
+        HilbertConfig(start_mode="in_game", incentive_mode="skip", auto_claim_rewards=False),
+        max_loops=12,
+    )
+    pressed = [a["key"] for a in backend.actions if a["kind"] == "press"]
+    clicks = [(a["x"], a["y"]) for a in backend.actions if a["kind"] == "click"]
+    assert "ESC" in pressed
+    assert any(x >= 1600 and y >= 900 for x, y in clicks)
+    assert "F" in pressed
+    assert pressed.index("ESC") < pressed.index("F")

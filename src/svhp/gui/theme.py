@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPainterPath, QPalette, QPen, QPolygonF
 
 
 @dataclass(frozen=True)
@@ -231,6 +231,122 @@ def set_liquid_glass(enabled: bool) -> None:
     _LIQUID_GLASS = bool(enabled)
 
 
+def build_palette(theme_id: str | None = None) -> QPalette:
+    """根据当前主题构建完整 QPalette，避免 Windows 11 系统深色模式劫持弹出列表/菜单底色。"""
+    tid = normalize_theme_id(theme_id or _CURRENT_THEME_ID)
+    spec = THEMES[tid]
+    pal = QPalette()
+
+    win_bg = qc(spec.night)
+    base_bg = qc(spec.navy if spec.is_light else spec.night)
+    alt_bg = qc(spec.ink if spec.is_light else spec.navy)
+    btn_bg = qc(spec.navy)
+    text_fg = qc(spec.ivory)
+    muted_fg = qc(spec.mist)
+    hi_bg = qc(spec.royal)
+    hi_fg = qc(spec.ivory if spec.is_light else spec.gold_hi)
+    tip_bg = qc(spec.navy if spec.is_light else spec.night)
+    tip_fg = qc(spec.gold_hi)
+    link_fg = qc(spec.gold)
+
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        pal.setColor(group, QPalette.ColorRole.Window, win_bg)
+        pal.setColor(group, QPalette.ColorRole.WindowText, text_fg)
+        pal.setColor(group, QPalette.ColorRole.Base, base_bg)
+        pal.setColor(group, QPalette.ColorRole.AlternateBase, alt_bg)
+        pal.setColor(group, QPalette.ColorRole.ToolTipBase, tip_bg)
+        pal.setColor(group, QPalette.ColorRole.ToolTipText, tip_fg)
+        pal.setColor(group, QPalette.ColorRole.Text, text_fg)
+        pal.setColor(group, QPalette.ColorRole.Button, btn_bg)
+        pal.setColor(group, QPalette.ColorRole.ButtonText, text_fg)
+        pal.setColor(group, QPalette.ColorRole.BrightText, qc(spec.gold_hi))
+        pal.setColor(group, QPalette.ColorRole.Highlight, hi_bg)
+        pal.setColor(group, QPalette.ColorRole.HighlightedText, hi_fg)
+        pal.setColor(group, QPalette.ColorRole.Link, link_fg)
+        pal.setColor(group, QPalette.ColorRole.PlaceholderText, muted_fg)
+
+    dis_bg = qc("#EEF2F1" if spec.is_light else spec.night)
+    dis_fg = qc(spec.mist, 145)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Window, win_bg)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, dis_fg)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, dis_bg)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.AlternateBase, dis_bg)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, dis_fg)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, dis_bg)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, dis_fg)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Highlight, qc(spec.silver_lo, 90))
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.HighlightedText, dis_fg)
+    return pal
+
+
+def apply_app_theme(
+    app=None,
+    *,
+    theme_id: str | None = None,
+    liquid_glass: bool | None = None,
+) -> QPalette:
+    """将 Fusion 风格与当前主题 QPalette 同步到 QApplication，彻底杜绝 Windows 深色弹出层色差。"""
+    from PySide6.QtWidgets import QApplication, QComboBox
+
+    tid = normalize_theme_id(theme_id or _CURRENT_THEME_ID)
+    pal = build_palette(tid)
+    target_app = app if app is not None else QApplication.instance()
+    if isinstance(target_app, QApplication):
+        try:
+            cur_style = target_app.style()
+            if cur_style is None or cur_style.objectName().lower() != "fusion":
+                target_app.setStyle("Fusion")
+        except Exception:
+            pass
+        try:
+            target_app.setPalette(pal)
+        except Exception:
+            pass
+        # 同步刷新所有已存在 QComboBox 的弹出列表及弹出容器窗口调色板，避免残留旧主题底色
+        try:
+            popup_qss = _combo_popup_stylesheet(tid)
+            for top in target_app.topLevelWidgets():
+                for cb in top.findChildren(QComboBox):
+                    view = cb.view()
+                    if view is not None:
+                        view.setPalette(pal)
+                        view.setStyleSheet(popup_qss)
+                        vp = view.viewport()
+                        if vp is not None:
+                            vp.setPalette(pal)
+                            vp.update()
+                        popup_win = view.window()
+                        if popup_win is not None and popup_win is not top:
+                            popup_win.setPalette(pal)
+                            popup_win.update()
+        except Exception:
+            pass
+    return pal
+
+
+def _combo_popup_stylesheet(theme_id: str | None = None) -> str:
+    """生成 QComboBox 弹出列表专用样式（兼顾浅色与深色主题的清晰对比度）。"""
+    tid = normalize_theme_id(theme_id or _CURRENT_THEME_ID)
+    spec = THEMES[tid]
+    popup_bg = spec.navy if spec.is_light else spec.night
+    hover_bg = "#EAF2F2" if spec.is_light else spec.navy
+    sel_text = spec.ivory if spec.is_light else spec.gold_hi
+    return (
+        f"QAbstractItemView, QListView {{"
+        f" background-color: {popup_bg}; color: {spec.ivory};"
+        f" border: 1px solid {spec.gold};"
+        f" selection-background-color: {spec.royal}; selection-color: {sel_text};"
+        f" outline: none; padding: 3px; }}"
+        f"QAbstractItemView::item, QListView::item {{"
+        f" background-color: {popup_bg}; color: {spec.ivory};"
+        f" min-height: 24px; padding: 4px 10px; border-radius: 4px; }}"
+        f"QAbstractItemView::item:hover, QListView::item:hover {{"
+        f" background-color: {hover_bg}; color: {spec.gold_hi}; }}"
+        f"QAbstractItemView::item:selected, QListView::item:selected {{"
+        f" background-color: {spec.royal}; color: {sel_text}; }}"
+    )
+
+
 def qc(hex_color: str, alpha: int = 255) -> QColor:
     c = QColor(hex_color)
     c.setAlpha(alpha)
@@ -361,6 +477,8 @@ def stylesheet(*, liquid_glass: bool | None = None, theme_id: str | None = None)
         btn_hover_text = spec.ivory
         menu_bg = spec.navy
         menu_sep = _rgba(spec.gold, 55)
+        popup_bg = spec.navy
+        popup_hover_bg = "#EAF2F2"
         spin_fg = spec.gold_hi
         radius = "7px" if glass else "5px"
     else:
@@ -381,6 +499,8 @@ def stylesheet(*, liquid_glass: bool | None = None, theme_id: str | None = None)
         btn_hover_text = spec.ivory
         menu_bg = spec.navy
         menu_sep = _rgba(spec.gold, 85)
+        popup_bg = spec.night
+        popup_hover_bg = spec.navy
         spin_fg = spec.gold_hi
         radius = "7px" if glass else ("3px" if spec.frame_style == "chamfer" else "4px")
 
@@ -508,10 +628,50 @@ def stylesheet(*, liquid_glass: bool | None = None, theme_id: str | None = None)
     }}
     QComboBox::down-arrow:hover, QComboBox::down-arrow:on {{ image: url("{icons['down_hover']}"); }}
     QComboBox::down-arrow:disabled {{ image: url("{icons['down_disabled']}"); }}
+    QComboBoxPrivateContainer {{
+        background-color: {popup_bg};
+        border: 1px solid {spec.gold};
+        border-radius: 6px;
+        padding: 2px;
+    }}
     QComboBox QAbstractItemView {{
-        background: {spec.navy if spec.is_light else spec.night}; color: {spec.ivory}; border: 1px solid {spec.gold};
-        selection-background-color: {spec.royal}; selection-color: {sel_text};
-        outline: none; padding: 3px;
+        background-color: {popup_bg};
+        color: {spec.ivory};
+        border: 1px solid {spec.gold};
+        selection-background-color: {spec.royal};
+        selection-color: {sel_text};
+        outline: none;
+        padding: 3px;
+    }}
+    QComboBox QAbstractItemView::item {{
+        background-color: {popup_bg};
+        color: {spec.ivory};
+        min-height: 24px;
+        padding: 4px 10px;
+        border-radius: 4px;
+    }}
+    QComboBox QAbstractItemView::item:hover {{
+        background-color: {popup_hover_bg};
+        color: {spec.gold_hi};
+    }}
+    QComboBox QAbstractItemView::item:selected {{
+        background-color: {spec.royal};
+        color: {sel_text};
+    }}
+    QListWidget, QListView {{
+        background-color: {popup_bg};
+        color: {spec.ivory};
+        border: 1px solid {ctrl_border};
+        border-radius: {radius};
+        outline: none;
+    }}
+    QListWidget::item:hover, QListView::item:hover {{
+        background-color: {popup_hover_bg};
+        color: {spec.gold_hi};
+    }}
+    QListWidget::item:selected, QListView::item:selected {{
+        background-color: {spec.royal};
+        color: {sel_text};
     }}
     QSpinBox {{
         background: {ctrl_bg}; color: {spin_fg};

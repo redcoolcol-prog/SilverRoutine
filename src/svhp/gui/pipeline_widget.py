@@ -201,19 +201,31 @@ class _MiniActionButton(QPushButton):
 
     def __init__(self, text: str, tooltip: str = "", *, danger: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
+        self._danger = bool(danger)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(tooltip)
         self.setFixedHeight(24)
         self.setMinimumWidth(26)
         self.setFont(font("sans", 8.4, bold=True))
-        hover_color = "#F06A5A" if danger else T.GOLD_HI
-        hover_border = "#F06A5A" if danger else T.GOLD
-        self.setStyleSheet(
-            f"QPushButton {{ background: rgba(14, 21, 40, 150); color: {T.SILVER};"
-            f" border: 1px solid rgba(154, 169, 194, 72); border-radius: 4px; padding: 0 6px; }}"
-            f"QPushButton:hover {{ background: rgba(34, 52, 92, 195); color: {hover_color}; border-color: {hover_border}; }}"
-            f"QPushButton:disabled {{ color: rgba(138, 148, 174, 100); border-color: rgba(138, 148, 174, 38); }}"
-        )
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        hover_color = T.CRIMSON if self._danger else T.GOLD_HI
+        hover_border = T.CRIMSON if self._danger else T.GOLD
+        if T.is_light_theme():
+            self.setStyleSheet(
+                f"QPushButton {{ background: rgba(241, 245, 244, 220); color: {T.SILVER};"
+                f" border: 1px solid {T.SILVER_LO}; border-radius: 4px; padding: 0 6px; }}"
+                f"QPushButton:hover {{ background: {T.ROYAL}; color: {hover_color}; border-color: {hover_border}; }}"
+                f"QPushButton:disabled {{ color: rgba(82, 100, 105, 110); border-color: rgba(180, 194, 192, 120); }}"
+            )
+        else:
+            self.setStyleSheet(
+                f"QPushButton {{ background: rgba(14, 21, 40, 150); color: {T.SILVER};"
+                f" border: 1px solid rgba(154, 169, 194, 72); border-radius: 4px; padding: 0 6px; }}"
+                f"QPushButton:hover {{ background: rgba(34, 52, 92, 195); color: {hover_color}; border-color: {hover_border}; }}"
+                f"QPushButton:disabled {{ color: rgba(138, 148, 174, 100); border-color: rgba(138, 148, 174, 38); }}"
+            )
 
 
 class PipelineItemRow(QFrame):
@@ -498,13 +510,36 @@ class PipelineItemRow(QFrame):
         self.lbl_index.setStyleSheet(f"color:{T.GOLD if on else T.MIST}; background: transparent;")
         self.update()
 
+    def _style_param_box(self, box: QFrame) -> None:
+        if T.is_light_theme():
+            box.setStyleSheet(
+                f"QFrame#paramBox {{ background: rgba(235, 241, 240, 210);"
+                f" border: 1px solid {T.SILVER_LO}; border-radius: 6px; }}"
+            )
+        else:
+            box.setStyleSheet(
+                "QFrame#paramBox { background: rgba(8, 13, 28, 145);"
+                " border: 1px solid rgba(154, 169, 194, 58); border-radius: 6px; }"
+            )
+
+    def refresh_theme(self) -> None:
+        self._apply_enabled_visual()
+        if hasattr(self, "_param_box") and self._param_box is not None:
+            self._style_param_box(self._param_box)
+        if hasattr(self, "_cond_box") and self._cond_box is not None:
+            self._cond_box.setStyleSheet(
+                f"QFrame {{ background: {'rgba(233, 238, 236, 190)' if T.is_light_theme() else 'rgba(10, 16, 30, 145)'}; "
+                f"border: 1px solid {T.SILVER_LO}; border-radius: 6px; }}"
+            )
+        if hasattr(self, "_refresh_condition_badge"):
+            self._refresh_condition_badge()
+        self.update()
+
     def _build_param_panel(self, raw_params: dict[str, Any]) -> QWidget:
         box = QFrame()
         box.setObjectName("paramBox")
-        box.setStyleSheet(
-            "QFrame#paramBox { background: rgba(8, 13, 28, 145);"
-            " border: 1px solid rgba(154, 169, 194, 58); border-radius: 6px; }"
-        )
+        self._param_box = box
+        self._style_param_box(box)
         lay = QGridLayout(box)
         lay.setContentsMargins(12, 9, 12, 9)
         lay.setHorizontalSpacing(10)
@@ -1108,15 +1143,29 @@ class _CatalogChipButton(QPushButton):
         self._count = max(0, int(count))
         badge = f"   [{self._count}]" if self._count > 0 else ""
         self.setText(f"+ {self._name}{badge}")
-        border = T.GOLD if self._count > 0 else "rgba(154, 169, 194, 82)"
-        fg = T.GOLD_HI if self._count > 0 else T.IVORY
-        bg = "rgba(30, 44, 78, 175)" if self._count > 0 else "rgba(14, 21, 42, 155)"
-        self.setStyleSheet(
-            f"QPushButton {{ background: {bg}; color: {fg};"
-            f" border: 1px solid {border}; border-radius: 5px; padding: 0 11px; text-align: left; }}"
-            f"QPushButton:hover {{ background: rgba(42, 62, 108, 215); color: {T.GOLD_HI}; border-color: {T.GOLD_HI}; }}"
-            f"QPushButton:disabled {{ color: rgba(138, 148, 174, 110); border-color: rgba(138, 148, 174, 42); }}"
-        )
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        if T.is_light_theme():
+            border = T.GOLD if self._count > 0 else T.SILVER_LO
+            fg = T.GOLD_HI if self._count > 0 else T.IVORY
+            bg = T.ROYAL if self._count > 0 else "#FFFFFF"
+            self.setStyleSheet(
+                f"QPushButton {{ background: {bg}; color: {fg};"
+                f" border: 1px solid {border}; border-radius: 5px; padding: 0 11px; text-align: left; }}"
+                f"QPushButton:hover {{ background: {T.ROYAL}; color: {T.GOLD_HI}; border-color: {T.GOLD}; }}"
+                f"QPushButton:disabled {{ color: rgba(82, 100, 105, 110); border-color: rgba(180, 194, 192, 120); }}"
+            )
+        else:
+            border = T.GOLD if self._count > 0 else "rgba(154, 169, 194, 82)"
+            fg = T.GOLD_HI if self._count > 0 else T.IVORY
+            bg = "rgba(30, 44, 78, 175)" if self._count > 0 else "rgba(14, 21, 42, 155)"
+            self.setStyleSheet(
+                f"QPushButton {{ background: {bg}; color: {fg};"
+                f" border: 1px solid {border}; border-radius: 5px; padding: 0 11px; text-align: left; }}"
+                f"QPushButton:hover {{ background: rgba(42, 62, 108, 215); color: {T.GOLD_HI}; border-color: {T.GOLD_HI}; }}"
+                f"QPushButton:disabled {{ color: rgba(138, 148, 174, 110); border-color: rgba(138, 148, 174, 42); }}"
+            )
 
 
 class PipelinePanel(QWidget):
@@ -1729,9 +1778,16 @@ class PipelinePanel(QWidget):
             btn.setFixedHeight(28)
             btn.setFont(font("sans", 8.8, bold=is_active))
             if is_active:
+                active_bg = T.ROYAL if T.is_light_theme() else "rgba(201, 169, 97, 52)"
                 btn.setStyleSheet(
-                    f"QPushButton {{ background: rgba(201, 169, 97, 52); color: {T.GOLD_HI};"
+                    f"QPushButton {{ background: {active_bg}; color: {T.GOLD_HI};"
                     f" border: 1px solid {T.GOLD}; border-radius: 5px; padding: 0 12px; }}"
+                )
+            elif T.is_light_theme():
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: #FFFFFF; color: {T.SILVER};"
+                    f" border: 1px solid {T.SILVER_LO}; border-radius: 5px; padding: 0 11px; }}"
+                    f"QPushButton:hover {{ color: {T.IVORY}; border-color: {T.GOLD}; background: {T.ROYAL}; }}"
                 )
             else:
                 btn.setStyleSheet(
@@ -1917,6 +1973,14 @@ class PipelinePanel(QWidget):
         )
         if ok and name:
             self.rename_active_profile(name)
+
+    def refresh_theme(self) -> None:
+        self._rebuild_profile_tabs()
+        for btn in getattr(self, "_catalog_btns", {}).values():
+            btn.refresh_theme()
+        for row in getattr(self, "_rows", ()):
+            row.refresh_theme()
+        self.update()
 
     def _confirm_delete_profile(self) -> None:
         if self._running or len(self._store.profiles) <= 1:

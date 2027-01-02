@@ -238,13 +238,24 @@ print(rh)
     $RepoSlug = "redcoolcol-prog/SilverRoutine"
     $TagName = "v$Version"
     $DlBase = "https://github.com/$RepoSlug/releases/download/$TagName"
+    $MinRecVer = ""
+    $SiteVerPath = Join-Path $RepoRoot "site\version.json"
+    if (Test-Path $SiteVerPath) {
+        try {
+            $SiteJson = Get-Content -Raw -Encoding UTF8 $SiteVerPath | ConvertFrom-Json
+            if ($SiteJson.min_recommended_version) {
+                $MinRecVer = [string]$SiteJson.min_recommended_version
+            }
+        } catch {}
+    }
     $ManifestObj = [ordered]@{
-        schema_version = 1
-        name           = "SilverRoutine"
-        version        = $Version
-        tag            = $TagName
-        runtime_hash   = $RuntimeHash
-        repository     = "https://github.com/$RepoSlug"
+        schema_version          = 1
+        name                    = "SilverRoutine"
+        version                 = $Version
+        tag                     = $TagName
+        runtime_hash            = $RuntimeHash
+        min_recommended_version = $MinRecVer
+        repository              = "https://github.com/$RepoSlug"
         release_url    = "https://github.com/$RepoSlug/releases/tag/$TagName"
         sha256sums_url = "$DlBase/SHA256SUMS.txt"
         mirrors        = @()

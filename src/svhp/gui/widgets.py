@@ -2516,8 +2516,12 @@ class SlideOverDrawer(QWidget):
         if self._progress <= 0.005:
             return
         p = QPainter(self)
-        alpha = int(round((86 if T.is_light_theme() else 128) * self._progress))
-        p.fillRect(self.rect(), QColor(8, 12, 20, alpha))
+        if T.is_light_theme():
+            alpha = int(round(56 * self._progress))
+            p.fillRect(self.rect(), QColor(30, 44, 50, alpha))
+        else:
+            alpha = int(round(128 * self._progress))
+            p.fillRect(self.rect(), QColor(8, 12, 20, alpha))
 
 
 class SegmentedTabBar(QWidget):

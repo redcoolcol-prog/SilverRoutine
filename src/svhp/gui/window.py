@@ -73,6 +73,7 @@ from svhp.updater import (
     consume_last_update_error,
     detect_install_mode,
     format_version_tag,
+    is_strongly_recommended_update,
     normalize_mirror_template,
     normalize_version_tag,
 )
@@ -555,6 +556,7 @@ class LauncherWindow(QMainWindow):
         if not app_icon.isNull():
             self.setWindowIcon(app_icon)
         self.setStyleSheet(T.stylesheet(liquid_glass=self._initial_liquid_glass, theme_id=self._theme_id))
+        T.apply_app_theme(QApplication.instance(), theme_id=self._theme_id, liquid_glass=self._initial_liquid_glass)
         self.setWindowOpacity(0.96 if self._initial_liquid_glass else 1.0)
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
@@ -672,6 +674,8 @@ class LauncherWindow(QMainWindow):
         self.pages.addWidget(dossier_page)
         self.pages.addWidget(settings_page)
         self.pages.addWidget(codex_page)
+        # 全部页面与抽屉内 QComboBox 构造完成后再同步一次应用级 Palette 与弹出层样式（覆盖冷启动即浅色主题）
+        T.apply_app_theme(QApplication.instance(), theme_id=self._theme_id, liquid_glass=self._initial_liquid_glass)
         self._grip = QSizeGrip(root)
         self._grip.setFixedSize(14, 14)
 
@@ -2394,23 +2398,49 @@ class LauncherWindow(QMainWindow):
         if result.has_update and result.latest_version:
             tag_disp = format_version_tag(result.latest_version) or result.latest_version
             norm_latest = normalize_version_tag(result.latest_version)
+            strong = is_strongly_recommended_update(result)
             self._pending_update = result
             if manual and hasattr(self, "lbl_update_status"):
-                self.lbl_update_status.setText(f"发现新版本 {tag_disp}")
-                self.lbl_update_status.setStyleSheet(f"color:{T.GOLD_HI}; background: transparent;")
-            if manual or norm_latest != normalize_version_tag(self._ignored_update_version):
+                self.lbl_update_status.setText(
+                    f"发现重要更新 {tag_disp}（建议升级）" if strong else f"发现新版本 {tag_disp}"
+                )
+                self.lbl_update_status.setStyleSheet(
+                    f"color:{T.AMBER if strong else T.GOLD_HI}; background: transparent;"
+                )
+            if hasattr(self, "btn_update_ignore"):
+                self.btn_update_ignore.setVisible(not strong)
+            if strong or manual or norm_latest != normalize_version_tag(self._ignored_update_version):
                 mode = detect_install_mode(APP_ROOT)
                 tip = (
                     "支持软件内校验下载并覆盖更新"
                     if mode in ("installer", "portable")
                     else "可查看更新日志或前往 GitHub Release 下载"
                 )
-                self.lbl_update_banner.setText(
-                    f'<span style="color:{T.GOLD_HI};font-weight:bold">◆ 发现新版本 {html.escape(tag_disp)}</span>'
-                    f'&nbsp;&nbsp;<span style="color:{T.SILVER}">当前 v{html.escape(__version__)} · {tip}</span>'
-                )
+                if strong:
+                    min_disp = format_version_tag(result.min_recommended_version) or tag_disp
+                    self.lbl_update_banner.setText(
+                        f'<span style="color:{T.AMBER};font-weight:bold">⚠ 重要更新推荐 {html.escape(tag_disp)}</span>'
+                        f'&nbsp;&nbsp;<span style="color:{T.IVORY}">当前 v{html.escape(__version__)} 低于建议最低版本 {html.escape(min_disp)} · {tip}</span>'
+                    )
+                else:
+                    self.lbl_update_banner.setText(
+                        f'<span style="color:{T.GOLD_HI};font-weight:bold">◆ 发现新版本 {html.escape(tag_disp)}</span>'
+                        f'&nbsp;&nbsp;<span style="color:{T.SILVER}">当前 v{html.escape(__version__)} · {tip}</span>'
+                    )
                 self.update_banner.setToolTip(result.summary or f"前往 {result.release_url or GITHUB_RELEASES_URL}")
                 self._set_update_banner_visible(True)
+                # 重要更新在交互式桌面启动时主动弹出更新窗提醒（无人值守自动运行/离线测试绝不阻塞）
+                if (
+                    strong
+                    and not manual
+                    and not self._cli_run_active
+                    and not getattr(self._launch_options, "is_auto_run", False)
+                    and self.isVisible()
+                    and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+                    and not getattr(self, "_strong_update_prompted", False)
+                ):
+                    self._strong_update_prompted = True
+                    QTimer.singleShot(250, self, self.open_update_dialog)
             return
 
         if manual and hasattr(self, "lbl_update_status"):
@@ -2681,6 +2711,9 @@ class LauncherWindow(QMainWindow):
 
         qss = T.stylesheet(liquid_glass=T.is_liquid_glass(), theme_id=new_id)
         self.setStyleSheet(qss)
+        T.apply_app_theme(QApplication.instance(), theme_id=new_id, liquid_glass=T.is_liquid_glass())
+        if hasattr(self, "_tray_menu") and self._tray_menu is not None:
+            self._apply_tray_menu_style(self._tray_menu)
         if hasattr(self, "_root_backdrop"):
             self._root_backdrop.invalidate_cache()
         if hasattr(self, "_title_bar"):
@@ -4176,6 +4209,19 @@ class LauncherWindow(QMainWindow):
         return False
 
     # ---------- 系统托盘、桌面通知、精力预警与省心收尾 ----------
+    def _apply_tray_menu_style(self, menu: QMenu) -> None:
+        sep = "rgba(37, 91, 99, 55)" if T.is_light_theme() else "rgba(201, 169, 97, 85)"
+        sel_fg = T.IVORY if T.is_light_theme() else T.GOLD_HI
+        menu.setStyleSheet(
+            f"QMenu {{ background-color: {T.NAVY}; color: {T.IVORY}; border: 1px solid {T.GOLD}; "
+            f"border-radius: 6px; padding: 6px 4px; }}"
+            f"QMenu::item {{ background-color: transparent; color: {T.IVORY}; padding: 7px 22px 7px 14px; "
+            f"margin: 1px 4px; border-radius: 4px; }}"
+            f"QMenu::item:selected {{ background-color: {T.ROYAL}; color: {sel_fg}; }}"
+            f"QMenu::item:disabled {{ color: {T.MIST}; }}"
+            f"QMenu::separator {{ height: 1px; background: {sep}; margin: 5px 10px; }}"
+        )
+
     def _init_tray(self) -> None:
         """初始化系统托盘图标与右键菜单（无托盘环境自动静默降级）。"""
         try:
@@ -4188,15 +4234,7 @@ class LauncherWindow(QMainWindow):
             tray.setToolTip(f"SilverRoutine v{__version__}")
 
             menu = QMenu(self)
-            menu.setStyleSheet(
-                f"QMenu {{ background-color: {T.NAVY}; color: {T.IVORY}; border: 1px solid {T.GOLD}; "
-                f"border-radius: 6px; padding: 6px 4px; }}"
-                f"QMenu::item {{ background-color: transparent; color: {T.IVORY}; padding: 7px 22px 7px 14px; "
-                f"margin: 1px 4px; border-radius: 4px; }}"
-                f"QMenu::item:selected {{ background-color: {T.ROYAL}; color: {T.GOLD_HI}; }}"
-                f"QMenu::item:disabled {{ color: {T.MIST}; }}"
-                f"QMenu::separator {{ height: 1px; background: rgba(201, 169, 97, 85); margin: 5px 10px; }}"
-            )
+            self._apply_tray_menu_style(menu)
             act_show = QAction("显示主窗口", self)
             act_show.triggered.connect(self.show_from_tray)
             act_start = QAction("开始日常", self)
@@ -5847,6 +5885,7 @@ def launch_gui(
         if QApplication.instance() is None:
             QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
         app = QApplication.instance() or QApplication(sys.argv[:1])
+        T.apply_app_theme(app)
         install_no_wheel_guard(app)
         app_icon = load_app_icon()
         if not app_icon.isNull():

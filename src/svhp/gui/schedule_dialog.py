@@ -216,10 +216,12 @@ class ScheduleTaskDialog(QDialog):
         self.plan_list = QListWidget()
         self.plan_list.setMinimumHeight(110)
         self.plan_list.setMaximumHeight(148)
+        list_bg = T.NAVY if T.is_light_theme() else "rgba(16, 22, 34, 175)"
+        sel_bg = T.ROYAL if T.is_light_theme() else "rgba(196, 155, 86, 68)"
         self.plan_list.setStyleSheet(
-            f"QListWidget {{ background: rgba(16, 22, 34, 175); border: 1px solid {T.SILVER_LO}; border-radius: 6px; padding: 4px; color: {T.IVORY}; }}"
+            f"QListWidget {{ background: {list_bg}; border: 1px solid {T.SILVER_LO}; border-radius: 6px; padding: 4px; color: {T.IVORY}; }}"
             f"QListWidget::item {{ padding: 6px 8px; border-radius: 4px; }}"
-            f"QListWidget::item:selected {{ background: rgba(196, 155, 86, 68); color: {T.GOLD_HI}; }}"
+            f"QListWidget::item:selected {{ background: {sel_bg}; color: {T.GOLD_HI}; }}"
         )
         self.plan_list.currentRowChanged.connect(self._on_plan_row_changed)
         ll.addWidget(self.plan_list)

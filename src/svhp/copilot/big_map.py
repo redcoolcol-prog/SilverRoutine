@@ -34,6 +34,7 @@ from svhp.copilot.map_radar import (
     find_nearest_uncollected,
     format_distance_m,
     get_marker_guide_hint,
+    load_indoor_floor_rgb,
     open_external_html_map,
     plan_optimal_route,
     resolve_marker_image_path,
@@ -381,7 +382,12 @@ def create_big_map_window(
                 if floor.img_rel and self._pack is not None:
                     fpath = resolve_pack_asset_path(self._pack, floor.img_rel)
                     if fpath is not None:
-                        img = _load_image_as_qimage(fpath)
+                        rgb_arr = load_indoor_floor_rgb(fpath, bg_rgb=(12, 15, 22))
+                        if rgb_arr is not None:
+                            hh, ww = rgb_arr.shape[:2]
+                            img = QImage(rgb_arr.data, ww, hh, ww * 3, QImage.Format.Format_RGB888).copy()
+                        else:
+                            img = _load_image_as_qimage(fpath)
                 self._floor_qimg_cache[floor.id] = img
             self._qimg = self._floor_qimg_cache.get(floor.id)
             if self._qimg is not None:

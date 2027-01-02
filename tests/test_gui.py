@@ -1608,6 +1608,47 @@ def test_v1034_stage4_weekly_bar_automas_path_check_and_panel_theme_polish(tmp_p
 
         # 主题热切至月白素笺，校验雷达热键按钮已无硬编码深色 rgba(16, 22, 43, 225)
         win.apply_theme("moonlight_porcelain")
+        from PySide6.QtGui import QPalette
+
+        # 校验 Fusion 风格与 QApplication / QComboBox 弹出层调色板已切换为浅底深字，防止 Win11 暗黑黑底黑字
+        assert app.style().objectName().lower() == "fusion"
+        pal_light = app.palette()
+        assert pal_light.color(QPalette.ColorRole.Base).lightness() > 200
+        assert pal_light.color(QPalette.ColorRole.Window).lightness() > 200
+        assert pal_light.color(QPalette.ColorRole.Text).lightness() < 80
+        qss_light = win.styleSheet()
+        assert "QComboBoxPrivateContainer" in qss_light
+        assert "QComboBox QAbstractItemView::item" in qss_light
+        combo_view = win.combo_queue_cat.view()
+        assert combo_view is not None
+        assert combo_view.palette().color(QPalette.ColorRole.Base).lightness() > 200
+        assert "#FFFFFF" in combo_view.styleSheet()
+
+        # 校验任务编排面板热切浅色后不再残留硬编码深蓝黑背景
+        for pbtn in win.pipeline_panel._profile_btns.values():
+            assert "rgba(14, 21, 42" not in pbtn.styleSheet()
+        assert win.pipeline_panel._catalog_btns
+        for lbtn in win.pipeline_panel._catalog_btns.values():
+            assert "rgba(14, 21, 42" not in lbtn.styleSheet()
+
+        # 校验重要更新推荐（min_recommended_version > 当前版）：无视 ignored_update_version 且隐藏「忽略此版」按钮
+        from svhp.updater import UpdateCheckResult
+
+        win._ignored_update_version = "9.9.9"
+        win._on_update_checked(
+            UpdateCheckResult(
+                ok=True,
+                current_version="1.0.34",
+                latest_version="v9.9.9",
+                has_update=True,
+                min_recommended_version="2.0.0",
+            ),
+            manual=False,
+        )
+        assert not win.update_banner.isHidden()
+        assert win.btn_update_ignore.isHidden()
+        assert "重要更新推荐" in win.lbl_update_banner.text()
+
         radar_panel = win._activities_page.get_panel("map_radar")
         assert radar_panel is not None
         assert radar_panel.hotkey_buttons
@@ -1615,6 +1656,8 @@ def test_v1034_stage4_weekly_bar_automas_path_check_and_panel_theme_polish(tmp_p
             assert "rgba(16, 22, 43" not in btn.styleSheet()
     finally:
         win.apply_theme("victorian_gold", save=False)
+        pal_dark = app.palette()
+        assert pal_dark.color(QPalette.ColorRole.Base).lightness() < 60
         win.close()
         app.processEvents()
 

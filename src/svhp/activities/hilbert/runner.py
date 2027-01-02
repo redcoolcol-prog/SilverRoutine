@@ -31,7 +31,9 @@ from .config import HilbertConfig, load_hilbert_config
 from .door_nav import (
     DoorNavigator,
     PreInteractNavigator,
+    frame_scene_thumb,
     move_watching_interact,
+    scene_motion_diff,
     select_and_press_interact,
     turn_camera_px,
 )
@@ -88,6 +90,11 @@ _CAPTURE_RETRY_MAX = 3
 _CAPTURE_RETRY_SLEEP_S = 0.5
 # 选卡确认按钮被动画吞击时的最大补点次数
 _CARD_CONFIRM_RETRY_MAX = 2
+# 12/12 终局退房门背面卡住防护：蓝门盲吸连顶上限、分级绕门轮次、终局兜底脱离卡死超时与次数上限
+_CHECKOUT_BLUE_STALL_LIMIT = 3
+_CHECKOUT_MAX_BYPASS_ROUNDS = 3
+_CHECKOUT_UNSTUCK_TIMEOUT_S = 45.0
+_CHECKOUT_MAX_UNSTUCK = 2
 # 补给商店单格商品最多尝试购买次数
 _SHOP_SLOT_MAX_ATTEMPTS = 2
 # 补给房需要留出环视、分段接近柜台和回退复核的机会。
@@ -1488,6 +1495,13 @@ def run_hilbert(
     card_stall_idx = 0
     room_fail_retries = 0
     checkout_spin_steps = 0
+    checkout_entered_at: float | None = None
+    checkout_blue_streak = 0
+    checkout_static_streak = 0
+    checkout_bypass_rounds = 0
+    checkout_blue_cooldown = 0
+    checkout_unstuck_used = 0
+    checkout_prev_thumb = None
     inc_approached_recently = False
     inc_search_retries = 0
     inc_scan_steps = 0
@@ -1529,10 +1543,42 @@ def run_hilbert(
         shop_pending_purchase = None
         shop_npc_retries = 0
 
+    def _reset_checkout_nav_state(*, reset_unstuck_quota: bool = False) -> None:
+        nonlocal checkout_spin_steps, checkout_entered_at, checkout_blue_streak
+        nonlocal checkout_static_streak, checkout_bypass_rounds, checkout_blue_cooldown
+        nonlocal checkout_unstuck_used, checkout_prev_thumb
+        checkout_spin_steps = 0
+        checkout_entered_at = None
+        checkout_blue_streak = 0
+        checkout_static_streak = 0
+        checkout_bypass_rounds = 0
+        checkout_blue_cooldown = 0
+        checkout_prev_thumb = None
+        if reset_unstuck_quota:
+            checkout_unstuck_used = 0
+
+    def _perform_checkout_bypass(round_idx: int) -> None:
+        """终局蓝门背面/门框卡死分级物理绕门：第 1 轮右绕、第 2 轮左绕、第 3 轮大步后退拉开视野。"""
+        cd = 0.0 if ctx.dry_run else 0.06
+        if round_idx == 1:
+            log.info("希尔伯特旅馆：终局疑似卡在退房门背面，执行第 1 轮物理绕门（后退+右绕弧）")
+            ctx.hold_key("S", 0.80, cooldown_s=cd)
+            ctx.hold_key("D", 1.15, cooldown_s=cd)
+            door_nav._turn(ctx, -min(2600, max(1200, int(0.32 * door_nav.px_per_norm))), cooldown_s=cd)
+        elif round_idx == 2:
+            log.info("希尔伯特旅馆：终局仍未见退房门正面，执行第 2 轮物理绕门（后退+左绕弧）")
+            ctx.hold_key("S", 0.90, cooldown_s=cd)
+            ctx.hold_key("A", 1.30, cooldown_s=cd)
+            door_nav._turn(ctx, min(2600, max(1200, int(0.32 * door_nav.px_per_norm))), cooldown_s=cd)
+        else:
+            log.info("希尔伯特旅馆：终局执行第 %d 轮大步后退拉开视野，优先重寻「退房离店」文字浮标", round_idx)
+            ctx.hold_key("S", 1.30, cooldown_s=cd)
+            door_nav._turn(ctx, min(2800, max(1400, int(0.38 * door_nav.px_per_norm))), cooldown_s=cd)
+
     def _reset_run_state() -> None:
         nonlocal in_run, want_abort_run, round_counted, last_room_key
         nonlocal need_npc_sidestep, want_unstuck_escape, round_deadline
-        nonlocal card_stall_kind, card_stall_retries, room_fail_retries, checkout_spin_steps
+        nonlocal card_stall_kind, card_stall_retries, room_fail_retries
         nonlocal inc_approached_recently, inc_search_retries, inc_scan_steps, checkout_inc_retries, checkout_reward_seen
         in_run = False
         want_abort_run = False
@@ -1547,7 +1593,7 @@ def run_hilbert(
         card_stall_kind = None
         card_stall_retries = 0
         room_fail_retries = 0
-        checkout_spin_steps = 0
+        _reset_checkout_nav_state(reset_unstuck_quota=True)
         inc_approached_recently = False
         inc_search_retries = 0
         inc_scan_steps = 0
@@ -2287,18 +2333,22 @@ def run_hilbert(
             prog = parse_room_progress(frame.image, ctx.ocr, layout=layout) or (12, 12)
             last_room_key = prog
             last_stage = "终局退房离店"
+            now_chk = ctx._clock()
+            if checkout_entered_at is None:
+                checkout_entered_at = now_chk
             prompt = find_interact_prompt(frame.image, ctx.ocr, layout=layout)
 
             # 实测门与宝箱紧邻。只要曾看见本房有奖励，不能因几次漏读就退房。
             pending_reward = cfg.incentive_mode != "skip" and prog not in incentive_done_rooms
             if not pending_reward and prompt == "退房离店":
                 log.info("希尔伯特旅馆：已抵达「退房离店」，按 F 结算本局")
-                checkout_spin_steps = 0
+                _reset_checkout_nav_state(reset_unstuck_quota=False)
                 ctx.press("F", cooldown_s=0.8 if not ctx.dry_run else 0.0)
                 continue
             if pending_reward:
                 if prompt in _INCENTIVE_PROMPTS:
                     log.info("希尔伯特旅馆：已抵达终局住宿激励，按 F 打开领奖框")
+                    _reset_checkout_nav_state(reset_unstuck_quota=False)
                     ctx.press("F", cooldown_s=0.65 if not ctx.dry_run else 0.0)
                     continue
                 if not checkout_reward_seen:
@@ -2317,14 +2367,19 @@ def run_hilbert(
             markers = ctx.read_ocr(frame, roi=layout.roi_world_markers)
             inc_beacon = find_text(markers, ["住宿激励", "住宿激"], min_confidence=0.65)
             exit_beacon = find_text(markers, ["退房离店", "退房"], min_confidence=0.65)
-            blue_portal = None if exit_beacon or prompt else find_blue_checkout_portal(frame.image, layout=layout)
+            if checkout_blue_cooldown > 0:
+                blue_portal = None
+                checkout_blue_cooldown -= 1
+            else:
+                blue_portal = None if exit_beacon or prompt else find_blue_checkout_portal(frame.image, layout=layout)
             if not prompt and door_nav._level_view(
                 ctx, frame.image, has_marker=bool(inc_beacon or exit_beacon or blue_portal),
             ):
                 continue
             if pending_reward and inc_beacon is not None:
                 checkout_reward_seen = True
-                checkout_spin_steps = 0
+                _reset_checkout_nav_state(reset_unstuck_quota=False)
+                checkout_entered_at = ctx._clock()
                 _approach_incentive_chest(ctx, frame, door_nav, inc_beacon.center, layout)
                 continue
             need_checkout_inc = pending_reward and (checkout_reward_seen or checkout_inc_retries < 3)
@@ -2354,25 +2409,87 @@ def run_hilbert(
                                 raw_p = [ln.text for ln in ctx.read_ocr(cur_f, roi=layout.roi_interact_prompt)]
                                 log.info("希尔伯特旅馆：终局寻箱未命中奖励提示（当前交互区OCR=%s）", raw_p)
                     continue
-                checkout_spin_steps = 0
+                _reset_checkout_nav_state(reset_unstuck_quota=False)
                 log.info("希尔伯特旅馆：已抵达「退房离店」，按 F 结算本局")
                 ctx.press("F", cooldown_s=0.8 if not ctx.dry_run else 0.0)
+                continue
+
+            # 终局寻门卡死检测：跟踪画面静止与停留超时，防止蓝门背面盲吸无限顶墙
+            cur_thumb = frame_scene_thumb(frame.image)
+            chk_motion = scene_motion_diff(checkout_prev_thumb, cur_thumb)
+            if chk_motion is not None and chk_motion < 2.5:
+                checkout_static_streak += 1
+            else:
+                checkout_static_streak = 0
+            checkout_prev_thumb = cur_thumb
+
+            if (
+                not need_checkout_inc
+                and checkout_unstuck_used < _CHECKOUT_MAX_UNSTUCK
+                and checkout_entered_at is not None
+                and (now_chk - checkout_entered_at) >= _CHECKOUT_UNSTUCK_TIMEOUT_S
+            ):
+                checkout_unstuck_used += 1
+                log.warning(
+                    "希尔伯特旅馆：终局退房大厅停留已超 %.0fs 仍未交互退房，触发暂停菜单「脱离卡死」复位（第 %d/%d 次）",
+                    now_chk - checkout_entered_at,
+                    checkout_unstuck_used,
+                    _CHECKOUT_MAX_UNSTUCK,
+                )
+                _reset_checkout_nav_state(reset_unstuck_quota=False)
+                want_unstuck_escape = True
+                ctx.press("ESC", cooldown_s=0.6 if not ctx.dry_run else 0.0)
                 continue
 
             center = exit_beacon.center if exit_beacon else blue_portal
             if center is not None:
                 checkout_spin_steps = 0
+                if blue_portal is not None and exit_beacon is None:
+                    checkout_blue_streak += 1
+                    # 贴在门背面时门顶常出现 [F] 钩索等非退房提示，或画面已静止顶墙 -> 加速判定门背面
+                    grapple_hint = find_text(markers, ["钩索"], min_confidence=0.60) is not None
+                    if grapple_hint or checkout_static_streak >= 2:
+                        checkout_blue_streak += 1
+                else:
+                    checkout_blue_streak = 0
+
+                if checkout_blue_streak >= _CHECKOUT_BLUE_STALL_LIMIT or checkout_static_streak >= 3:
+                    checkout_bypass_rounds += 1
+                    checkout_blue_streak = 0
+                    checkout_static_streak = 0
+                    checkout_prev_thumb = None
+                    if checkout_bypass_rounds > _CHECKOUT_MAX_BYPASS_ROUNDS:
+                        if not need_checkout_inc and checkout_unstuck_used < _CHECKOUT_MAX_UNSTUCK:
+                            checkout_unstuck_used += 1
+                            log.warning(
+                                "希尔伯特旅馆：终局已完成 %d 轮物理绕门仍未触发退房，启用「脱离卡死」复位（第 %d/%d 次）",
+                                _CHECKOUT_MAX_BYPASS_ROUNDS,
+                                checkout_unstuck_used,
+                                _CHECKOUT_MAX_UNSTUCK,
+                            )
+                            _reset_checkout_nav_state(reset_unstuck_quota=False)
+                            want_unstuck_escape = True
+                            ctx.press("ESC", cooldown_s=0.6 if not ctx.dry_run else 0.0)
+                            continue
+                        checkout_bypass_rounds = 1
+                    _perform_checkout_bypass(checkout_bypass_rounds)
+                    # 绕门后 2 拍抑制纯蓝色块盲吸，强制优先扫描正面「退房离店」文字浮标
+                    checkout_blue_cooldown = 2
+                    continue
+
                 if blue_portal is not None:
-                    log.info("希尔伯特旅馆：远处未出退房门牌，先向蓝门靠近 %s", center)
+                    log.info("希尔伯特旅馆：远处未出退房门牌，先向蓝门靠近 %s（连试 %d/%d）", center, checkout_blue_streak, _CHECKOUT_BLUE_STALL_LIMIT)
                 # 奖励未处理前即使途中先看到 [F] 退房离店，也只停步，不执行退房。
                 prompts = (*_INCENTIVE_PROMPTS, "退房离店") if need_checkout_inc else ("退房离店",)
                 hit = door_nav.approach_interaction(
                     ctx, frame, center, prompts, layout, portal_body=blue_portal is not None,
                 )
                 if hit in _INCENTIVE_PROMPTS and need_checkout_inc:
-                    ctx.press("F", cooldown_s=0.65)
+                    _reset_checkout_nav_state(reset_unstuck_quota=False)
+                    ctx.press("F", cooldown_s=0.65 if not ctx.dry_run else 0.0)
                 elif hit == "退房离店" and not need_checkout_inc:
-                    ctx.press("F", cooldown_s=0.8)
+                    _reset_checkout_nav_state(reset_unstuck_quota=False)
+                    ctx.press("F", cooldown_s=0.8 if not ctx.dry_run else 0.0)
             elif inc_beacon and checkout_spin_steps < 2:
                 # 只见宝箱时先重新观察它左侧，避免向宝箱盲跑。
                 checkout_spin_steps += 1
@@ -2401,6 +2518,7 @@ def run_hilbert(
                     ctx.sleep(8.5)
                 want_unstuck_escape = False
                 door_nav.reset_room(reset_unstuck_quota=False)
+                _reset_checkout_nav_state(reset_unstuck_quota=False)
                 continue
 
             btns = ctx.read_ocr(frame, roi=layout.roi_pause_buttons)

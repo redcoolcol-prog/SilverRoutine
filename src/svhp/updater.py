@@ -58,6 +58,7 @@ _PRE_TOKEN_RE = re.compile(r"\d+|[A-Za-z]+")
 _TAG_PATH_RE = re.compile(r"/tag/([^/?#]+)")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _CONTENT_RANGE_TOTAL_RE = re.compile(r"bytes\s+\d+-\d+/(\d+)", re.IGNORECASE)
+_MIN_REC_BODY_RE = re.compile(r"<!--\s*svhp:min_recommended_version\s*=\s*([0-9A-Za-z._+-]+)\s*-->", re.IGNORECASE)
 
 _PRE_STAGE_ORDER: dict[str, int] = {
     "dev": 0,
@@ -106,6 +107,7 @@ class UpdateCheckResult:
     mirrors: tuple[str, ...] = ()
     runtime_hash: str = ""
     manifest_url: str = ""
+    min_recommended_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -118,6 +120,7 @@ class UpdateManifest:
     assets: tuple[ReleaseAsset, ...] = ()
     mirrors: tuple[str, ...] = ()
     verified_signature: bool = False
+    min_recommended_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -211,6 +214,27 @@ def is_newer_version(latest: str, current: str) -> bool:
     if parsed_latest is None or parsed_current is None:
         return False
     return parsed_latest > parsed_current
+
+
+def _normalize_optional_version(raw: object) -> str:
+    ver = normalize_version_tag(str(raw or ""))
+    return ver if ver and parse_version(ver) is not None else ""
+
+
+def _extract_min_recommended_from_body(body: str) -> str:
+    m = _MIN_REC_BODY_RE.search(str(body or ""))
+    return _normalize_optional_version(m.group(1)) if m else ""
+
+
+def is_strongly_recommended_update(result: UpdateCheckResult | None) -> bool:
+    """判断当前检测到的更新是否属于重要建议升级（本地版本严格低于 min_recommended_version）。"""
+    if result is None or not result.ok or not result.has_update:
+        return False
+    min_ver = _normalize_optional_version(result.min_recommended_version)
+    if not min_ver:
+        return False
+    cur_ver = result.current_version or __version__
+    return is_newer_version(min_ver, cur_ver)
 
 
 def is_valid_sha256(value: str) -> bool:
@@ -562,6 +586,7 @@ def _check_via_api(
         assets=assets,
         checksums_url=checksums_url,
         manifest_url=manifest_url,
+        min_recommended_version=_extract_min_recommended_from_body(raw_body),
     )
 
 
@@ -666,6 +691,10 @@ def _check_via_mirror_json(
         mirrors=_extract_mirrors(payload.get("mirrors")),
         runtime_hash=str(payload.get("runtime_hash") or "").strip().lower(),
         manifest_url=manifest_url,
+        min_recommended_version=(
+            _normalize_optional_version(payload.get("min_recommended_version"))
+            or _extract_min_recommended_from_body(str(payload.get("body") or summary_raw))
+        ),
     )
 
 
@@ -987,6 +1016,7 @@ def fetch_update_manifest(
         assets=assets,
         mirrors=_extract_mirrors(payload.get("mirrors")),
         verified_signature=verified_sig,
+        min_recommended_version=_normalize_optional_version(payload.get("min_recommended_version")),
     )
 
 

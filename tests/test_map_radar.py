@@ -1397,6 +1397,10 @@ def test_obtained_banner_auto_collects_tier3_puzzle_only():
     # 仅匹配 Tier 3 explore（跳过宝箱与 Tier 2 包裹），且平层优先于头顶屋顶电网
     hit = pick_obtained_reward_candidate(pose, [chest, pkg, roof_wg, wg], set())
     assert hit is not None and hit[0].id == "wg1"
+    # 开启 include_chests=True 时可匹配开箱过场/密码保险箱弹出的「已获得」横幅
+    safe_box = MapMarker("sf1", "觅闻锁箱", 4501.0, 1271.0, category="chest", item_id="chest_safe", indoor=True)
+    hit_safe = pick_obtained_reward_candidate(pose, [safe_box, pkg], set(), hide_indoor=False, include_chests=True)
+    assert hit_safe is not None and hit_safe[0].id == "sf1"
     # 暂跳过或已收集后不再命中
     assert pick_obtained_reward_candidate(pose, [wg], {"wg1"}) is None
     assert pick_obtained_reward_candidate(pose, [wg], set(), skipped_ids={"wg1"}) is None
@@ -1684,4 +1688,431 @@ def test_bigmap_batch_collect_filtered_and_undo_end_to_end_offscreen(tmp_path: P
         assert disk_after_undo.undoable_batch_count == 0
     finally:
         ctrl.shutdown()
+        app.processEvents()
+
+
+def test_load_indoor_floor_rgba_compositing(tmp_path: Path):
+    from PIL import Image
+    from svhp.copilot.map_radar import load_indoor_floor_bgr, load_indoor_floor_rgb
+
+    # 透明背景存储脏白色 (255,255,255,0)，实体走廊为深灰 (60,60,60,255)
+    rgba = np.zeros((64, 64, 4), dtype=np.uint8)
+    rgba[:, :, :3] = 255
+    rgba[:, :, 3] = 0
+    rgba[16:48, 16:48] = (60, 62, 64, 255)
+    fl_path = tmp_path / "floor_rgba.png"
+    Image.fromarray(rgba, mode="RGBA").save(fl_path)
+
+    bgr = load_indoor_floor_bgr(fl_path, bg_bgr=(20, 20, 20))
+    assert bgr is not None
+    assert tuple(int(c) for c in bgr[2, 2]) == (20, 20, 20)
+    assert tuple(int(c) for c in bgr[32, 32]) == (64, 62, 60)
+
+    rgb = load_indoor_floor_rgb(fl_path, bg_rgb=(14, 17, 26))
+    assert rgb is not None
+    assert tuple(int(c) for c in rgb[2, 2]) == (14, 17, 26)
+    assert tuple(int(c) for c in rgb[32, 32]) == (60, 62, 64)
+
+
+def test_indoor_minimap_style_and_visibility_accepts_minimal_sewer():
+    from svhp.copilot.map_radar import is_indoor_minimap_style, is_minimap_patch_visible
+
+    # 1. 构造冷光银白外环 + 极简灰白通道室内小地图（拉普拉斯方差 < 800）
+    sewer = np.full((224, 224, 3), (38, 40, 44), dtype=np.uint8)
+    # 两侧亮灰实墙 + 中间深灰走廊 + 白色轮廓边
+    cv2.rectangle(sewer, (40, 30), (96, 170), (195, 198, 202), -1)
+    cv2.rectangle(sewer, (128, 30), (185, 150), (195, 198, 202), -1)
+    cv2.rectangle(sewer, (96, 30), (128, 175), (62, 66, 72), -1)
+    cv2.line(sewer, (96, 30), (96, 170), (235, 238, 240), 2)
+    cv2.line(sewer, (128, 30), (128, 150), (235, 238, 240), 2)
+    # 冷色调银白外环（低饱和度，常规金环无法命中，靠室内亮环兜底命中）
+    cv2.circle(sewer, (112, 112), 90, (192, 196, 200), 2)
+    assert is_indoor_minimap_style(sewer) is True
+    assert is_minimap_patch_visible(sewer) is True
+
+    # 2. 户外彩色地形小地图必须判为非室内风格
+    world = _make_synthetic_world(600)
+    surface_patch = _render_synthetic_minimap(world, 300.0, 300.0, 20.0, patch_size=224, scale_ratio=1.2)
+    assert is_indoor_minimap_style(surface_patch) is False
+
+    # 3. 全黑与纯色菜单背景仍严格返回 False
+    assert is_minimap_patch_visible(np.zeros((224, 224, 3), dtype=np.uint8)) is False
+    assert is_minimap_patch_visible(np.full((224, 224, 3), (45, 45, 45), dtype=np.uint8)) is False
+
+
+def _make_synthetic_indoor_floor(seed: int, size: int = 800) -> np.ndarray:
+    """生成带显著非对称房间/走廊轮廓的灰白室内楼层底图（纯内存合成）。"""
+    rng = np.random.default_rng(seed)
+    img = np.full((size, size, 3), (20, 20, 20), dtype=np.uint8)
+    # 实心浅灰墙体块 + 深灰通道 + 亮白边缘
+    for _ in range(28):
+        x = int(rng.integers(90, size - 200))
+        y = int(rng.integers(90, size - 200))
+        w = int(rng.integers(50, 140))
+        h = int(rng.integers(40, 130))
+        cv2.rectangle(img, (x, y), (x + w, y + h), (185, 185, 185), -1)
+        cv2.rectangle(img, (x + 12, y + 12), (x + w - 12, y + h - 12), (55, 55, 55), -1)
+        cv2.rectangle(img, (x, y), (x + w, y + h), (225, 225, 225), 2)
+    for _ in range(18):
+        x0 = int(rng.integers(120, size - 120))
+        y0 = int(rng.integers(120, size - 120))
+        x1 = int(np.clip(x0 + rng.integers(-140, 140), 100, size - 100))
+        y1 = int(np.clip(y0 + rng.integers(-140, 140), 100, size - 100))
+        cv2.line(img, (x0, y0), (x1, y1), (210, 210, 210), 10)
+        cv2.line(img, (x0, y0), (x1, y1), (60, 60, 60), 6)
+    return img
+
+
+def test_indoor_floor_localizer_tracks_and_auto_switches_floors(tmp_path: Path):
+    from svhp.copilot.map_radar import (
+        IndoorEntry,
+        IndoorFloor,
+        IndoorFloorLocalizer,
+        IndoorScene,
+        IndoorTransform,
+        find_nearest_indoor_scene_by_entry,
+    )
+
+    pack_dir = tmp_path / "indoor_pack"
+    (pack_dir / "assets" / "floors").mkdir(parents=True)
+    (pack_dir / "assets" / "map.webp").write_bytes(b"RIFF")
+
+    f1_img = _make_synthetic_indoor_floor(101, size=800)
+    f2_img = _make_synthetic_indoor_floor(202, size=800)
+    cv2.imwrite(str(pack_dir / "assets" / "floors" / "f1.png"), f1_img)
+    cv2.imwrite(str(pack_dir / "assets" / "floors" / "f2.png"), f2_img)
+
+    tr = IndoorTransform(ax=2.0, bx=-1000.0, ay=2.0, by=-800.0)
+    fl1 = IndoorFloor("f1", "地下一层", "./assets/floors/f1.png", 800, 800, (0.0, 0.0, 800.0, 800.0))
+    fl2 = IndoorFloor("f2", "地下二层", "./assets/floors/f2.png", 800, 800, (0.0, 0.0, 800.0, 800.0))
+    scene = IndoorScene(
+        id="sc_sewer",
+        name="测试下水道",
+        floors=(fl1, fl2),
+        entries=(IndoorEntry("E1", 700.0, 600.0),),
+        transform=tr,
+    )
+    pack = inspect_external_map_pack(pack_dir)
+
+    # 入口匹配工具验证
+    near_sc = find_nearest_indoor_scene_by_entry(RadarPose(720.0, 615.0, 0.0, 0.9), [scene], threshold_px=160.0)
+    assert near_sc is not None and near_sc[0].id == "sc_sewer"
+    assert find_nearest_indoor_scene_by_entry(RadarPose(1500.0, 1500.0, 0.0, 0.9), [scene], threshold_px=160.0) is None
+
+    cfg = MinimapConfig(inner_mask_ratio=0.22, outer_mask_ratio=0.72, use_nswe_compass=False)
+    iloc = IndoorFloorLocalizer(pack, scene, cfg, default_scale=0.68, candidate_scales=(0.68, 1.0))
+    assert iloc.is_ready is True
+    mask = build_circular_mask(224, inner_ratio=cfg.inner_mask_ratio, outer_ratio=cfg.outer_mask_ratio)
+
+    # 1. 地下一层入口附近重定位
+    gt_ix1, gt_iy1, gt_th1 = 410.0, 390.0, -75.0
+    p1 = _render_synthetic_minimap(f1_img, gt_ix1, gt_iy1, gt_th1, patch_size=224, scale_ratio=0.68)
+    hint_wx, hint_wy = tr.indoor_to_world(430.0, 410.0)
+    res1 = iloc.localize(p1, mask, preferred_floor_id="f1", hint_world_xy=(hint_wx, hint_wy))
+    assert res1 is not None
+    hit_fl1, pose1 = res1
+    assert hit_fl1.id == "f1"
+    assert pose1.mode == "indoor_reloc"
+    exp_wx1, exp_wy1 = tr.indoor_to_world(gt_ix1, gt_iy1)
+    assert math.hypot(pose1.x - exp_wx1, pose1.y - exp_wy1) < 8.0
+    assert abs(angle_diff_deg(pose1.theta_deg, gt_th1)) < 6.0
+
+    # 2. 同层移动追踪（走 indoor_track 快路径）
+    gt_ix2, gt_iy2, gt_th2 = 424.0, 398.0, -71.0
+    p2 = _render_synthetic_minimap(f1_img, gt_ix2, gt_iy2, gt_th2, patch_size=224, scale_ratio=0.68)
+    res2 = iloc.localize(p2, mask)
+    assert res2 is not None
+    assert res2[0].id == "f1"
+    assert res2[1].mode == "indoor_track"
+    exp_wx2, exp_wy2 = tr.indoor_to_world(gt_ix2, gt_iy2)
+    assert math.hypot(res2[1].x - exp_wx2, res2[1].y - exp_wy2) < 10.0
+
+    # 3. 切到地下二层画面 -> 自动跨层切至 f2
+    gt_ix3, gt_iy3, gt_th3 = 360.0, 440.0, 120.0
+    p3 = _render_synthetic_minimap(f2_img, gt_ix3, gt_iy3, gt_th3, patch_size=224, scale_ratio=0.68)
+    res3 = iloc.localize(p3, mask)
+    assert res3 is not None
+    assert res3[0].id == "f2"
+    exp_wx3, exp_wy3 = tr.indoor_to_world(gt_ix3, gt_iy3)
+    assert math.hypot(res3[1].x - exp_wx3, res3[1].y - exp_wy3) < 10.0
+    assert abs(angle_diff_deg(res3[1].theta_deg, gt_th3)) < 6.0
+
+    # 4. 初始就在下水道（无地表入口先验 + 叠加半透明黄色任务光圈）冷启动盲搜自动识别场景
+    iloc_cold = IndoorFloorLocalizer(pack, scene, cfg, default_scale=0.68, candidate_scales=(0.70, 0.58))
+    p_yellow = p1.copy()
+    # 右上角叠加一块高色度半透明黄色任务范围圈
+    overlay_y = p_yellow.copy()
+    cv2.circle(overlay_y, (160, 64), 48, (40, 180, 225), -1)
+    p_yellow = cv2.addWeighted(p_yellow, 0.55, overlay_y, 0.45, 0)
+    cold_hit = iloc_cold.probe_representative_floor(p_yellow, mask, min_score=0.58)
+    assert cold_hit is not None
+    assert cold_hit[0].id == "f1"
+    assert math.hypot(cold_hit[1].x - exp_wx1, cold_hit[1].y - exp_wy1) < 12.0
+
+
+def test_surface_localizer_blocks_indoor_flyaway_and_anchors_heading():
+    world = _make_synthetic_world(900)
+    cfg = MinimapConfig(scale_ratio=1.2, use_nswe_compass=False)
+    cur_north = [45.0]
+    loc = RadarLocalizer(
+        world,
+        cfg,
+        feature_type="orb",
+        max_features=4000,
+        north_detector=lambda _p: cur_north[0],
+    )
+    anchor_pose = RadarPose(450.0, 420.0, 10.0, 0.92, "track")
+    loc.set_external_pose(anchor_pose)
+
+    # 传入不匹配地表的室内灰图，allow_pyramid_fallback=False 时绝不能盲搜飞点
+    indoor_dummy = _make_synthetic_indoor_floor(99, size=480)[128:352, 128:352]
+    assert loc.localize(indoor_dummy, allow_pyramid_fallback=False) is None
+    assert loc.last_pose is not None
+    assert (loc.last_pose.x, loc.last_pose.y) == (450.0, 420.0)
+
+    # update_heading_only 仅刷新朝向角（-45°），坐标牢牢锚定入口
+    anchored = loc.update_heading_only(indoor_dummy)
+    assert anchored is not None
+    assert anchored.mode == "anchor"
+    assert (anchored.x, anchored.y) == (450.0, 420.0)
+    assert abs(angle_diff_deg(anchored.theta_deg, 10.0)) > 5.0
+
+
+def test_overlay_indoor_mode_renders_floor_counts_chests_and_unmapped_status(tmp_path: Path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PIL import Image
+    from PySide6.QtWidgets import QApplication
+    from svhp.copilot.map_radar import IndoorFloor, IndoorScene, IndoorTransform
+
+    pack_dir = tmp_path / "ov_in"
+    (pack_dir / "assets" / "floors").mkdir(parents=True)
+    (pack_dir / "assets" / "map.webp").write_bytes(b"RIFF")
+    rgba = np.zeros((256, 256, 4), dtype=np.uint8)
+    rgba[:, :, :3] = 255
+    rgba[60:196, 60:196] = (90, 90, 90, 255)
+    Image.fromarray(rgba, mode="RGBA").save(pack_dir / "assets" / "floors" / "f1.png")
+    pack = inspect_external_map_pack(pack_dir)
+
+    tr = IndoorTransform(ax=1.0, bx=0.0, ay=1.0, by=0.0)
+    fl1 = IndoorFloor("f1", "地下一层", "./assets/floors/f1.png", 256, 256, (0.0, 0.0, 256.0, 256.0))
+    fl2 = IndoorFloor("f2", "地下二层", "./assets/floors/f1.png", 256, 256, (0.0, 0.0, 256.0, 256.0))
+    sc = IndoorScene("sc1", "下水道", floors=(fl1, fl2), transform=tr)
+    markers = [
+        MapMarker("in_c1", "下水道一层锁箱", 140.0, 128.0, category="chest", indoor=True, indoor_scene_id="sc1", indoor_floor_id="f1", indoor_xy=(140.0, 128.0)),
+        MapMarker("in_c2", "下水道二层远箱", 210.0, 128.0, category="chest", indoor=True, indoor_scene_id="sc1", indoor_floor_id="f2", indoor_xy=(210.0, 128.0)),
+        MapMarker("sf_c1", "地表宝箱", 132.0, 128.0, category="chest", indoor=False),
+    ]
+
+    app = QApplication.instance() or QApplication([])
+    ov = create_radar_overlay()
+    try:
+        ov.set_external_pack(pack)
+        ov.set_markers(markers)
+        ov.set_hide_indoor(True)
+        # 即使当前停在地下二层，脚边 12px 的同场景地下一层锁箱也绝不能隐身（且仍过滤地表宝箱）
+        ov.set_indoor_view(sc, fl2)
+        ov.update_state(RadarPose(128.0, 128.0, 0.0, 0.9, "indoor_track"), None, set(), tracking_ok=True)
+        ov.show()
+        ov.repaint()
+        app.processEvents()
+        assert ov._paint_near_cache is not None
+        near_ids = [item[0].id for item in ov._paint_near_cache[1]]
+        assert "in_c1" in near_ids and "sf_c1" not in near_ids
+        assert near_ids[0] == "in_c1"
+        # RGBA 透明角点必须被合成为深色而非发白
+        cached_rgb = ov._floor_rgb_cache["f2"]
+        assert cached_rgb is not None and int(cached_rgb[2, 2, 0]) < 30
+
+        # 切回无底图大型室内锚定状态也能正常绘制
+        ov.set_indoor_view(None, None)
+        ov.set_indoor_unmapped(True)
+        assert ov.is_indoor_unmapped is True
+        ov.repaint()
+        app.processEvents()
+    finally:
+        ov.close()
+        app.processEvents()
+
+
+def test_yellow_reward_circle_detint_and_indoor_style_immunity():
+    from svhp.copilot.map_radar import detint_indoor_patch, is_indoor_minimap_style
+
+    # 构造 60% 面积被高饱和金黄色半透明奖励光圈盖住的灰白室内小地图
+    base = np.full((224, 224, 3), (42, 42, 42), dtype=np.uint8)
+    cv2.rectangle(base, (40, 50), (184, 174), (62, 62, 62), -1)
+    cv2.rectangle(base, (40, 50), (184, 174), (230, 230, 230), 3)
+    cv2.line(base, (112, 50), (112, 174), (225, 225, 225), 2)
+    mask = build_circular_mask(224, inner_ratio=0.22, outer_ratio=0.72)
+
+    # 在 BGR 空间叠加一块半透明金黄光圈 (B=45, G=165, R=215) 覆盖约 60% 圆环
+    yellow_layer = base.copy()
+    cv2.circle(yellow_layer, (135, 92), 78, (45, 165, 215), -1)
+    patched = cv2.addWeighted(base, 0.52, yellow_layer, 0.48, 0)
+    # 额外放一个蓝色传送点图标
+    cv2.circle(patched, (95, 145), 9, (220, 120, 40), -1)
+
+    assert is_indoor_minimap_style(patched, mask) is True
+    gray_dt, clean_m = detint_indoor_patch(patched, mask)
+    # 蓝色图标被剔除，但大黄圈覆盖区保留在掩膜中且白墙依然清晰
+    assert clean_m[145, 95] == 0
+    assert clean_m[50, 135] > 0
+    assert int(gray_dt[50, 135]) > int(gray_dt[92, 135]) + 40
+
+
+def test_ingame_big_map_hint_and_orb_calibration(tmp_path: Path):
+    from svhp.copilot.map_radar import (
+        IndoorFloor,
+        IndoorFloorLocalizer,
+        IndoorScene,
+        IndoorTransform,
+        parse_ingame_big_map_hint,
+    )
+    from svhp.vision import OcrBox
+
+    fl1 = IndoorFloor("floor_11601", "地下一层", "./assets/floors/f1.png", 800, 800, (0.0, 0.0, 800.0, 800.0))
+    fl2 = IndoorFloor("floor_11602", "地下二层", "./assets/floors/f2.png", 800, 800, (0.0, 0.0, 800.0, 800.0))
+    sc116 = IndoorScene("current_indoor_116", "中心环塔·下水道", floors=(fl1, fl2), transform=IndoorTransform(2.0, -1000.0, 2.0, -800.0))
+
+    class _MapOcr:
+        def __init__(self, tl: list[str], bm: list[str], bl: list[str]) -> None:
+            self.tl, self.bm, self.bl = tl, bm, bl
+
+        def read(self, _img, *, roi=None):
+            arr = self.tl if roi[1] < 0.2 else (self.bm if roi[0] > 0.2 else self.bl)
+            return [OcrBox(t, 0.98, ((0, 0), (10, 0), (10, 10), (0, 10))) for t in arr]
+
+    dummy = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    # 1. 下水道大地图 OCR 解析
+    is_bm, sc, fl, lbl = parse_ingame_big_map_hint(
+        dummy,
+        _MapOcr(["中心环塔", "探索度 1.16%"], ["下水道-地下二层"], ["地下二层"]),
+        [sc116],
+    )
+    assert is_bm is True and sc is not None and sc.id == "current_indoor_116"
+    assert fl is not None and fl.id == "floor_11602"
+    assert "下水道" in lbl
+
+    # 2. 无底图建筑大地图（如环河警局-一层）
+    is_bm2, sc2, fl_2, lbl2 = parse_ingame_big_map_hint(
+        dummy,
+        _MapOcr(["布客区", "探索度 40%"], ["环河警局-一层"], ["一层"]),
+        [sc116],
+    )
+    assert is_bm2 is True and sc2 is None and fl_2 is None and "环河警局" in lbl2
+
+    # 3. 非大地图菜单返回 False
+    is_bm3, _, _, _ = parse_ingame_big_map_hint(dummy, _MapOcr(["背包"], [], []), [sc116])
+    assert is_bm3 is False
+
+    # 4. 大地图正北 ORB 坐标校准 + 室内定位器 seed_world_pose 首帧锁角闭环
+    world = _make_synthetic_world(1200)
+    loc = RadarLocalizer(world, MinimapConfig(use_nswe_compass=False), feature_type="orb", max_features=6000)
+    # 从 world (620, 540) 周围裁出 960x540 模拟正北朝上的游戏大地图画面
+    bm_crop = world[540 - 270 : 540 + 270, 620 - 480 : 620 + 480]
+    bm_frame = cv2.resize(bm_crop, (1920, 1080), interpolation=cv2.INTER_LINEAR)
+    bm_res = loc.localize_ingame_big_map(bm_frame, min_inliers=15)
+    assert bm_res is not None
+    wx, wy, inl = bm_res
+    assert inl >= 15 and math.hypot(wx - 620.0, wy - 540.0) < 12.0
+
+    # 注入 seed_world_pose 后，首帧即可自动锁准任意朝向角
+    pack_dir = tmp_path / "seed_pack"
+    (pack_dir / "assets" / "floors").mkdir(parents=True)
+    (pack_dir / "assets" / "map.webp").write_bytes(b"RIFF")
+    f1_img = _make_synthetic_indoor_floor(303, size=800)
+    cv2.imwrite(str(pack_dir / "assets" / "floors" / "f1.png"), f1_img)
+    iloc = IndoorFloorLocalizer(inspect_external_map_pack(pack_dir), sc116, MinimapConfig(use_nswe_compass=False), default_scale=0.68)
+    seed_wx, seed_wy = sc116.transform.indoor_to_world(410.0, 390.0)
+    seeded = iloc.seed_world_pose(fl1, (seed_wx, seed_wy))
+    assert seeded is not None and seeded.mode == "bigmap_cal"
+    p_rot = _render_synthetic_minimap(f1_img, 415.0, 394.0, 132.0, patch_size=224, scale_ratio=0.68)
+    lock_res = iloc.localize(p_rot, build_circular_mask(224, inner_ratio=0.22, outer_ratio=0.72))
+    assert lock_res is not None and lock_res[0].id == "floor_11601"
+    assert abs(angle_diff_deg(lock_res[1].theta_deg, 132.0)) < 6.0
+
+
+def test_minimap_visibility_relaxed_mode_and_center_shift_tolerance():
+    from svhp.copilot.map_radar import is_minimap_patch_visible
+
+    # 1. 构造局部被暗阴影/红标遮掉 38% 金环弧段 + 4px 圆心微偏 + 彩色中低纹理的跑图小地图
+    patch = np.full((224, 224, 3), (42, 46, 54), dtype=np.uint8)
+    # 彩色平滑街区底色（避开灰白室内兜底支路）+ 适度道路网格（拉普拉斯方差约 500，介于 320 与 800 之间）
+    cv2.circle(patch, (116, 112), 86, (95, 78, 52), -1)
+    for k in range(48, 180, 14):
+        cv2.line(patch, (k, 42), (k, 182), (140, 118, 86), 2)
+        cv2.line(patch, (46, k), (186, k), (140, 118, 86), 2)
+    # 故意偏心 (+4, 0) 并只画 220° 金环（约 61% 闭合率，严格介于 0.55 和 0.72 之间）
+    cv2.ellipse(patch, (116, 112), (90, 90), 0.0, 0.0, 220.0, (90, 178, 218), 2)
+
+    assert is_minimap_patch_visible(patch, relaxed=False) is False
+    assert is_minimap_patch_visible(patch, relaxed=True) is True
+
+    # 2. 纯黑与纯色菜单背景即便在 relaxed=True 下也必须严格拦截
+    assert is_minimap_patch_visible(np.zeros((224, 224, 3), dtype=np.uint8), relaxed=True) is False
+    assert is_minimap_patch_visible(np.full((224, 224, 3), (38, 30, 24), dtype=np.uint8), relaxed=True) is False
+
+
+def test_crop_minimap_circle_supports_16_10_and_21_9_aspects():
+    from svhp.copilot.map_radar import is_minimap_visible
+
+    cfg = MinimapConfig()
+    rng = np.random.default_rng(23)
+    # 模拟 UE ShortestSide 等比锚定左上角 HUD：涵盖 720p/900p/1080p/2K/4K 及 16:10 / 21:9 异形屏
+    for w, h in ((1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160), (2560, 1600), (3440, 1440)):
+        frame = np.zeros((h, w, 3), dtype=np.uint8)
+        ui_scale = min(w / 1920.0, h / 1080.0)
+        cx = int(round(cfg.center_xy[0] * 1920.0 * ui_scale))
+        cy = int(round(cfg.center_xy[1] * 1080.0 * ui_scale))
+        ring_r = int(round(92.0 * ui_scale))
+        box_half = int(round(80.0 * ui_scale))
+        noise = rng.integers(0, 255, size=(box_half * 2, box_half * 2, 3), dtype=np.uint8)
+        frame[cy - box_half : cy + box_half, cx - box_half : cx + box_half] = noise
+        cv2.circle(frame, (cx, cy), ring_r, (95, 180, 220), thickness=max(2, int(round(2 * ui_scale))))
+        assert is_minimap_visible(frame, cfg) is True, f"{w}x{h} 分辨率下应准确裁出小地图并判可见"
+
+
+def test_overlay_preview_hysteresis_and_topmost_safe_call(tmp_path: Path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    pack_dir = tmp_path / "hyst"
+    (pack_dir / "assets" / "screenshots").mkdir(parents=True)
+    (pack_dir / "assets" / "map.webp").write_bytes(b"RIFF")
+    cv2.imwrite(str(pack_dir / "assets" / "screenshots" / "c1.png"), np.full((60, 80, 3), (40, 180, 220), dtype=np.uint8))
+    pack = inspect_external_map_pack(pack_dir)
+    m1 = MapMarker("c1", "边界宝箱", 200.0, 200.0, category="chest", image_rel="./assets/screenshots/c1.png")
+
+    app = QApplication.instance() or QApplication([])
+    ov = create_radar_overlay()
+    try:
+        ov.set_external_pack(pack)
+        ov.set_markers([m1])
+        ov.set_preview_threshold(70.0)
+        ov.resize(272, 540)
+        ov.show()
+
+        # 1. 距 60px (<=70px)：展开预览
+        ov.update_state(RadarPose(140.0, 200.0, 0.0, 0.9, "track"), None, set(), tracking_ok=True)
+        ov.repaint()
+        app.processEvents()
+        assert ov._paint_preview_cache is not None and ov._paint_preview_cache[1] is not None
+        assert ov._paint_preview_cache[1][0].id == "c1"
+
+        # 2. 退至 78px（70 < 78 <= 84 迟滞区间）：保持展开不抽动
+        ov.update_state(RadarPose(122.0, 200.0, 0.0, 0.9, "track"), None, set(), tracking_ok=True)
+        ov.repaint()
+        app.processEvents()
+        assert ov._paint_preview_cache is not None and ov._paint_preview_cache[1] is not None
+        assert ov._paint_preview_cache[1][0].id == "c1"
+
+        # 3. 退至 92px（>84px）：干净收起预览
+        ov.update_state(RadarPose(108.0, 200.0, 0.0, 0.9, "track"), None, set(), tracking_ok=True)
+        ov.repaint()
+        app.processEvents()
+        assert ov._paint_preview_cache is not None and ov._paint_preview_cache[1] is None
+
+        # 4. ensure_topmost 在 offscreen/无实窗下也能安全调用不抛异常
+        ov.ensure_topmost()
+    finally:
+        ov.close()
         app.processEvents()

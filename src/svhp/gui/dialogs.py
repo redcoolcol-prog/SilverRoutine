@@ -46,6 +46,7 @@ from svhp.updater import (
     fetch_update_manifest,
     format_version_tag,
     install_mode_label,
+    is_strongly_recommended_update,
     launch_update_handover,
     normalize_mirror_template,
     normalize_version_tag,
@@ -287,9 +288,9 @@ def build_environment_check_dialog(
     if err_cnt == 0 and warn_cnt == 0:
         hdr_txt, hdr_col = "✓ 全部体检项均通过，当前环境可直接运行。", T.JADE
     elif err_cnt == 0:
-        hdr_txt, hdr_col = f"⚠ 检测到 {warn_cnt} 项提醒，建议按下方指引检查（仍可尝试运行）。", "#E8B058"
+        hdr_txt, hdr_col = f"⚠ 检测到 {warn_cnt} 项提醒，建议按下方指引检查（仍可尝试运行）。", T.LOG_WARN
     else:
-        hdr_txt, hdr_col = f"✕ 检测到 {err_cnt} 项异常、{warn_cnt} 项提醒，请先按错误码指引处理。", "#F06A5A"
+        hdr_txt, hdr_col = f"✕ 检测到 {err_cnt} 项异常、{warn_cnt} 项提醒，请先按错误码指引处理。", T.LOG_ERROR
     hdr = _label(hdr_txt, "serif", 11.2, hdr_col, bold=True)
     hdr.setWordWrap(True)
     vl.addWidget(hdr)
@@ -308,8 +309,8 @@ def build_environment_check_dialog(
 
     badge_map = {
         "ok": ("✓ 通过", T.JADE),
-        "warn": ("⚠ 提醒", "#E8B058"),
-        "error": ("✕ 异常", "#F06A5A"),
+        "warn": ("⚠ 提醒", T.LOG_WARN),
+        "error": ("✕ 异常", T.LOG_ERROR),
     }
     for it in items:
         card = OrnateCard(notch=False, alpha=170, variant="silver")
@@ -319,7 +320,7 @@ def build_environment_check_dialog(
         top = QHBoxLayout()
         top.addWidget(_label(it.name, "sans", 9.6, T.GOLD_HI, bold=True))
         if it.error_code:
-            top.addWidget(_label(f"[{it.error_code}]", "mono", 9.0, "#F0B35A", bold=True))
+            top.addWidget(_label(f"[{it.error_code}]", "mono", 9.0, T.LOG_WARN, bold=True))
         top.addStretch(1)
         b_txt, b_col = badge_map.get(it.status, (it.status, T.MIST))
         top.addWidget(_label(b_txt, "sans", 9.2, b_col, bold=True))
@@ -376,12 +377,14 @@ def build_environment_check_dialog(
     return dlg, hdr_txt
 
 
-_TONE_STYLE: dict[str, tuple[str, str, str, str]] = {
-    "info": ("◆", T.GOLD_HI, "SILVER ROUTINE  ·  NOTICE", "silver"),
-    "warning": ("!", T.AMBER, "SILVER ROUTINE  ·  WARNING", "gold"),
-    "question": ("?", T.GOLD_HI, "SILVER ROUTINE  ·  CONFIRM", "gold"),
-    "danger": ("!", "#F06A5A", "SILVER ROUTINE  ·  CONFIRM", "gold"),
-}
+def _tone_style(tone: str) -> tuple[str, str, str, str]:
+    styles = {
+        "info": ("◆", T.GOLD_HI, "SILVER ROUTINE  ·  NOTICE", "silver"),
+        "warning": ("!", T.AMBER, "SILVER ROUTINE  ·  WARNING", "gold"),
+        "question": ("?", T.GOLD_HI, "SILVER ROUTINE  ·  CONFIRM", "gold"),
+        "danger": ("!", T.CRIMSON, "SILVER ROUTINE  ·  CONFIRM", "gold"),
+    }
+    return styles.get(tone, styles["info"])
 
 
 class StyledMessageDialog(QDialog):
@@ -401,7 +404,7 @@ class StyledMessageDialog(QDialog):
         super().__init__(parent)
         self.selected_key: str | None = cancel_key
         self._cancel_key = cancel_key
-        glyph, accent, bar_title, card_variant = _TONE_STYLE.get(tone, _TONE_STYLE["info"])
+        glyph, accent, bar_title, card_variant = _tone_style(tone)
 
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         self.setModal(True)
@@ -440,15 +443,16 @@ class StyledMessageDialog(QDialog):
         badge.setFixedSize(36, 36)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         badge.setFont(font("serif", 15.0, bold=True))
+        badge_bg = T.NAVY if T.is_light_theme() else "rgba(14, 22, 44, 190)"
         badge.setStyleSheet(
-            f"QLabel {{ color: {accent}; background: rgba(14, 22, 44, 190);"
+            f"QLabel {{ color: {accent}; background: {badge_bg};"
             f" border: 1.5px solid {accent}; border-radius: 18px; }}"
         )
         cl.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
 
         txt_col = QVBoxLayout()
         txt_col.setSpacing(7)
-        self.lbl_title = _label(title, "serif", 12.2, T.GOLD_HI if tone != "danger" else "#F29C8E", bold=True)
+        self.lbl_title = _label(title, "serif", 12.2, T.GOLD_HI if tone != "danger" else T.LOG_ERROR, bold=True)
         self.lbl_title.setWordWrap(True)
         txt_col.addWidget(self.lbl_title)
 
@@ -831,6 +835,18 @@ class UpdateDownloadDialog(QDialog):
         self.lbl_mode.setWordWrap(True)
         body.addWidget(self.lbl_mode)
 
+        if is_strongly_recommended_update(result):
+            min_disp = format_version_tag(result.min_recommended_version) or tag_disp
+            lbl_strong = _label(
+                f"⚠ 重要修复提醒：此版本修复了关键问题（建议最低版本 {min_disp}），强烈建议立即更新。",
+                "sans",
+                8.9,
+                T.AMBER,
+                bold=True,
+            )
+            lbl_strong.setWordWrap(True)
+            body.addWidget(lbl_strong)
+
         notes_card = OrnateCard(notch=False, alpha=170, variant="silver")
         nl = QVBoxLayout(notes_card)
         nl.setContentsMargins(16, 12, 16, 12)
@@ -839,7 +855,7 @@ class UpdateDownloadDialog(QDialog):
         self.txt_notes = QTextEdit()
         self.txt_notes.setReadOnly(True)
         self.txt_notes.setStyleSheet(
-            "QTextEdit { background: transparent; border: none; color: #EFE7D4; font-size: 12px; }"
+            f"QTextEdit {{ background: transparent; border: none; color: {T.IVORY}; font-size: 12px; }}"
         )
         notes_text = (result.body or result.summary or "").strip()
         if not notes_text:
@@ -868,11 +884,13 @@ class UpdateDownloadDialog(QDialog):
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setFormat("%p%")
         self.progress_bar.setFixedHeight(16)
+        pb_bg = T.NIGHT if T.is_light_theme() else "rgba(12, 18, 34, 180)"
+        pb_border = T.SILVER_LO if T.is_light_theme() else "rgba(214, 178, 106, 95)"
         self.progress_bar.setStyleSheet(
-            "QProgressBar { background: rgba(12, 18, 34, 180); border: 1px solid rgba(214, 178, 106, 95);"
-            " border-radius: 4px; color: #EFE7D4; text-align: center; font-size: 10px; }"
-            "QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
-            " stop:0 #9E7B3C, stop:1 #E4C27A); border-radius: 3px; }"
+            f"QProgressBar {{ background: {pb_bg}; border: 1px solid {pb_border};"
+            f" border-radius: 4px; color: {T.IVORY}; text-align: center; font-size: 10px; }}"
+            f"QProgressBar::chunk {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
+            f" stop:0 {T.GOLD_LO}, stop:1 {T.GOLD}); border-radius: 3px; }}"
         )
         pl.addWidget(self.progress_bar)
         body.addWidget(prog_card)
@@ -995,6 +1013,9 @@ class UpdateDownloadDialog(QDialog):
                         mirrors=tuple(mirrors_list),
                         runtime_hash=manifest.runtime_hash or self._result.runtime_hash,
                         manifest_url=self._result.manifest_url,
+                        min_recommended_version=(
+                            manifest.min_recommended_version or self._result.min_recommended_version
+                        ),
                     )
                 asset = (
                     select_update_asset(
@@ -1113,7 +1134,7 @@ class UpdateDownloadDialog(QDialog):
             self.progress_bar.setValue(0)
             self._set_status(message or "已取消更新下载。", T.AMBER)
         else:
-            self._set_status(f"✕ {message}（可重试或点击「GitHub 发布页」手动下载）", "#F06A5A")
+            self._set_status(f"✕ {message}（可重试或点击「GitHub 发布页」手动下载）", T.LOG_ERROR)
             self._log(f"软件内更新未完成：{message}")
         self.btn_action.setText("重试更新" if not is_cancelled else "立即下载并更新")
         self.btn_action.setEnabled(True)

@@ -423,3 +423,46 @@ def test_dismiss_benign_popup_claims_monthly_card_two_step_before_daily():
     assert "[实机] 日常一条龙完成" in summary
     assert inp.actions[0]["kind"] == "click" and inp.actions[1]["kind"] == "click"
     assert ocr.page == "hud"
+
+
+def test_run_daily_steps_accepts_weekly_progress_path_and_matches_gui_callers(tmp_path):
+    """回归（v1.0.34-beta.2 实机崩溃）：确认 run_daily_steps 接受 weekly_progress_path，
+    且 GUI window.py 中所有对 run_daily_steps / run_pipeline 的关键字传参均与目标函数签名一致。"""
+    import ast
+    import inspect
+    from pathlib import Path
+    from svhp.pipeline import run_pipeline
+
+    # 1) 静态 AST 核对：window.py / cli.py / headless.py 调用 run_daily_steps / run_pipeline 的全部 kwarg 必须存在
+    sig_map = {
+        "run_daily_steps": set(inspect.signature(run_daily_steps).parameters.keys()),
+        "run_pipeline": set(inspect.signature(run_pipeline).parameters.keys()),
+    }
+    checked_calls = 0
+    for rel_src in ("src/svhp/gui/window.py", "src/svhp/cli.py", "src/svhp/headless.py"):
+        tree = ast.parse(Path(rel_src).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in sig_map:
+                checked_calls += 1
+                for kw in node.keywords:
+                    if kw.arg is not None:
+                        assert kw.arg in sig_map[node.func.id], (
+                            f"{rel_src} 调用 {node.func.id}() 传入了未定义关键字参数 {kw.arg!r}"
+                        )
+    assert checked_calls >= 5
+
+    # 2) 运行时验证：传入 weekly_progress_path 正常执行不报错
+    ocr = FakeDailyOcr("hud")
+    inp = ReactiveInput(ocr)
+    s_fn, c_fn = _make_fast_time()
+    ctx = BotContext(LiveDummySource(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    wk_path = tmp_path / "weekly_progress.json"
+    summary = run_daily_steps(
+        ctx,
+        step_ids=("estate", "battle_pass"),
+        progress_path=tmp_path / "daily_progress.json",
+        weekly_progress_path=wk_path,
+        ledger_path=tmp_path / "ledger.jsonl",
+        daily_reset_hour=4,
+    )
+    assert "[实机] 日常一条龙完成" in summary

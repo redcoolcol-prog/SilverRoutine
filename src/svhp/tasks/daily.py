@@ -19,7 +19,12 @@ from svhp.capture import BlackFrameError
 from svhp.diagnostics import save_failure_snapshot
 from svhp.engine import BotContext, StopRequested, TaskTimeoutError, register_task
 from svhp.ledger import record_ledger_entry
-from svhp.progress import filter_remaining_steps, load_daily_progress, record_step_progress
+from svhp.progress import (
+    filter_remaining_steps,
+    load_daily_progress,
+    mark_weekly_task_done,
+    record_step_progress,
+)
 from svhp.vision import OcrEngine
 from svhp.tasks.battle_pass import is_battle_pass_ready, run_battle_pass
 from svhp.tasks.estate import inspect_estate_page, run_estate
@@ -131,6 +136,7 @@ def run_daily_steps(
     combat_config: CombatConfig | None = None,
     gift_config: GiftConfig | None = None,
     progress_path: Path | None = None,
+    weekly_progress_path: Path | None = None,
     ledger_path: Path | None = None,
     resume: bool = False,
     ensure_simplified_setup: bool = False,
@@ -322,6 +328,14 @@ def run_daily_steps(
             raise
         if progress_path is not None and not ctx.dry_run:
             record_step_progress(s.id, "done", progress_path, reset_hour=daily_reset_hour)
+        if weekly_progress_path is not None and not ctx.dry_run:
+            if s.id == "battle_pass" and any(k in str(msg or "") for k in ("周经验已满", "本周经验已达上限", "已满")):
+                mark_weekly_task_done(
+                    "battle_pass_weekly",
+                    done=True,
+                    path=weekly_progress_path,
+                    reset_hour=daily_reset_hour,
+                )
         if ledger_path is not None and not ctx.dry_run:
             entry = record_ledger_entry(
                 s.id,
@@ -347,12 +361,13 @@ def run_daily_steps(
 
 @register_task("daily", "日常一条龙", "自动进大世界并按序串联历练清体力、待办事项、城市地产与侦探行令")
 def run_daily(ctx: BotContext) -> str:
-    from svhp.config import DAILY_LEDGER_PATH, DAILY_PROGRESS_PATH
+    from svhp.config import DAILY_LEDGER_PATH, DAILY_PROGRESS_PATH, WEEKLY_PROGRESS_PATH
 
     return run_daily_steps(
         ctx,
         auto_enter_world=not ctx.dry_run,
         progress_path=DAILY_PROGRESS_PATH if not ctx.dry_run else None,
+        weekly_progress_path=WEEKLY_PROGRESS_PATH if not ctx.dry_run else None,
         ledger_path=DAILY_LEDGER_PATH if not ctx.dry_run else None,
         retry_failed_step=not ctx.dry_run,
     )

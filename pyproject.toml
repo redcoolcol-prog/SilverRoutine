@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "svhp"
-version = "1.0.33"
+version = "1.0.34"
 description = "SVHP — 轻量级《白银之城》纯视觉自动化（一条龙）框架"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

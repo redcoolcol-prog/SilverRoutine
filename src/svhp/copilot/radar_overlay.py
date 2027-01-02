@@ -25,6 +25,7 @@ from svhp.copilot.map_radar import (
     find_nearest_uncollected,
     format_distance_m,
     get_marker_short_badge,
+    load_indoor_floor_rgb,
     pick_nearby_indoor_entry,
     pick_preview_marker,
     resolve_marker_image_path,
@@ -36,12 +37,17 @@ from svhp.copilot.puzzle_guides import get_marker_radar_kind, get_puzzle_guide
 OVERLAY_DOCK_RECT: tuple[float, float, float, float] = (0.76, 0.18, 0.98, 0.60)
 OVERLAY_STATES: tuple[str, ...] = ("expanded", "capsule", "hidden")
 
-# Win32 扩展窗口样式常量
+# Win32 扩展窗口样式与 Z-Order 常量
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOPMOST = 0x00000008
+HWND_TOPMOST = -1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 
 
 @dataclass(frozen=True)
@@ -81,8 +87,36 @@ def cycle_overlay_mode(current: str) -> str:
     return OVERLAY_STATES[(idx + 1) % len(OVERLAY_STATES)]
 
 
+def ensure_win32_topmost(hwnd: int, *, frame_changed: bool = False) -> bool:
+    """用 SetWindowPos(HWND_TOPMOST) 真正抬升并保活浮窗 Z 序（绝不抢焦点，防无边框游戏压盖）。"""
+    if os.name != "nt" or not hwnd:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        user32 = ctypes.windll.user32
+        set_pos = user32.SetWindowPos
+        set_pos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        set_pos.restype = wintypes.BOOL
+        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        if frame_changed:
+            flags |= SWP_FRAMECHANGED
+        return bool(set_pos(wintypes.HWND(int(hwnd)), wintypes.HWND(HWND_TOPMOST), 0, 0, 0, 0, flags))
+    except Exception:
+        return False
+
+
 def apply_win32_clickthrough(hwnd: int, *, enabled: bool) -> bool:
-    """为浮窗切换 Win32 鼠标穿透 + 不抢焦点 + 置顶扩展样式（64 位安全 ctypes 声明）。"""
+    """为浮窗切换 Win32 鼠标穿透 + 不抢焦点 + 置顶扩展样式（64 位安全 ctypes 声明，并调用 SetWindowPos 生效）。"""
     if os.name != "nt" or not hwnd:
         return False
     import ctypes
@@ -104,6 +138,7 @@ def apply_win32_clickthrough(hwnd: int, *, enabled: bool) -> bool:
         else:
             new_style = base & ~WS_EX_TRANSPARENT
         set_long(h, GWL_EXSTYLE, ctypes.c_long(new_style))
+        ensure_win32_topmost(int(hwnd), frame_changed=True)
         return True
     except Exception:
         return False
@@ -224,6 +259,7 @@ def create_radar_overlay(
             self._indoor_scenes: tuple[IndoorScene, ...] = ()
             self._indoor_scene: IndoorScene | None = None
             self._indoor_floor: IndoorFloor | None = None
+            self._indoor_unmapped: bool = False
             self._floor_rgb_cache: dict[str, np.ndarray | None] = {}
             self._collected: set[str] = set()
             self._skipped: set[str] = set()
@@ -536,6 +572,10 @@ def create_radar_overlay(
             apply_win32_clickthrough(int(self.winId()), enabled=self._clickthrough)
             self.update()
 
+        def ensure_topmost(self) -> None:
+            """轻量刷新 Win32 HWND_TOPMOST Z 序，防止无边框游戏切场景压盖浮窗。"""
+            ensure_win32_topmost(int(self.winId()), frame_changed=False)
+
         def set_mode(self, mode: str) -> None:
             self._mode = mode if mode in OVERLAY_STATES else "expanded"
             self.update()
@@ -605,9 +645,11 @@ def create_radar_overlay(
             self.update()
 
         def set_indoor_view(self, scene: IndoorScene | None, floor: IndoorFloor | None) -> None:
-            """切换小雷达室内/下水道楼层模式（底图按需懒加载缓存，传 None 恢复地表）。"""
+            """切换小雷达室内/下水道楼层模式（底图按需懒加载并合成深色背景，传 None 恢复地表）。"""
             self._indoor_scene = scene
             self._indoor_floor = floor
+            if scene is not None and floor is not None:
+                self._indoor_unmapped = False
             self._cache_key = None
             self._cache_img = None
             self._bump_filter_ver()
@@ -616,15 +658,20 @@ def create_radar_overlay(
                 if floor.img_rel and self._pack is not None:
                     fpath = resolve_pack_asset_path(self._pack, floor.img_rel)
                     if fpath is not None:
-                        try:
-                            from PIL import Image
-
-                            with Image.open(fpath) as im:
-                                rgb_arr = np.ascontiguousarray(np.array(im.convert("RGB")))
-                        except Exception:
-                            rgb_arr = None
+                        rgb_arr = load_indoor_floor_rgb(fpath, bg_rgb=(14, 17, 26))
                 self._floor_rgb_cache[floor.id] = rgb_arr
             self.update()
+
+        def set_indoor_unmapped(self, unmapped: bool) -> None:
+            """标记当前处于无楼层底图的大型建筑室内（如环河警局），用于显示锚定入口状态提示。"""
+            val = bool(unmapped)
+            if val != self._indoor_unmapped:
+                self._indoor_unmapped = val
+                self.update()
+
+        @property
+        def is_indoor_unmapped(self) -> bool:
+            return self._indoor_unmapped
 
         @property
         def is_indoor_view(self) -> bool:
@@ -828,17 +875,27 @@ def create_radar_overlay(
             rad = math.radians(pose.theta_deg)
             c, s = math.cos(rad) * scale, math.sin(rad) * scale
             half = out_size * 0.5
+            if px_c < -span or py_c < -span or px_c > ww + span or py_c > wh + span:
+                return None
+            # 先按旋转包围盒零拷贝切出局部小块（避免在 6144×4096 / 3072×3072 整图上跨页采样）
+            roi_r = int(math.ceil(span * 1.45)) + 4
+            x0 = max(0, int(math.floor(px_c - roi_r)))
+            y0 = max(0, int(math.floor(py_c - roi_r)))
+            x1 = min(ww, int(math.ceil(px_c + roi_r)))
+            y1 = min(wh, int(math.ceil(py_c + roi_r)))
+            if x1 <= x0 or y1 <= y0:
+                return None
+            sub_rgb = src_rgb[y0:y1, x0:x1]
+            lpx, lpy = px_c - x0, py_c - y0
             m = np.array(
                 [
-                    [c, s, half - c * px_c - s * py_c],
-                    [-s, c, half + s * px_c - c * py_c],
+                    [c, s, half - c * lpx - s * lpy],
+                    [-s, c, half + s * lpx - c * lpy],
                 ],
                 dtype=np.float32,
             )
-            if px_c < -span or py_c < -span or px_c > ww + span or py_c > wh + span:
-                return None
             crop = cv2.warpAffine(
-                src_rgb,
+                sub_rgb,
                 m,
                 (out_size, out_size),
                 flags=cv2.INTER_LINEAR,
@@ -904,8 +961,12 @@ def create_radar_overlay(
             else:
                 if self._indoor_scene is not None and self._indoor_floor is not None:
                     fl_tag = f"{self._indoor_floor.label}"
-                    p.setPen(QColor(110, 232, 255))
-                    p.drawText(10, 7, w - 20, 18, Qt.AlignmentFlag.AlignLeft, f"◈ 室内·{fl_tag}  {hk_big}大图 {hk_mark}标")
+                    st_in = "实时" if self._tracking_ok else "定位中"
+                    p.setPen(QColor(110, 232, 255) if self._tracking_ok else QColor(240, 188, 102))
+                    p.drawText(10, 7, w - 20, 18, Qt.AlignmentFlag.AlignLeft, f"◈ 室内·{fl_tag}({st_in}) {hk_big}图 {hk_mark}标")
+                elif self._indoor_unmapped:
+                    p.setPen(QColor(255, 206, 118))
+                    p.drawText(10, 7, w - 20, 18, Qt.AlignmentFlag.AlignLeft, f"◈ 室内·按M校准  {hk_big}图 {hk_mark}标")
                 else:
                     status_tag = "实时" if (self._pose is not None and self._tracking_ok) else "定位中"
                     p.setPen(QColor(244, 212, 122) if self._tracking_ok else QColor(240, 180, 90))
@@ -926,10 +987,16 @@ def create_radar_overlay(
                     if self._pose is not None
                     else []
                 )
+                if self.is_indoor_view:
+                    local_pv_cands = [
+                        m for m in local_pv_cands
+                        if m.indoor_scene_id == self._indoor_scene.id
+                    ]
                 if self._target_id:
                     tgt_pv = self._marker_map.get(self._target_id)
                     if tgt_pv is not None and all(x.id != tgt_pv.id for x in local_pv_cands):
-                        local_pv_cands.append(tgt_pv)
+                        if not self.is_indoor_view or tgt_pv.indoor_scene_id == self._indoor_scene.id:
+                            local_pv_cands.append(tgt_pv)
                 preview_hit = pick_preview_marker(
                     self._pose,
                     local_pv_cands,
@@ -942,6 +1009,21 @@ def create_radar_overlay(
                     enabled_item_ids=self._sync_enabled_item_ids,
                     include_explore=True,
                 )
+                # 与控制器同步的 14px 退出迟滞，避免 70px 临界徘徊时下方预览区闪黑或高度跳动
+                if (
+                    preview_hit is None
+                    and self._pose is not None
+                    and self._preview_marker_id
+                    and not self._preview_marker_id.startswith("entry:")
+                    and self._preview_marker_id not in self._collected
+                    and self._preview_marker_id not in self._skipped
+                ):
+                    prev_m = self._marker_map.get(self._preview_marker_id)
+                    if prev_m is not None and prev_m.image_rel:
+                        if not self.is_indoor_view or prev_m.indoor_scene_id == self._indoor_scene.id:
+                            d_prev = math.hypot(prev_m.x - self._pose.x, prev_m.y - self._pose.y)
+                            if d_prev <= self._preview_threshold_px + 14.0:
+                                preview_hit = (prev_m, d_prev)
                 entry_preview = None
                 if preview_hit is None and not self.is_indoor_view and self._indoor_scenes:
                     en_hit = pick_nearby_indoor_entry(
@@ -1011,7 +1093,14 @@ def create_radar_overlay(
                     if m.id in self._collected:
                         continue
                     if self.is_indoor_view:
-                        if m.indoor_scene_id != self._indoor_scene.id or m.indoor_floor_id != self._indoor_floor.id:
+                        # 同室内场景（如中心环塔 B1~B4 底图 99% 重叠）全楼层兜底显示，防止切层差错导致脚边宝箱隐身
+                        if m.indoor_scene_id != self._indoor_scene.id:
+                            continue
+                        if self._hide_skipped and m.id in self._skipped and m.id != self._target_id:
+                            continue
+                        if self._sync_enabled_cats is not None and m.category not in self._sync_enabled_cats and m.id != self._target_id:
+                            continue
+                        if self._sync_enabled_item_ids is not None and m.item_id and m.item_id not in self._sync_enabled_item_ids and m.id != self._target_id:
                             continue
                     elif not self._is_marker_allowed(m):
                         continue
@@ -1022,7 +1111,7 @@ def create_radar_overlay(
                     d_sq = dx * dx + dy * dy
                     if d_sq > rad_limit_sq:
                         continue
-                    if m.category == "chest" and d_sq <= max_disp_sq and self._is_marker_allowed(m):
+                    if m.category == "chest" and d_sq <= max_disp_sq and (self.is_indoor_view or self._is_marker_allowed(m)):
                         chest_in_view += 1
                     # 与 _render_map_crop 的仿射矩阵完全一致：[[c, s], [-s, c]]
                     rx = (dx * cos_t + dy * sin_t) * scale_px
@@ -1039,22 +1128,34 @@ def create_radar_overlay(
                         combat_points.append((m, px, py))
                         continue
                     is_sk = m.id in self._skipped
+                    is_other_fl = self.is_indoor_view and m.indoor_floor_id != self._indoor_floor.id
                     fill, edge, r_dot = _KIND_STYLES.get(kind, _KIND_STYLES["other"])
                     if is_sk:
                         fill = QColor(140, 148, 162, 110)
                         edge = QColor(60, 66, 78, 120)
+                    elif is_other_fl:
+                        fill = QColor(fill.red(), fill.green(), fill.blue(), 145)
+                        edge = QColor(120, 220, 255, 165)
                     p.setBrush(fill)
-                    p.setPen(QPen(edge, 0.9, Qt.PenStyle.DashLine if is_sk else Qt.PenStyle.SolidLine))
+                    p.setPen(QPen(edge, 0.9, Qt.PenStyle.DashLine if (is_sk or is_other_fl) else Qt.PenStyle.SolidLine))
                     p.drawEllipse(QPointF(px, py), r_dot, r_dot)
                     self._marker_hits.append((m, px, py, r_dot))
 
-                # 战斗解锁：绯红小三角 ▲（暂跳过降噪变灰半透明）
+                # 战斗解锁：绯红小三角 ▲（暂跳过/异层降噪半透明）
                 if combat_points:
                     cb_fill, cb_edge, cb_r = _KIND_STYLES["combat"]
                     for m_it, px, py in combat_points:
                         is_sk = m_it.id in self._skipped
-                        p.setBrush(QColor(140, 148, 162, 110) if is_sk else cb_fill)
-                        p.setPen(QPen(QColor(60, 66, 78, 120) if is_sk else cb_edge, 1.0, Qt.PenStyle.DashLine if is_sk else Qt.PenStyle.SolidLine))
+                        is_other_fl = self.is_indoor_view and m_it.indoor_floor_id != self._indoor_floor.id
+                        if is_sk:
+                            f_col, e_col = QColor(140, 148, 162, 110), QColor(60, 66, 78, 120)
+                        elif is_other_fl:
+                            f_col = QColor(cb_fill.red(), cb_fill.green(), cb_fill.blue(), 150)
+                            e_col = QColor(120, 220, 255, 175)
+                        else:
+                            f_col, e_col = cb_fill, cb_edge
+                        p.setBrush(f_col)
+                        p.setPen(QPen(e_col, 1.0, Qt.PenStyle.DashLine if (is_sk or is_other_fl) else Qt.PenStyle.SolidLine))
                         p.drawPolygon(QPolygonF([
                             QPointF(px, py - cb_r),
                             QPointF(px + cb_r * 0.92, py + cb_r * 0.72),
@@ -1062,22 +1163,38 @@ def create_radar_overlay(
                         ]))
                         self._marker_hits.append((m_it, px, py, cb_r))
 
-                # 机关解谜：电青小方块 ▪（暂跳过降噪变灰半透明）
+                # 机关解谜：电青小方块 ▪（暂跳过/异层降噪半透明）
                 if puzzle_points:
                     pz_fill, pz_edge, pz_r = _KIND_STYLES["puzzle"]
                     for m_it, px, py in puzzle_points:
                         is_sk = m_it.id in self._skipped
-                        p.setBrush(QColor(140, 148, 162, 110) if is_sk else pz_fill)
-                        p.setPen(QPen(QColor(60, 66, 78, 120) if is_sk else pz_edge, 1.0, Qt.PenStyle.DashLine if is_sk else Qt.PenStyle.SolidLine))
+                        is_other_fl = self.is_indoor_view and m_it.indoor_floor_id != self._indoor_floor.id
+                        if is_sk:
+                            f_col, e_col = QColor(140, 148, 162, 110), QColor(60, 66, 78, 120)
+                        elif is_other_fl:
+                            f_col = QColor(pz_fill.red(), pz_fill.green(), pz_fill.blue(), 150)
+                            e_col = QColor(160, 232, 255, 175)
+                        else:
+                            f_col, e_col = pz_fill, pz_edge
+                        p.setBrush(f_col)
+                        p.setPen(QPen(e_col, 1.0, Qt.PenStyle.DashLine if (is_sk or is_other_fl) else Qt.PenStyle.SolidLine))
                         p.drawRect(int(round(px - pz_r)), int(round(py - pz_r)), int(round(pz_r * 2)), int(round(pz_r * 2)))
                         self._marker_hits.append((m_it, px, py, pz_r))
 
-                # 醒目亮金色宝箱菱形 ◆（暂跳过降噪变灰半透明）
+                # 醒目亮金色宝箱菱形 ◆（同层全亮，同场景异层半透明+青虚边绝不隐身漏检）
                 c_fill, c_edge, c_r = _KIND_STYLES["chest"]
                 for m_it, px, py in chest_points:
                     is_sk = m_it.id in self._skipped
-                    p.setBrush(QColor(140, 148, 162, 115) if is_sk else c_fill)
-                    p.setPen(QPen(QColor(60, 66, 78, 130) if is_sk else c_edge, 1.3, Qt.PenStyle.DashLine if is_sk else Qt.PenStyle.SolidLine))
+                    is_other_fl = self.is_indoor_view and m_it.indoor_floor_id != self._indoor_floor.id
+                    if is_sk:
+                        f_col, e_col = QColor(140, 148, 162, 115), QColor(60, 66, 78, 130)
+                    elif is_other_fl:
+                        f_col = QColor(c_fill.red(), c_fill.green(), c_fill.blue(), 165)
+                        e_col = QColor(120, 224, 255, 200)
+                    else:
+                        f_col, e_col = c_fill, c_edge
+                    p.setBrush(f_col)
+                    p.setPen(QPen(e_col, 1.3, Qt.PenStyle.DashLine if (is_sk or is_other_fl) else Qt.PenStyle.SolidLine))
                     diamond = QPolygonF([
                         QPointF(px, py - c_r),
                         QPointF(px + c_r, py),
@@ -1157,7 +1274,12 @@ def create_radar_overlay(
 
             if self._pose is None:
                 p.setPen(QColor(168, 176, 194))
-                p.drawText(10, int(cy + rad + 16), w - 20, 36, Qt.AlignmentFlag.AlignHCenter, "等待大世界小地图定位…")
+                wait_msg = (
+                    "按游戏 M 打开大地图即可校准"
+                    if (self._indoor_unmapped or self.is_indoor_view)
+                    else "等待定位…（按 M 大地图可秒校）"
+                )
+                p.drawText(10, int(cy + rad + 16), w - 20, 36, Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap, wait_msg)
                 return
 
             tgt_active = self._marker_map.get(self._target_id) if self._target_id else None
@@ -1171,13 +1293,20 @@ def create_radar_overlay(
                 near_list = self._paint_near_cache[1]
             else:
                 near_cats = self._sync_enabled_cats if self._sync_enabled_cats else {"chest"}
+                in_view = self.is_indoor_view
+                near_pool = (
+                    [m for m in self._markers if m.indoor_scene_id == self._indoor_scene.id]
+                    if in_view
+                    else self._markers
+                )
+                eff_hide_in = False if in_view else self._hide_indoor
                 chest_near = find_nearest_uncollected(
                     self._pose,
-                    self._markers,
+                    near_pool,
                     self._collected,
-                    limit=3,
+                    limit=5,
                     categories=({"chest"} if "chest" in near_cats else near_cats),
-                    hide_indoor=self._hide_indoor,
+                    hide_indoor=eff_hide_in,
                     skipped_ids=self._skipped,
                     enabled_item_ids=self._sync_enabled_item_ids,
                 )
@@ -1186,11 +1315,11 @@ def create_radar_overlay(
                     if chest_near
                     else list(find_nearest_uncollected(
                         self._pose,
-                        self._markers,
+                        near_pool,
                         self._collected,
-                        limit=3,
+                        limit=5,
                         categories=self._sync_enabled_cats,
-                        hide_indoor=self._hide_indoor,
+                        hide_indoor=eff_hide_in,
                         skipped_ids=self._skipped,
                         enabled_item_ids=self._sync_enabled_item_ids,
                     ))
@@ -1198,17 +1327,21 @@ def create_radar_overlay(
                 # 若同步筛选包含探索且脚边 <=65px 内有解谜/战斗探索点，插队提醒（最多 2 条，平层优先）
                 if self._sync_enabled_cats is None or "explore" in self._sync_enabled_cats:
                     exp_cands = list(self._iter_markers_in_radius(self._pose.x, self._pose.y, 65.0))
+                    if in_view:
+                        exp_cands = [m for m in exp_cands if m.indoor_scene_id == self._indoor_scene.id]
                     exp_near = find_nearest_uncollected(
                         self._pose,
                         exp_cands,
                         self._collected,
                         limit=5,
                         categories={"explore"},
-                        hide_indoor=self._hide_indoor,
+                        hide_indoor=eff_hide_in,
                         skipped_ids=self._skipped,
                         enabled_item_ids=self._sync_enabled_item_ids,
                     )
                     def _elev_pen(mk: MapMarker) -> float:
+                        if in_view and self._indoor_floor is not None and mk.indoor_floor_id and mk.indoor_floor_id != self._indoor_floor.id:
+                            return 28.0
                         if mk.elevation_tag in ("高处/屋顶 ↑", "低处/下方 ↓"):
                             return 32.0
                         if mk.elevation_tag == "高处/楼上 ↑":
@@ -1226,6 +1359,9 @@ def create_radar_overlay(
                             if added >= 2:
                                 break
                     near_list.sort(key=lambda item: item[1] + _elev_pen(item[0]))
+                elif in_view and self._indoor_floor is not None:
+                    cur_fid = self._indoor_floor.id
+                    near_list.sort(key=lambda item: item[1] + (28.0 if (item[0].indoor_floor_id and item[0].indoor_floor_id != cur_fid) else 0.0))
                 self._paint_near_cache = (near_cache_key, near_list)
 
             y_txt = int(cy + rad + 10)
@@ -1282,7 +1418,11 @@ def create_radar_overlay(
                     p.setPen(QColor(140, 232, 188))
                     prefix = "•"
                 short_b = get_marker_short_badge(m)
-                elev = f"[{m.elevation_tag.split('/')[0]}]" if m.elevation_tag else (f"[{short_b}]" if kind in ("puzzle", "combat") and short_b else "")
+                if self.is_indoor_view and m.indoor_floor_id and self._indoor_floor is not None and m.indoor_floor_id != self._indoor_floor.id:
+                    fl_obj = next((f for f in self._indoor_scene.floors if f.id == m.indoor_floor_id), None)
+                    elev = f"[{fl_obj.label}]" if fl_obj is not None else "[异层]"
+                else:
+                    elev = f"[{m.elevation_tag.split('/')[0]}]" if m.elevation_tag else (f"[{short_b}]" if kind in ("puzzle", "combat") and short_b else "")
                 short_name = m.name if len(m.name) <= 11 else m.name[:10] + "…"
                 p.drawText(10, y_txt, w - 20, 18, Qt.AlignmentFlag.AlignLeft, f"{prefix} {short_name}{elev} · {format_distance_m(dist)}")
                 self._row_hits.append((m, row_r))
@@ -1329,7 +1469,8 @@ def create_radar_overlay(
                 p.setPen(QColor(116, 232, 255))
                 hdr = f"🚪 [入口] {e_sc.name}（{format_distance_m(e_dist)}）"
                 p.drawText(10, top_y, w - 20, 16, Qt.AlignmentFlag.AlignLeft, hdr[:28])
-                shown_note = f"💡 内含 {len(e_sc.floors)} 层 · 余 {e_rem} 点，按 F9 可切入室内图"
+                fl_dn_key = self._hotkey_labels.get("floor_down", "Alt+PgDn")
+                shown_note = f"💡 内含 {len(e_sc.floors)} 层 · 余 {e_rem} 点，进入后自动切层或按 {fl_dn_key}/{hk_big} 切换"
                 note_h = 34
                 img_y = top_y + 18
                 avail_h = max(60, h - img_y - note_h - 6)

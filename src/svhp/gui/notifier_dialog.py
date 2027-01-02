@@ -252,10 +252,12 @@ class NotifierConfigDialog(QDialog):
         self.channel_list.setFixedWidth(196)
         self.channel_list.setMinimumHeight(252)
         self.channel_list.setMaximumHeight(272)
+        list_bg = T.NAVY if T.is_light_theme() else "rgba(16, 22, 34, 175)"
+        sel_bg = T.ROYAL if T.is_light_theme() else "rgba(196, 155, 86, 65)"
         self.channel_list.setStyleSheet(
-            f"QListWidget {{ background: rgba(16, 22, 34, 175); border: 1px solid {T.SILVER_LO}; border-radius: 6px; padding: 3px; color: {T.IVORY}; }}"
+            f"QListWidget {{ background: {list_bg}; border: 1px solid {T.SILVER_LO}; border-radius: 6px; padding: 3px; color: {T.IVORY}; }}"
             f"QListWidget::item {{ padding: 4px 6px; border-radius: 4px; }}"
-            f"QListWidget::item:selected {{ background: rgba(196, 155, 86, 65); color: {T.GOLD_HI}; }}"
+            f"QListWidget::item:selected {{ background: {sel_bg}; color: {T.GOLD_HI}; }}"
         )
         self.channel_stack = QStackedWidget()
         self._channel_checks: dict[str, DiamondCheck] = {}

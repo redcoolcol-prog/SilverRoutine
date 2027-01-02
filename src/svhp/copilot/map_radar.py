@@ -416,12 +416,40 @@ def load_indoor_floor_bgr(
     if arr.shape[2] == 3:
         return np.ascontiguousarray(arr)
     if arr.shape[2] >= 4:
-        alpha = arr[:, :, 3:4].astype(np.float32) / 255.0
-        fg = arr[:, :, :3].astype(np.float32)
-        bg = np.array(bg_bgr, dtype=np.float32).reshape(1, 1, 3)
-        comp = fg * alpha + bg * (1.0 - alpha)
-        return np.ascontiguousarray(np.clip(comp, 0.0, 255.0).astype(np.uint8))
+        # 整数 uint16 混合，避免 3072×3072×3 float32 大内存分配与耗时拷贝
+        a = arr[:, :, 3:4].astype(np.uint16)
+        inv_a = 255 - a
+        fg = arr[:, :, :3].astype(np.uint16)
+        bg = np.array(bg_bgr, dtype=np.uint16).reshape(1, 1, 3)
+        comp = ((fg * a + bg * inv_a + 127) // 255).astype(np.uint8)
+        return np.ascontiguousarray(comp)
     return None
+
+
+def load_indoor_floor_gray(
+    floor_path: Path,
+    *,
+    bg_val: int = 20,
+) -> np.ndarray | None:
+    """极速加载室内/下水道楼层单通道灰度底图（整数 Alpha 合成，供定位器建索引使用）。"""
+    arr: np.ndarray | None = None
+    try:
+        raw = np.fromfile(str(floor_path), dtype=np.uint8)
+        if raw.size > 0:
+            arr = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
+    except Exception:
+        arr = None
+    if arr is None or arr.size == 0:
+        bgr = load_indoor_floor_bgr(floor_path, bg_bgr=(bg_val, bg_val, bg_val))
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr is not None else None
+    if arr.ndim == 2:
+        return np.ascontiguousarray(arr)
+    if arr.shape[2] == 3:
+        return cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_BGR2GRAY)
+    a = arr[:, :, 3].astype(np.uint16)
+    out = ((gray.astype(np.uint16) * a + np.uint16(bg_val) * (255 - a) + 127) // 255).astype(np.uint8)
+    return np.ascontiguousarray(out)
 
 
 def load_indoor_floor_rgb(
@@ -1075,6 +1103,30 @@ def pick_nearby_indoor_entry(
     return (best[1], best[2], best[0], best[3]) if best is not None else None
 
 
+def find_nearest_indoor_scene_by_entry(
+    pose: RadarPose | None,
+    scenes: Sequence[IndoorScene],
+    *,
+    threshold_px: float = 160.0,
+) -> tuple[IndoorScene, IndoorEntry, float] | None:
+    """按入口世界坐标寻找距离玩家最近的室内/下水道场景（不限是否仍有未收集点，用于自动切入室内定位）。"""
+    if pose is None or not scenes or threshold_px <= 0:
+        return None
+    best: tuple[float, IndoorScene, IndoorEntry] | None = None
+    for sc in scenes:
+        if not sc.floors:
+            continue
+        for en in sc.entries:
+            dx = en.x - pose.x
+            dy = en.y - pose.y
+            if abs(dx) > threshold_px or abs(dy) > threshold_px:
+                continue
+            d = math.hypot(dx, dy)
+            if d <= threshold_px and (best is None or d < best[0]):
+                best = (d, sc, en)
+    return (best[1], best[2], best[0]) if best is not None else None
+
+
 def load_external_map_bundle(pack: ExternalMapPack, map_height: int) -> tuple[list[MapMarker], ExternalMapMeta]:
     """一次读取外部地图包全量元数据：点位、分类/子类、奖励模板、i18n、城区多边形、路线与室内场景。"""
     data_js = _resolve_data_js(pack)
@@ -1489,14 +1541,25 @@ def pick_obtained_reward_candidate(
     skipped_ids: set[str] | None = None,
     enabled_cats: set[str] | None = None,
     enabled_item_ids: set[str] | None = None,
+    include_chests: bool = False,
 ) -> tuple[MapMarker, float] | None:
-    """为「已获得」结算横幅选取最近的未收集 Tier 3（解谜/战斗）点位（平层优先，跳过暂搁置点位）。"""
+    """为「已获得」结算横幅选取最近的未收集点位（平层优先，跳过暂搁置点位）。
+
+    - 默认仅匹配 Tier 3（解谜/战斗）explore 点位；
+    - include_chests=True 时同时匹配宝箱大类（覆盖密码保险箱/觅闻锁箱与播开箱过场动画弹出「已获得」的场景）。
+    """
     if pose is None or radius_px <= 0:
         return None
     skip = skipped_ids or set()
+
+    def _eligible(m: MapMarker) -> bool:
+        if m.category == "explore" and get_auto_collect_tier(m) == 3:
+            return True
+        return bool(include_chests and m.category == "chest")
+
     if target_id and target_id not in collected_ids and target_id not in skip:
         for m in markers:
-            if m.id == target_id and get_auto_collect_tier(m) == 3 and m.category == "explore":
+            if m.id == target_id and _eligible(m):
                 if not (hide_indoor and m.indoor):
                     d = math.hypot(m.x - pose.x, m.y - pose.y)
                     if d <= radius_px:
@@ -1504,7 +1567,7 @@ def pick_obtained_reward_candidate(
                 break
     best: tuple[float, float, MapMarker] | None = None
     for m in markers:
-        if m.category != "explore" or get_auto_collect_tier(m) != 3:
+        if not _eligible(m):
             continue
         if m.id in collected_ids or m.id in skip:
             continue
@@ -1658,8 +1721,10 @@ def is_indoor_minimap_style(
     """判断小地图圆环有效区是否为「室内/下水道灰白平面图」风格（<1ms，纯 OpenCV/NumPy）。
 
     实机与外部底图标定分离度（使用对暗部更稳健的 RGB 色差 chroma = max-min）：
-    - 室内/下水道平面图：chroma 中位数 <= 12，低色差像素占比 >= 0.60（允许半透明透景与任务图标）；
-    - 地表彩色地形图：chroma 中位数 20~28，低色差像素占比 <= 0.45。
+    - 常规室内/下水道平面图：chroma 中位数 <= 15，低色差像素占比 >= 0.55；
+    - 含大面积半透明金黄奖励圈（如觅闻锁箱范围圈占 35%~65% 面积）的室内平面图：
+      排除纯金黄光圈后，剩余非黄区域几乎为纯灰阶（chroma 中位数 <= 4.0 且 chroma <= 8 占比 >= 0.76）；
+    - 地表彩色地形图（含暖棕色屋顶）：非黄区域色差中位数 5~13、纯灰占比仅 0.32~0.73，严格判 False。
     """
     if patch_bgr.ndim != 3 or min(patch_bgr.shape[:2]) < 64:
         return False
@@ -1671,7 +1736,8 @@ def is_indoor_minimap_style(
         valid = m > 0
     else:
         valid = mask > 0
-    if int(valid.sum()) < 64:
+    valid_cnt = int(valid.sum())
+    if valid_cnt < 64:
         return False
 
     gray = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY)
@@ -1684,18 +1750,162 @@ def is_indoor_minimap_style(
         - np.min(patch_bgr, axis=2).astype(np.int16)
     )
     c_vals = chroma[valid]
-    if float(np.median(c_vals)) > 15.0:
+    if float(np.median(c_vals)) <= 15.0 and float((c_vals <= 18).mean()) >= 0.55:
+        return True
+
+    # 奖励/任务大黄圈容忍支路：半透明金黄光圈叠加在灰白室内图上时，非黄区域仍保持极纯灰阶
+    hsv = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2HSV)
+    yellow = (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 34) & (hsv[:, :, 1] >= 40) & (chroma >= 18)
+    y_ratio = float((valid & yellow).sum()) / float(valid_cnt)
+    if y_ratio < 0.10:
         return False
-    return float((c_vals <= 18).mean()) >= 0.55
+    non_y = valid & (~yellow)
+    non_y_cnt = int(non_y.sum())
+    if non_y_cnt >= 60:
+        c_ny = chroma[non_y]
+        return float(np.median(c_ny)) <= 4.0 and float((c_ny <= 8).mean()) >= 0.76
+    # 极端情况：几乎整圆都被纯金黄圈覆盖，要求几乎无任何其他杂色像素
+    return float(((chroma <= 18) | yellow)[valid].mean()) >= 0.96
 
 
-def is_minimap_patch_visible(patch_bgr: np.ndarray) -> bool:
+def detint_indoor_patch(
+    patch_bgr: np.ndarray,
+    mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """室内小地图预处理：消除半透明金黄奖励圈的亮度/色偏（保留圈下白墙），仅剔除非黄实心彩色图标。
+
+    原理：金黄光圈 (R/G 高、B 低) 对蓝色通道 B 污染极小，将黄圈内外 B 通道均值与标准差对齐后，
+    可完整恢复被黄圈盖住 60%+ 面积时的白色墙体与走廊结构；同时仅从掩膜抠除非黄高色度图标（蓝传送点/红点）。
+    """
+    if patch_bgr.ndim != 3:
+        return patch_bgr, mask
+    hsv = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2HSV)
+    chroma = (
+        np.max(patch_bgr, axis=2).astype(np.int16)
+        - np.min(patch_bgr, axis=2).astype(np.int16)
+    )
+    valid = mask > 0
+    valid_cnt = int(valid.sum())
+    if valid_cnt < 64:
+        return cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY), mask
+
+    yellow = (hsv[:, :, 0] >= 10) & (hsv[:, :, 0] <= 38) & (hsv[:, :, 1] >= 42) & (chroma >= 18)
+    in_y = valid & yellow
+    out_y = valid & (~yellow)
+    in_y_cnt = int(in_y.sum())
+    out_y_cnt = int(out_y.sum())
+
+    if in_y_cnt >= max(40, int(valid_cnt * 0.05)):
+        b_ch = patch_bgr[:, :, 0].astype(np.float32)
+        if out_y_cnt >= 40:
+            out_med = float(np.median(b_ch[out_y]))
+            out_std = float(b_ch[out_y].std()) + 1e-4
+            in_med = float(np.median(b_ch[in_y]))
+            in_std = float(b_ch[in_y].std()) + 1e-4
+            gain = float(np.clip(out_std / in_std, 0.7, 1.8))
+            out_g = b_ch.copy()
+            out_g[yellow] = (b_ch[yellow] - in_med) * gain + out_med
+            gray_out = np.clip(out_g, 0.0, 255.0).astype(np.uint8)
+        else:
+            gray_out = patch_bgr[:, :, 0].copy()
+    else:
+        gray_out = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY)
+
+    # 仅剔除非黄高色度实心图标（如蓝色传送门、红点敌人），保留大黄圈区域的白墙掩膜
+    non_yellow_icon = (chroma > 28) & (~yellow)
+    cleaned = mask.copy()
+    cleaned[non_yellow_icon] = 0
+    if int((cleaned > 0).sum()) < int(valid_cnt * 0.45):
+        cleaned = mask
+    return gray_out, cleaned
+
+
+def parse_ingame_big_map_hint(
+    frame_bgr: np.ndarray,
+    ocr,
+    indoor_scenes: Sequence[IndoorScene],
+) -> tuple[bool, IndoorScene | None, IndoorFloor | None, str]:
+    """轻量只读识别游戏内按 M 打开的大地图界面，提取城区名与当前室内/下水道楼层。
+
+    返回 (is_big_map, matched_scene, matched_floor, indoor_label)：
+    - 仅先极小框 OCR 读左上角「探索度」；非大地图界面 1 次 ROI 即刻返回 (False, None, None, "")；
+    - 在游戏大地图中若下方出现「下水道-地下一层」或左侧出现「地下二层」等楼层标，自动匹配到精确 IndoorScene/IndoorFloor；
+    - 若出现无底图室内标签（如「环河警局-一层」），返回 (True, None, None, "环河警局-一层") 供入口锚定使用。
+    """
+    if frame_bgr.ndim != 3 or min(frame_bgr.shape[:2]) < 360:
+        return False, None, None, ""
+    tl_lines = ocr.read(frame_bgr, roi=(0.04, 0.03, 0.26, 0.17))
+    tl_texts = [str(b.text or "").strip() for b in tl_lines if b.confidence >= 0.60 and str(b.text or "").strip()]
+    tl_joined = " ".join(tl_texts)
+    if "探索度" not in tl_joined and "探索" not in tl_joined:
+        return False, None, None, ""
+
+    bm_lines = ocr.read(frame_bgr, roi=(0.30, 0.76, 0.70, 0.91))
+    bl_lines = ocr.read(frame_bgr, roi=(0.04, 0.60, 0.28, 0.88))
+    bm_texts = [str(b.text or "").strip() for b in bm_lines if b.confidence >= 0.62 and str(b.text or "").strip()]
+    bl_texts = [str(b.text or "").strip() for b in bl_lines if b.confidence >= 0.62 and str(b.text or "").strip()]
+    floor_joined = " ".join(bm_texts + bl_texts)
+    all_joined = tl_joined + " " + floor_joined
+
+    # 匹配已知室内/下水道场景（如左上角「中心环塔」+ 下方「下水道-地下一层」）
+    is_sewer = "下水道" in floor_joined or any(kw in floor_joined for kw in ("地下一层", "地下二层", "地下三层", "地下四层"))
+    matched_scene: IndoorScene | None = None
+    matched_floor: IndoorFloor | None = None
+    if is_sewer and indoor_scenes:
+        for sc in indoor_scenes:
+            # 场景名通常形如「中心环塔·下水道」，按前缀城区名匹配左上角或全文本
+            prefix = sc.name.split("·")[0].strip()
+            if prefix and (prefix in all_joined or sc.name in all_joined):
+                matched_scene = sc
+                break
+        if matched_scene is not None and matched_scene.floors:
+            for fl in matched_scene.floors:
+                if fl.label and fl.label in floor_joined:
+                    matched_floor = fl
+                    break
+            if matched_floor is None:
+                matched_floor = matched_scene.floors[0]
+        return True, matched_scene, matched_floor, (" ".join(bm_texts) or " ".join(bl_texts))
+
+    # 非下水道但有建筑楼层标签（如「环河警局-一层」「一层」「二层」）
+    indoor_label = ""
+    for txt in bm_texts + bl_texts:
+        if any(k in txt for k in ("一层", "二层", "三层", "四层", "地下", "室内", "警局")):
+            indoor_label = txt
+            break
+    return True, None, None, indoor_label
+
+
+def _sample_ring_closure(
+    dilated_mask: np.ndarray,
+    cx: float,
+    cy: float,
+    pw: int,
+    ph: int,
+    ratios: tuple[float, ...] = (0.370, 0.390, 0.405, 0.412, 0.425),
+) -> float:
+    best = 0.0
+    for rr_ratio in ratios:
+        rr = pw * rr_ratio
+        xs = np.round(cx + _MINIMAP_RING_SIN * rr).astype(np.int32)
+        ys = np.round(cy - _MINIMAP_RING_COS * rr).astype(np.int32)
+        ok = (xs >= 0) & (xs < pw) & (ys >= 0) & (ys < ph)
+        if float(ok.mean()) < 0.9:
+            continue
+        sc = float(dilated_mask[ys[ok], xs[ok]].mean())
+        if sc > best:
+            best = sc
+    return best
+
+
+def is_minimap_patch_visible(patch_bgr: np.ndarray, *, relaxed: bool = False) -> bool:
     """对已裁剪的小地图块极速判定小地图是否存在（<2ms，零 OCR、零重复裁剪）。
 
     实机标定区分度：
     - 地表 HUD：5×5 膨胀金圈闭合率=1.000、圆内纹理方差>1500；
     - 室内/下水道 HUD：金圈或冷光银白亮环高闭合率 + 灰白平面图风格 + 墙体清晰边缘；
-    - 菜单/黑屏/通行证页：外环闭合率极低，严格返回 False。
+    - relaxed=True（已稳定在 HUD 跑图时的维持态检查）：放宽金环局部被特效/红标遮挡与开阔低纹理地面的门槛，
+      消除跑图过程中偶发单帧掉阈值引发的浮窗闪烁；进入态（relaxed=False）仍严格拦截菜单/黑屏页。
     """
     if patch_bgr.ndim != 3 or min(patch_bgr.shape[:2]) < 64:
         return False
@@ -1710,31 +1920,45 @@ def is_minimap_patch_visible(patch_bgr: np.ndarray) -> bool:
         & (hsv[:, :, 2] >= 65)
     ).astype(np.uint8)
     gold_d = cv2.dilate(gold, _MINIMAP_DILATE_KERNEL)
-    best_ring = 0.0
-    for rr_ratio in (0.370, 0.390, 0.405, 0.412, 0.425):
-        rr = pw * rr_ratio
-        xs = np.round(cx + _MINIMAP_RING_SIN * rr).astype(np.int32)
-        ys = np.round(cy - _MINIMAP_RING_COS * rr).astype(np.int32)
-        ok = (xs >= 0) & (xs < pw) & (ys >= 0) & (ys < ph)
-        if float(ok.mean()) < 0.9:
-            continue
-        sc = float(gold_d[ys[ok], xs[ok]].mean())
-        if sc > best_ring:
-            best_ring = sc
+    gold_thresh = 0.66 if relaxed else 0.72
+    best_ring = _sample_ring_closure(gold_d, cx, cy, pw, ph)
+    best_cx, best_cy = cx, cy
+    # 若因非标准比例或窗口舍入产生 ±4px 圆心微偏，补测 4 个邻近圆心（仅在主中心未达标时触发，<0.3ms）
+    if best_ring < gold_thresh:
+        shift = max(3.0, pw * 0.02)
+        for dx, dy in ((shift, 0.0), (-shift, 0.0), (0.0, shift), (0.0, -shift)):
+            sc = _sample_ring_closure(gold_d, cx + dx, cy + dy, pw, ph)
+            if sc > best_ring:
+                best_ring = sc
+                best_cx, best_cy = cx + dx, cy + dy
+                if best_ring >= gold_thresh:
+                    break
 
     gray = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY)
-    lap = cv2.Laplacian(gray, cv2.CV_32F)
-    inner = _minimap_inner_mask(ph, pw)
+    # 统一在 112×112 固定基准尺度上计算拉普拉斯方差，彻底消除 720p/900p 放大与 2K/4K 缩小
+    # 重采样滤波导致 224×224 高频方差暴跌 70%~80%（全分辨率段 720p~4K 保持尺度不变）
+    g_ref = cv2.resize(gray, (112, 112), interpolation=cv2.INTER_AREA) if (ph, pw) != (112, 112) else gray
+    lap = cv2.Laplacian(g_ref, cv2.CV_32F)
+    inner = _minimap_inner_mask(112, 112)
     lap_var = float(lap[inner].var())
+    lap_thresh = 360.0 if relaxed else 700.0
 
-    if best_ring >= 0.72:
-        if lap_var >= 800.0:
+    ring_ok = best_ring >= gold_thresh
+    if not ring_ok and relaxed and best_ring >= 0.55:
+        # 仅当细金环显著高于内侧背景（排除大片暖金色活动/UI背景如 activity.png）时才放行局部遮挡金环
+        ring_in = _sample_ring_closure(gold_d, best_cx, best_cy, pw, ph, ratios=(0.32,))
+        if (best_ring - ring_in) >= 0.18:
+            ring_ok = True
+
+    if ring_ok:
+        if lap_var >= lap_thresh:
             return True
-        # 室内/下水道极简平面图放行：金环高度闭合 + 灰阶平面图风格 + 墙体/走廊清晰边缘
-        if best_ring >= 0.78 and is_indoor_minimap_style(patch_bgr):
-            if lap_var >= 140.0:
+        # 室内/下水道极简平面图放行：金环闭合 + 灰阶平面图风格 + 墙体/走廊清晰边缘
+        indoor_ring_thresh = 0.60 if relaxed else 0.78
+        if best_ring >= indoor_ring_thresh and is_indoor_minimap_style(patch_bgr):
+            if lap_var >= 160.0:
                 return True
-            edges = cv2.Canny(gray, 35, 110)
+            edges = cv2.Canny(g_ref, 35, 110)
             return float((edges[inner] > 0).mean()) >= 0.015
         return False
 
@@ -1743,21 +1967,21 @@ def is_minimap_patch_visible(patch_bgr: np.ndarray) -> bool:
         edge_bin = (cv2.Canny(gray, 30, 95) > 0).astype(np.uint8)
         bright_ring_px = ((hsv[:, :, 2] >= 115) & (edge_bin > 0)).astype(np.uint8)
         bright_d = cv2.dilate(bright_ring_px, _MINIMAP_DILATE_KERNEL)
-        best_bright = 0.0
-        for rr_ratio in (0.370, 0.390, 0.405, 0.412, 0.425):
-            rr = pw * rr_ratio
-            xs = np.round(cx + _MINIMAP_RING_SIN * rr).astype(np.int32)
-            ys = np.round(cy - _MINIMAP_RING_COS * rr).astype(np.int32)
-            ok = (xs >= 0) & (xs < pw) & (ys >= 0) & (ys < ph)
-            if float(ok.mean()) < 0.9:
-                continue
-            sc = float(bright_d[ys[ok], xs[ok]].mean())
-            if sc > best_bright:
-                best_bright = sc
-        if best_bright >= 0.80:
-            if lap_var >= 140.0:
+        bright_thresh = 0.65 if relaxed else 0.80
+        best_bright = _sample_ring_closure(bright_d, cx, cy, pw, ph)
+        if best_bright < bright_thresh:
+            shift = max(3.0, pw * 0.02)
+            for dx, dy in ((shift, 0.0), (-shift, 0.0), (0.0, shift), (0.0, -shift)):
+                sc = _sample_ring_closure(bright_d, cx + dx, cy + dy, pw, ph)
+                if sc > best_bright:
+                    best_bright = sc
+                    if best_bright >= bright_thresh:
+                        break
+        if best_bright >= bright_thresh:
+            if lap_var >= 160.0:
                 return True
-            return float((edge_bin[inner] > 0).mean()) >= 0.015
+            edges112 = cv2.Canny(g_ref, 35, 110)
+            return float((edges112[inner] > 0).mean()) >= 0.015
     return False
 
 
@@ -1803,14 +2027,17 @@ def crop_minimap_circle(
     frame_bgr: np.ndarray,
     cfg: MinimapConfig = MinimapConfig(),
 ) -> tuple[np.ndarray, np.ndarray]:
-    """从任意 16:9 客户区帧裁剪正方形小地图块并返回归一化至标准尺寸的 (patch_bgr, ring_mask)。
+    """从客户区帧裁剪正方形小地图块并返回归一化至标准尺寸的 (patch_bgr, ring_mask)。
 
+    兼容 16:9（数学恒等）及 16:10 笔记本 / 21:9 超宽屏：按 UE ShortestSide 等比缩放规则
+    `ui_scale = min(w / 1920, h / 1080)` 锚定左上角小地图，避免异形屏裁切圆心与半径错位；
     高分屏（2K/4K）下仅对裁出的小地图局部块执行缩放，避免对整张 4K 画面重采样。
     """
     h, w = frame_bgr.shape[:2]
-    cx = int(round(cfg.center_xy[0] * w))
-    cy = int(round(cfg.center_xy[1] * h))
-    r = max(16, int(round(cfg.radius_px * (w / 1920.0))))
+    ui_scale = min(w / 1920.0, h / 1080.0)
+    cx = int(round(cfg.center_xy[0] * 1920.0 * ui_scale))
+    cy = int(round(cfg.center_xy[1] * 1080.0 * ui_scale))
+    r = max(16, int(round(cfg.radius_px * ui_scale)))
     size = r * 2
     patch = np.zeros((size, size, 3), dtype=np.uint8)
 
@@ -1823,7 +2050,7 @@ def crop_minimap_circle(
 
     target_size = max(32, int(cfg.radius_px) * 2)
     if size != target_size:
-        interp = cv2.INTER_AREA if size > target_size else cv2.INTER_LINEAR
+        interp = cv2.INTER_AREA if size > target_size else cv2.INTER_CUBIC
         patch = cv2.resize(patch, (target_size, target_size), interpolation=interp)
         size = target_size
 
@@ -2320,6 +2547,34 @@ class RadarLocalizer:
         self._last_patch_fp = None
         self._last_mask_fp = None
 
+    def set_external_pose(self, pose: RadarPose | None) -> None:
+        """由室内楼层定位器同步回写世界坐标，离开室内回到地表时可直接从出口附近无缝续接。"""
+        self._last_pose = pose
+        self._last_patch_fp = None
+        self._last_mask_fp = None
+
+    def update_heading_only(self, minimap_patch_bgr: np.ndarray) -> RadarPose | None:
+        """无楼层底图大型建筑室内兜底：锚定进门前最后可靠坐标，仅通过外环指北针刷新朝向角。"""
+        if self._last_pose is None or minimap_patch_bgr.ndim != 3:
+            return self._last_pose
+        north_angle = self._north_detector(minimap_patch_bgr)
+        if north_angle is None:
+            return self._last_pose
+        new_theta = normalize_angle_deg(-float(north_angle))
+        if abs(angle_diff_deg(new_theta, self._last_pose.theta_deg)) < self._deadzone_deg:
+            return self._last_pose
+        dtheta = angle_diff_deg(new_theta, self._last_pose.theta_deg)
+        theta = normalize_angle_deg(self._last_pose.theta_deg + dtheta * self._smooth_alpha)
+        anchored = RadarPose(
+            x=self._last_pose.x,
+            y=self._last_pose.y,
+            theta_deg=theta,
+            confidence=self._last_pose.confidence,
+            mode="anchor",
+        )
+        self._last_pose = anchored
+        return anchored
+
     def _compute_fp(self, gray: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         small_g = cv2.resize(gray, (48, 48), interpolation=cv2.INTER_AREA).astype(np.float32)
         small_m = cv2.resize(mask, (48, 48), interpolation=cv2.INTER_NEAREST) > 0
@@ -2352,7 +2607,13 @@ class RadarLocalizer:
         res = _safe_ncc(self._world_track[y0:y1, x0:x1], rot_tpl, mask_scaled)
         return float(res.max())
 
-    def localize(self, minimap_patch_bgr: np.ndarray, mask: np.ndarray | None = None) -> RadarPose | None:
+    def localize(
+        self,
+        minimap_patch_bgr: np.ndarray,
+        mask: np.ndarray | None = None,
+        *,
+        allow_pyramid_fallback: bool = True,
+    ) -> RadarPose | None:
         """定位已裁剪的小地图块；静止帧直出、追踪态底图仲裁、重定位态经底图复核防飞点。"""
         if minimap_patch_bgr.ndim == 2:
             gray = minimap_patch_bgr
@@ -2412,16 +2673,18 @@ class RadarLocalizer:
                 return verified
 
         # 3. 昼夜通用终极兜底：金字塔全角度 NCC 粗搜 + 1/2 精修（加 1.5s 冷却防满载死循环）
-        import time as _time
+        #    注：室内/下水道灰白平面图严禁触发地表金字塔盲搜，防止误匹配大地图边界暗色水域导致飞点
+        if allow_pyramid_fallback:
+            import time as _time
 
-        now_m = _time.monotonic()
-        if (now_m - self._last_pyr_fail_t) >= self._pyr_cooldown_s:
-            pyr = self._relocalize_pyramid_ncc(gray, mask)
-            if pyr is not None:
-                self._last_pose = pyr
-                self._last_patch_fp, self._last_mask_fp = self._compute_fp(gray, mask)
-                return pyr
-            self._last_pyr_fail_t = now_m
+            now_m = _time.monotonic()
+            if (now_m - self._last_pyr_fail_t) >= self._pyr_cooldown_s:
+                pyr = self._relocalize_pyramid_ncc(gray, mask)
+                if pyr is not None:
+                    self._last_pose = pyr
+                    self._last_patch_fp, self._last_mask_fp = self._compute_fp(gray, mask)
+                    return pyr
+                self._last_pyr_fail_t = now_m
 
         # 失配或低置信度时保持静默返回 None，绝不乱飞点
         return None
@@ -2430,6 +2693,85 @@ class RadarLocalizer:
         """从完整客户区帧裁剪小地图并定位。"""
         patch, mask = crop_minimap_circle(frame_bgr, self.cfg)
         return self.localize(patch, mask)
+
+    def localize_ingame_big_map(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        min_inliers: int = 24,
+    ) -> tuple[float, float, int] | None:
+        """从游戏内按 M 打开的大地图整帧画面中，用已有地表 ORB 索引秒定屏幕中心对应世界坐标 (~50ms)。
+
+        适用场景：初始就在下水道、传送进下水道、大黄圈严重遮挡小地图、或环河警局等无室内底图建筑内，
+        玩家只需按 M 看一眼大地图即可零误差校准当前位置（游戏大地图永远正北朝上、打开默认居中玩家）。
+        """
+        if self._map_des is None or len(self._map_kp) < min_inliers:
+            return None
+        if frame_bgr.ndim != 3 or min(frame_bgr.shape[:2]) < 360:
+            return None
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        fh, fw = gray.shape[:2]
+        # 归一化缩放到宽度 ~960px 加速 ORB 特征提取（~50ms 内完成）
+        ds = min(1.0, 960.0 / max(1, fw))
+        if ds < 0.99:
+            work = cv2.resize(
+                gray,
+                (max(160, int(round(fw * ds))), max(90, int(round(fh * ds)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            work = gray
+        wh_w, ww_w = work.shape[:2]
+        # 避开四周大地图 UI（左上探索度、右上图标、左下楼层栏、底部文字），并屏蔽大面积纯白高亮室内叠层
+        u_mask = np.zeros((wh_w, ww_w), dtype=np.uint8)
+        u_mask[int(wh_w * 0.08) : int(wh_w * 0.86), int(ww_w * 0.12) : int(ww_w * 0.88)] = 255
+        u_mask[work > 205] = 0
+
+        orb_q = cv2.ORB_create(nfeatures=3500, fastThreshold=10)
+        kp_q, des_q = orb_q.detectAndCompute(work, u_mask)
+        if des_q is None or len(kp_q) < min_inliers:
+            return None
+        raw = self._matcher.knnMatch(des_q, self._map_des, k=2)
+        good = []
+        for pair in raw:
+            if len(pair) < 2:
+                continue
+            m1, m2 = pair
+            if m1.distance < 0.78 * m2.distance:
+                good.append(m1)
+        if len(good) < min_inliers:
+            return None
+
+        src_pts = np.float32([kp_q[g.queryIdx].pt for g in good]).reshape(-1, 1, 2)
+        dst_pts = np.float32([self._map_kp[g.trainIdx].pt for g in good]).reshape(-1, 1, 2)
+        mat, inliers = cv2.estimateAffinePartial2D(
+            src_pts,
+            dst_pts,
+            method=cv2.RANSAC,
+            ransacReprojThreshold=6.0,
+            maxIters=2000,
+            confidence=0.99,
+        )
+        if mat is None or inliers is None:
+            return None
+        inl_cnt = int(inliers.sum())
+        if inl_cnt < min_inliers:
+            return None
+
+        a, b = float(mat[0, 0]), float(mat[1, 0])
+        sc = math.hypot(a, b)
+        rot_deg = abs(math.degrees(math.atan2(b, a)))
+        # 游戏大地图始终正北朝上（旋转偏差 <= 4°）且处于合理缩放倍率区间
+        if rot_deg > 4.0 or not (0.20 <= sc <= 4.0):
+            return None
+
+        cx, cy = ww_w * 0.5, wh_w * 0.5
+        wx = float(mat[0, 0] * cx + mat[0, 1] * cy + mat[0, 2])
+        wy = float(mat[1, 0] * cx + mat[1, 1] * cy + mat[1, 2])
+        ww, wh = self._world_size
+        if not (0.0 <= wx < ww and 0.0 <= wy < wh):
+            return None
+        return (wx, wy, inl_cnt)
 
     def _relocalize_features(
         self,
@@ -2678,6 +3020,683 @@ class RadarLocalizer:
             dtheta = angle_diff_deg(cur.theta_deg, prev.theta_deg)
             theta = normalize_angle_deg(prev.theta_deg + dtheta * a)
         return RadarPose(x=x, y=y, theta_deg=theta, confidence=cur.confidence, mode=cur.mode)
+
+
+@dataclass
+class _IndoorFloorIndex:
+    """单个室内/下水道楼层底图的多尺度预缓存灰度索引。"""
+
+    floor: IndoorFloor
+    pad: int
+    track_scale: float
+    track_gray: np.ndarray
+    coarse_scale: float
+    coarse_gray: np.ndarray
+
+
+class IndoorFloorLocalizer:
+    """室内/下水道多楼层纯视觉定位器（基于楼层平面图 NCC 匹配 + 自动切层 + 世界坐标回写）。
+
+    设计要点：
+    - 仅在进入指定 IndoorScene 时懒加载该场景的 1~4 层底图（经 RGBA 合成深灰底），绝不拖慢启动；
+    - 实机标定下水道小地图缩放比约 0.68（floor_px / minimap_px），首次重定位支持多尺度自适应锁尺；
+    - 同层局部追踪仅 ~3~5ms；上下楼梯失配时自动扫本场景所有楼层实现无感自动切层；
+    - 定位成功后通过 scene.transform.indoor_to_world 回写标准世界坐标 RadarPose。
+    """
+
+    def __init__(
+        self,
+        pack: ExternalMapPack,
+        scene: IndoorScene,
+        config: MinimapConfig = MinimapConfig(),
+        *,
+        default_scale: float = 0.68,
+        candidate_scales: tuple[float, ...] = (0.68, 0.58, 0.85),
+        smooth_alpha: float = 0.78,
+        min_track_score: float = 0.50,
+        min_reloc_score: float = 0.54,
+        north_detector: NorthAngleDetector | None = None,
+    ) -> None:
+        self.pack = pack
+        self.scene = scene
+        self.cfg = config
+        self._active_scale = max(0.35, float(default_scale))
+        self._candidate_scales = tuple(
+            s for s in dict.fromkeys((self._active_scale, *candidate_scales)) if 0.30 <= float(s) <= 3.2
+        )
+        self._scale_locked: bool = False
+        self._smooth_alpha = max(0.05, min(1.0, float(smooth_alpha)))
+        self._min_track_score = float(min_track_score)
+        self._min_reloc_score = float(min_reloc_score)
+        if north_detector is not None:
+            self._north_detector = north_detector
+        elif config.use_nswe_compass:
+            self._north_detector = default_north_detector
+        else:
+            self._north_detector = lambda _p: None
+
+        self._floor_specs: dict[str, tuple[IndoorFloor, Path]] = {}
+        self._floors: dict[str, _IndoorFloorIndex] = {}
+        self._floor_order: list[str] = []
+        self._index_floor_specs()
+
+        self._last_floor: IndoorFloor | None = None
+        self._last_indoor_xy: tuple[float, float] | None = None
+        self._last_theta: float = 0.0
+        self._last_pose: RadarPose | None = None
+        self._last_patch_fp: np.ndarray | None = None
+        self._last_mask_fp: np.ndarray | None = None
+        self._last_reloc_fail_t: float = 0.0
+        self._reloc_cooldown_s: float = 1.5
+        self._last_cross_floor_t: float = 0.0
+        self._cross_floor_cooldown_s: float = 2.5
+        self._deadzone_px: float = 1.2
+        self._deadzone_deg: float = 1.0
+
+    def _index_floor_specs(self) -> None:
+        """仅校验楼层文件路径，楼层图像在真正需要定位时按需懒加载（消除进门瞬间冻结 2~3 秒）。"""
+        for fl in self.scene.floors:
+            if not fl.img_rel:
+                continue
+            fpath = resolve_pack_asset_path(self.pack, fl.img_rel)
+            if fpath is None:
+                continue
+            self._floor_specs[fl.id] = (fl, fpath)
+            self._floor_order.append(fl.id)
+
+    def _ensure_floor_loaded(self, floor_id: str) -> _IndoorFloorIndex | None:
+        cached = self._floors.get(floor_id)
+        if cached is not None:
+            return cached
+        spec = self._floor_specs.get(floor_id)
+        if spec is None:
+            return None
+        fl, fpath = spec
+        bg_val = 20
+        pad = 160
+        gray = load_indoor_floor_gray(fpath, bg_val=bg_val)
+        if gray is None or min(gray.shape[:2]) < 64:
+            self._floor_specs.pop(floor_id, None)
+            if floor_id in self._floor_order:
+                self._floor_order.remove(floor_id)
+            return None
+        padded = cv2.copyMakeBorder(
+            gray, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=bg_val
+        )
+        ph, pw = padded.shape[:2]
+        track_scale = 0.5 if max(ph, pw) >= 1200 else 1.0
+        if track_scale != 1.0:
+            track_gray = cv2.resize(
+                padded,
+                (max(64, int(round(pw * track_scale))), max(64, int(round(ph * track_scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            track_gray = padded
+        coarse_scale = min(track_scale, 640.0 / max(1, max(ph, pw)))
+        if coarse_scale < track_scale * 0.85:
+            coarse_gray = cv2.resize(
+                padded,
+                (max(64, int(round(pw * coarse_scale))), max(64, int(round(ph * coarse_scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            coarse_scale = track_scale
+            coarse_gray = track_gray
+        idx = _IndoorFloorIndex(
+            floor=fl,
+            pad=pad,
+            track_scale=track_scale,
+            track_gray=track_gray,
+            coarse_scale=coarse_scale,
+            coarse_gray=coarse_gray,
+        )
+        self._floors[floor_id] = idx
+        return idx
+
+    @property
+    def is_ready(self) -> bool:
+        return bool(self._floor_order) and self.scene.transform is not None
+
+    @property
+    def active_scale(self) -> float:
+        return self._active_scale
+
+    @property
+    def last_floor(self) -> IndoorFloor | None:
+        return self._last_floor
+
+    @property
+    def last_pose(self) -> RadarPose | None:
+        return self._last_pose
+
+    def reset(self) -> None:
+        self._last_floor = None
+        self._last_indoor_xy = None
+        self._last_pose = None
+        self._last_patch_fp = None
+        self._last_mask_fp = None
+        self._scale_locked = False
+
+    def set_preferred_floor(self, floor_id: str | None) -> None:
+        """用户手动切层时更新优先楼层（清空旧层追踪锚点以立刻在新楼层重定位）。"""
+        if floor_id and floor_id in self._floor_specs:
+            if self._last_floor is None or self._last_floor.id != floor_id:
+                self._last_floor = self._floor_specs[floor_id][0]
+                self._last_indoor_xy = None
+                self._last_patch_fp = None
+                self._last_mask_fp = None
+
+    def seed_world_pose(
+        self,
+        floor: IndoorFloor,
+        world_xy: tuple[float, float],
+        *,
+        theta_deg: float | None = None,
+    ) -> RadarPose | None:
+        """由游戏内 M 大地图校准注入精确楼层与世界坐标，关闭大地图后立刻从精确锚点高速追踪。"""
+        if not self.is_ready or self.scene.transform is None:
+            return None
+        if floor.id not in self._floor_specs:
+            return None
+        ix, iy = self.scene.transform.world_to_indoor(float(world_xy[0]), float(world_xy[1]))
+        th = normalize_angle_deg(theta_deg) if theta_deg is not None else self._last_theta
+        self._last_floor = floor
+        self._last_indoor_xy = (ix, iy)
+        self._last_theta = th
+        self._last_pose = RadarPose(
+            x=float(world_xy[0]),
+            y=float(world_xy[1]),
+            theta_deg=th,
+            confidence=0.95,
+            mode="bigmap_cal",
+        )
+        self._last_patch_fp = None
+        self._last_mask_fp = None
+        self._last_reloc_fail_t = 0.0
+        return self._last_pose
+
+    @staticmethod
+    def _compute_fp(gray: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        small_g = cv2.resize(gray, (48, 48), interpolation=cv2.INTER_AREA).astype(np.float32)
+        small_m = cv2.resize(mask, (48, 48), interpolation=cv2.INTER_NEAREST) > 0
+        return small_g, small_m
+
+    def _is_static_frame(self, gray: np.ndarray, mask: np.ndarray, diff_thresh: float = 0.9) -> bool:
+        fp, mfp = self._compute_fp(gray, mask)
+        if self._last_patch_fp is None or self._last_mask_fp is None:
+            return False
+        if fp.shape != self._last_patch_fp.shape or mfp.shape != self._last_mask_fp.shape:
+            return False
+        return float(np.abs(fp[mfp] - self._last_patch_fp[mfp]).mean()) < diff_thresh
+
+    def _to_world_pose(self, ix: float, iy: float, theta_deg: float, score: float, mode: str) -> RadarPose:
+        tr = self.scene.transform
+        wx, wy = tr.indoor_to_world(ix, iy) if tr is not None else (ix, iy)
+        return RadarPose(
+            x=float(wx),
+            y=float(wy),
+            theta_deg=normalize_angle_deg(theta_deg),
+            confidence=round(min(1.0, max(0.0, float(score))), 4),
+            mode=mode,
+        )
+
+    def _match_local_window(
+        self,
+        fidx: _IndoorFloorIndex,
+        patch_gray: np.ndarray,
+        mask: np.ndarray,
+        center_ix: float,
+        center_iy: float,
+        *,
+        scale: float,
+        angles: Sequence[float],
+        search_pad_px: int,
+    ) -> tuple[float, float, float, float] | None:
+        down = fidx.track_scale
+        tpl_w = max(24, int(round(min(patch_gray.shape[:2]) * scale * down)))
+        src_s = cv2.resize(patch_gray, (tpl_w, tpl_w), interpolation=cv2.INTER_AREA)
+        msk_s = cv2.resize(mask, (tpl_w, tpl_w), interpolation=cv2.INTER_NEAREST)
+
+        th, tw = fidx.track_gray.shape[:2]
+        cx_p = (center_ix + fidx.pad) * down
+        cy_p = (center_iy + fidx.pad) * down
+        half_win = tpl_w * 0.5 + search_pad_px * down
+        x0 = max(0, int(math.floor(cx_p - half_win)))
+        y0 = max(0, int(math.floor(cy_p - half_win)))
+        x1 = min(tw, int(math.ceil(cx_p + half_win)))
+        y1 = min(th, int(math.ceil(cy_p + half_win)))
+        if (x1 - x0) <= tpl_w + 1 or (y1 - y0) <= tpl_w + 1:
+            return None
+
+        win = fidx.track_gray[y0:y1, x0:x1]
+        best: tuple[float, float, float, float] | None = None
+        for ang in angles:
+            ang_n = normalize_angle_deg(ang)
+            res = _safe_ncc(win, _rotate_image_keep_size(src_s, -ang_n), msk_s)
+            _, mv, _, ml = cv2.minMaxLoc(res)
+            if best is None or mv > best[0]:
+                ix = (x0 + ml[0] + tpl_w * 0.5) / down - fidx.pad
+                iy = (y0 + ml[1] + tpl_w * 0.5) / down - fidx.pad
+                best = (float(mv), ix, iy, ang_n)
+        return best
+
+    def _track_current_floor(
+        self,
+        fidx: _IndoorFloorIndex,
+        patch_gray: np.ndarray,
+        mask: np.ndarray,
+        *,
+        hint_theta: float | None = None,
+        fast_only: bool = False,
+    ) -> tuple[float, float, float, float] | None:
+        if self._last_indoor_xy is None:
+            return None
+        ix0, iy0 = self._last_indoor_xy
+        pad_px = 48 if fast_only else 108
+        cand_angles: list[float] = [self._last_theta]
+        if not fast_only and hint_theta is not None:
+            ht = normalize_angle_deg(-hint_theta)
+            # 覆盖 4 个正交角，防止暗室内 N/E/S/W 字母偶尔认错 90°/180°
+            for off in (0.0, 90.0, 180.0, -90.0):
+                c = normalize_angle_deg(ht + off)
+                if abs(angle_diff_deg(c, self._last_theta)) >= 4.0:
+                    cand_angles.append(c)
+        best = self._match_local_window(
+            fidx,
+            patch_gray,
+            mask,
+            ix0,
+            iy0,
+            scale=self._active_scale,
+            angles=cand_angles,
+            search_pad_px=pad_px,
+        )
+        if fast_only:
+            if best is not None and best[0] < 0.72:
+                refine = self._match_local_window(
+                    fidx,
+                    patch_gray,
+                    mask,
+                    ix0,
+                    iy0,
+                    scale=self._active_scale,
+                    angles=(self._last_theta - 6.0, self._last_theta + 6.0),
+                    search_pad_px=pad_px,
+                )
+                if refine is not None and refine[0] > best[0] + 0.015:
+                    best = refine
+                    sign = 1.0 if angle_diff_deg(best[3], self._last_theta) > 0 else -1.0
+                    ext = self._match_local_window(
+                        fidx,
+                        patch_gray,
+                        mask,
+                        ix0,
+                        iy0,
+                        scale=self._active_scale,
+                        angles=(self._last_theta + sign * 12.0,),
+                        search_pad_px=pad_px,
+                    )
+                    if ext is not None and ext[0] > best[0] + 0.010:
+                        best = ext
+            thresh = max(0.48, self._min_track_score - 0.02)
+            return best if (best is not None and best[0] >= thresh) else None
+
+        if best is None or best[0] < max(0.56, self._min_track_score + 0.06):
+            extra = self._match_local_window(
+                fidx,
+                patch_gray,
+                mask,
+                ix0,
+                iy0,
+                scale=self._active_scale,
+                angles=(self._last_theta - 10.0, self._last_theta + 10.0, self._last_theta - 20.0, self._last_theta + 20.0),
+                search_pad_px=pad_px,
+            )
+            if extra is not None and (best is None or extra[0] > best[0]):
+                best = extra
+        return best if (best is not None and best[0] >= self._min_track_score) else None
+
+    @staticmethod
+    def _prepare_indoor_patch(patch_bgr: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """预处理室内小地图：去黄圈色偏（保留圈下白墙轮廓），仅掩膜剔除非黄彩色图标。"""
+        return detint_indoor_patch(patch_bgr, mask)
+
+    def _relocalize_on_floor(
+        self,
+        fidx: _IndoorFloorIndex,
+        patch_gray: np.ndarray,
+        mask: np.ndarray,
+        *,
+        scale: float,
+        hint_theta: float | None = None,
+        hint_indoor_xy: tuple[float, float] | None = None,
+    ) -> tuple[float, float, float, float] | None:
+        # 1. 全层金字塔极速粗搜，保留 Top-5 空间去重候选峰送 1/2 精修（彻底避免对称房间伪峰盖过真位置）
+        cs = fidx.coarse_scale
+        tsz = max(18, int(round(min(patch_gray.shape[:2]) * scale * cs)))
+        ch, cw = fidx.coarse_gray.shape[:2]
+        if tsz >= min(ch, cw) - 2:
+            return None
+        p_s = cv2.resize(patch_gray, (tsz, tsz), interpolation=cv2.INTER_AREA)
+        m_s = cv2.resize(mask, (tsz, tsz), interpolation=cv2.INTER_NEAREST)
+
+        def _scan_coarse_peaks(angles_seq: Sequence[float]) -> list[tuple[float, float, float, float]]:
+            peaks: list[tuple[float, float, float, float]] = []
+            for deg in angles_seq:
+                ang_n = normalize_angle_deg(deg)
+                res = _safe_ncc(fidx.coarse_gray, _rotate_image_keep_size(p_s, -ang_n), m_s)
+                # 从同一角度响应图提取前 2 个空间分离峰（防止同角度另一处大厅挡住真房间）
+                work = res
+                for k_pk in range(2):
+                    _, mv, _, ml = cv2.minMaxLoc(work)
+                    if mv < 0.42:
+                        break
+                    ix = (ml[0] + tsz * 0.5) / cs - fidx.pad
+                    iy = (ml[1] + tsz * 0.5) / cs - fidx.pad
+                    peaks.append((float(mv), ix, iy, ang_n))
+                    if k_pk == 0:
+                        work = res.copy()
+                        sup_r = max(8, tsz // 2)
+                        x0_s = max(0, ml[0] - sup_r)
+                        y0_s = max(0, ml[1] - sup_r)
+                        x1_s = min(work.shape[1], ml[0] + sup_r + 1)
+                        y1_s = min(work.shape[0], ml[1] + sup_r + 1)
+                        work[y0_s:y1_s, x0_s:x1_s] = -1.0
+                if hint_indoor_xy is not None:
+                    rh, rw = res.shape[:2]
+                    hx_c = int(round((hint_indoor_xy[0] + fidx.pad) * cs - tsz * 0.5))
+                    hy_c = int(round((hint_indoor_xy[1] + fidx.pad) * cs - tsz * 0.5))
+                    rad_c = max(12, int(round(320.0 * cs)))
+                    rx0, rx1 = max(0, hx_c - rad_c), min(rw, hx_c + rad_c + 1)
+                    ry0, ry1 = max(0, hy_c - rad_c), min(rh, hy_c + rad_c + 1)
+                    if rx1 > rx0 and ry1 > ry0:
+                        _, mv_h, _, ml_h = cv2.minMaxLoc(res[ry0:ry1, rx0:rx1])
+                        if mv_h >= 0.42:
+                            ix_h = (rx0 + ml_h[0] + tsz * 0.5) / cs - fidx.pad
+                            iy_h = (ry0 + ml_h[1] + tsz * 0.5) / cs - fidx.pad
+                            # 入口邻域小幅加权确保进入 Top-5 精修队列
+                            peaks.append((float(mv_h) + 0.03, ix_h, iy_h, ang_n))
+            return peaks
+
+        peaks: list[tuple[float, float, float, float]] = []
+        if hint_theta is not None:
+            ht = normalize_angle_deg(-hint_theta)
+            ortho_angles = (
+                ht,
+                normalize_angle_deg(ht + 90.0),
+                normalize_angle_deg(ht + 180.0),
+                normalize_angle_deg(ht - 90.0),
+            )
+            peaks.extend(_scan_coarse_peaks(ortho_angles))
+        best_ortho = max((p[0] for p in peaks), default=-1.0)
+        # 若无指北针或指北针受黄色任务圈遮挡偏角，补扫 15° 全角度
+        if best_ortho < 0.68:
+            peaks.extend(_scan_coarse_peaks(tuple(float(d) for d in range(0, 360, 15))))
+        if not peaks:
+            return None
+
+        # 按粗搜分降序并做空间+角度去重，最多取前 6 个候选峰精修
+        peaks.sort(key=lambda x: -x[0])
+        top_cands: list[tuple[float, float, float, float]] = []
+        for cand in peaks:
+            if any(
+                math.hypot(cand[1] - prev[1], cand[2] - prev[2]) < 75.0
+                and abs(angle_diff_deg(cand[3], prev[3])) < 20.0
+                for prev in top_cands
+            ):
+                continue
+            top_cands.append(cand)
+            if len(top_cands) >= 6:
+                break
+
+        # 2. 对 Top 候选逐一局部精修（每个仅 ~4ms，真位置一骑绝尘，伪峰立刻现形淘汰）
+        best_fine: tuple[float, float, float, float] | None = None
+        for _, c_ix, c_iy, c_ang in top_cands:
+            fine_angles = [c_ang + d for d in range(-8, 9, 2)]
+            fine = self._match_local_window(
+                fidx,
+                patch_gray,
+                mask,
+                c_ix,
+                c_iy,
+                scale=scale,
+                angles=fine_angles,
+                search_pad_px=56,
+            )
+            if fine is not None and (best_fine is None or fine[0] > best_fine[0]):
+                best_fine = fine
+                if best_fine[0] >= 0.78:
+                    break
+        if best_fine is None or best_fine[0] < self._min_reloc_score:
+            return None
+        return best_fine
+
+    def probe_representative_floor(
+        self,
+        minimap_patch_bgr: np.ndarray,
+        mask: np.ndarray | None = None,
+        *,
+        min_score: float = 0.58,
+    ) -> tuple[IndoorFloor, RadarPose] | None:
+        """冷启动单层快速探测（仅扫描首选代表层，用于初始就在下水道或传送进下水道时自动识别所属场景）。"""
+        if not self.is_ready or not self._floor_order:
+            return None
+        if mask is None:
+            size = min(minimap_patch_bgr.shape[0], minimap_patch_bgr.shape[1])
+            mask = build_circular_mask(size, inner_ratio=self.cfg.inner_mask_ratio, outer_ratio=self.cfg.outer_mask_ratio)
+        gray, clean_mask = self._prepare_indoor_patch(minimap_patch_bgr, mask)
+        if float(gray[clean_mask > 0].std()) < 6.0:
+            return None
+
+        fidx = self._ensure_floor_loaded(self._floor_order[0])
+        if fidx is None:
+            return None
+        north_angle = self._north_detector(minimap_patch_bgr) if minimap_patch_bgr.ndim == 3 else None
+        best: tuple[float, float, float, float, float] | None = None  # (score, ix, iy, theta, scale)
+        for sc in (0.70, 0.58):
+            hit = self._relocalize_on_floor(fidx, gray, clean_mask, scale=sc, hint_theta=north_angle)
+            if hit is not None and (best is None or hit[0] > best[0]):
+                best = (hit[0], hit[1], hit[2], hit[3], sc)
+                if best[0] >= 0.72:
+                    break
+        if best is None or best[0] < float(min_score):
+            return None
+        score, ix, iy, theta, hit_scale = best
+        self._active_scale = hit_scale
+        self._scale_locked = True
+        self._last_floor = fidx.floor
+        self._last_indoor_xy = (ix, iy)
+        self._last_theta = theta
+        self._last_pose = self._to_world_pose(ix, iy, theta, score, "indoor_reloc")
+        self._last_patch_fp, self._last_mask_fp = self._compute_fp(gray, mask)
+        return (fidx.floor, self._last_pose)
+
+    def localize(
+        self,
+        minimap_patch_bgr: np.ndarray,
+        mask: np.ndarray | None = None,
+        *,
+        preferred_floor_id: str | None = None,
+        hint_world_xy: tuple[float, float] | None = None,
+    ) -> tuple[IndoorFloor, RadarPose] | None:
+        """在当前室内/下水道场景的全部楼层中追踪或重定位，返回 (命中楼层, 标准世界坐标位姿)。"""
+        if not self.is_ready:
+            return None
+        size = min(minimap_patch_bgr.shape[0], minimap_patch_bgr.shape[1])
+        if mask is None:
+            mask = build_circular_mask(size, inner_ratio=self.cfg.inner_mask_ratio, outer_ratio=self.cfg.outer_mask_ratio)
+        gray, clean_mask = self._prepare_indoor_patch(minimap_patch_bgr, mask)
+        if float(gray[clean_mask > 0].std()) < 6.0:
+            return None
+
+        # 0. 静止帧快速通道
+        if self._last_floor is not None and self._last_pose is not None and self._is_static_frame(gray, mask):
+            return (self._last_floor, self._last_pose)
+
+        import time as _time
+
+        now_m = _time.monotonic()
+
+        # 1. 同层局部追踪态
+        north_angle: float | None = None
+        tr_fallback: tuple[float, float, float, float] | None = None
+        if self._last_floor is not None and self._last_indoor_xy is not None:
+            fidx = self._ensure_floor_loaded(self._last_floor.id)
+            if fidx is not None:
+                # 刚由游戏 M 大地图校准坐标后，朝向角可能尚未对齐：在锚点周边 72px 小窗极速全角度锁角（仅 ~12ms）
+                if self._last_pose is not None and self._last_pose.mode == "bigmap_cal":
+                    ix0, iy0 = self._last_indoor_xy
+                    seed_hit = self._match_local_window(
+                        fidx,
+                        gray,
+                        clean_mask,
+                        ix0,
+                        iy0,
+                        scale=self._active_scale,
+                        angles=tuple(float(d) for d in range(0, 360, 15)),
+                        search_pad_px=72,
+                    )
+                    if seed_hit is not None and seed_hit[0] >= max(0.46, self._min_track_score - 0.04):
+                        fine_seed = self._match_local_window(
+                            fidx,
+                            gray,
+                            clean_mask,
+                            seed_hit[1],
+                            seed_hit[2],
+                            scale=self._active_scale,
+                            angles=tuple(seed_hit[3] + d for d in range(-8, 9, 2)),
+                            search_pad_px=36,
+                        )
+                        if fine_seed is not None:
+                            seed_hit = fine_seed
+                        s_sc, s_ix, s_iy, s_th = seed_hit
+                        self._last_indoor_xy = (s_ix, s_iy)
+                        self._last_theta = s_th
+                        self._last_pose = self._to_world_pose(s_ix, s_iy, s_th, s_sc, "indoor_track")
+                        self._last_patch_fp, self._last_mask_fp = self._compute_fp(gray, mask)
+                        return (self._last_floor, self._last_pose)
+                tr_hit = self._track_current_floor(fidx, gray, clean_mask, hint_theta=None, fast_only=True)
+                if tr_hit is None:
+                    north_angle = self._north_detector(minimap_patch_bgr) if minimap_patch_bgr.ndim == 3 else None
+                    tr_hit = self._track_current_floor(fidx, gray, clean_mask, hint_theta=north_angle, fast_only=False)
+                if tr_hit is not None:
+                    score, ix, iy, theta = tr_hit
+                    prev_conf = self._last_pose.confidence if self._last_pose is not None else 0.0
+                    # 多层场景仅在「显著骤降」或「低置信度」且距上次跨层复核 >= 2.5s 时才复核其他楼层，
+                    # 彻底避免中心环塔 B1~B4 99% 相似区域每帧重复扫 4 张 3072 大图导致卡顿
+                    need_cross_floor_check = (
+                        len(self._floor_order) > 1
+                        and (now_m - self._last_cross_floor_t) >= self._cross_floor_cooldown_s
+                        and (
+                            score < 0.56
+                            or (prev_conf >= 0.78 and score < prev_conf - 0.18 and score < 0.74)
+                        )
+                    )
+                    if need_cross_floor_check:
+                        tr_fallback = tr_hit
+                        self._last_cross_floor_t = now_m
+                    else:
+                        prev_ix, prev_iy = self._last_indoor_xy
+                        if (
+                            math.hypot(ix - prev_ix, iy - prev_iy) < self._deadzone_px
+                            and abs(angle_diff_deg(theta, self._last_theta)) < self._deadzone_deg
+                            and self._last_pose is not None
+                        ):
+                            self._last_patch_fp, self._last_mask_fp = self._compute_fp(gray, mask)
+                            return (self._last_floor, self._last_pose)
+                        a = self._smooth_alpha
+                        sm_ix = prev_ix + (ix - prev_ix) * a
+                        sm_iy = prev_iy + (iy - prev_iy) * a
+                        if abs(angle_diff_deg(theta, self._last_theta)) >= 5.0:
+                            sm_th = normalize_angle_deg(theta)
+                        else:
+                            sm_th = normalize_angle_deg(self._last_theta + angle_diff_deg(theta, self._last_theta) * a)
+                        self._last_indoor_xy = (sm_ix, sm_iy)
+                        self._last_theta = sm_th
+                        self._last_pose = self._to_world_pose(sm_ix, sm_iy, sm_th, score, "indoor_track")
+                        self._last_patch_fp, self._last_mask_fp = self._compute_fp(gray, mask)
+                        return (self._last_floor, self._last_pose)
+
+        # 2. 跨层重定位（带 1.5s 冷却，防无底图或瞬时遮挡帧满载空转）
+        if tr_fallback is None and (now_m - self._last_reloc_fail_t) < self._reloc_cooldown_s:
+            return None
+
+        if north_angle is None and minimap_patch_bgr.ndim == 3:
+            north_angle = self._north_detector(minimap_patch_bgr)
+
+        hint_ixy: tuple[float, float] | None = None
+        if hint_world_xy is not None and self.scene.transform is not None:
+            hx, hy = self.scene.transform.world_to_indoor(hint_world_xy[0], hint_world_xy[1])
+            hint_ixy = (hx, hy)
+
+        # 楼层搜索顺序：跨层复核只扫其他楼层；常规重定位优先当前/指定楼层，若未跨层则优先仅加载命中层
+        order: list[str] = []
+        if tr_fallback is not None and self._last_floor is not None:
+            for fid in self._floor_order:
+                if fid != self._last_floor.id:
+                    order.append(fid)
+        else:
+            for pref in (preferred_floor_id, self._last_floor.id if self._last_floor else None):
+                if pref and pref in self._floor_specs and pref not in order:
+                    order.append(pref)
+            for fid in self._floor_order:
+                if fid not in order:
+                    order.append(fid)
+
+        # 尺度搜索顺序：一旦锁定尺度（或处于跨层复核）只扫单一尺度；未锁定时按优先顺序搜索并在命中后早停
+        scales = (
+            (self._active_scale,)
+            if (tr_fallback is not None or self._scale_locked)
+            else (self._active_scale,) + tuple(s for s in self._candidate_scales if abs(s - self._active_scale) > 1e-3)
+        )
+        best_all: tuple[float, IndoorFloor, float, float, float, float] | None = None  # (score, floor, ix, iy, theta, scale)
+        for sc in scales:
+            for fid in order:
+                fidx = self._ensure_floor_loaded(fid)
+                if fidx is None:
+                    continue
+                hit = self._relocalize_on_floor(
+                    fidx,
+                    gray,
+                    clean_mask,
+                    scale=sc,
+                    hint_theta=north_angle,
+                    hint_indoor_xy=hint_ixy,
+                )
+                if hit is not None:
+                    score, ix, iy, theta = hit
+                    if best_all is None or score > best_all[0]:
+                        best_all = (score, fidx.floor, ix, iy, theta, sc)
+                    # 首选楼层高分命中即早停，避免为 99% 相同的其余 3 层浪费解码和匹配时间
+                    if best_all[0] >= 0.78 and sc == self._active_scale:
+                        break
+            if best_all is not None and best_all[0] >= 0.62:
+                break
+
+        if tr_fallback is not None and self._last_floor is not None:
+            # 其他楼层需显著领先当前层追踪分数（>= +0.08）才执行自动切层，避免边界抖动
+            if best_all is None or best_all[0] < tr_fallback[0] + 0.08:
+                score, ix, iy, theta = tr_fallback
+                self._last_indoor_xy = (ix, iy)
+                self._last_theta = theta
+                self._last_pose = self._to_world_pose(ix, iy, theta, score, "indoor_track")
+                self._last_patch_fp, self._last_mask_fp = self._compute_fp(gray, mask)
+                return (self._last_floor, self._last_pose)
+
+        if best_all is None:
+            self._last_reloc_fail_t = now_m
+            return None
+
+        score, hit_floor, ix, iy, theta, hit_scale = best_all
+        self._active_scale = hit_scale
+        self._scale_locked = True
+        self._last_floor = hit_floor
+        self._last_indoor_xy = (ix, iy)
+        self._last_theta = theta
+        self._last_pose = self._to_world_pose(ix, iy, theta, score, "indoor_reloc")
+        self._last_patch_fp, self._last_mask_fp = self._compute_fp(gray, mask)
+        return (hit_floor, self._last_pose)
 
 
 # ---------- 最近点位查询与本地收集进度（含 F10 勾选 / Ctrl+F10 撤销） ----------
