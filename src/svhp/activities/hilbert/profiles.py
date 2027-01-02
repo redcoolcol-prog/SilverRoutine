@@ -329,6 +329,7 @@ class ShopItemEvaluation:
     buy: bool
     reason: str
     detail_text: str = ""
+    level: int | None = None
 
 
 BUILTIN_BUILD_PROFILES: dict[str, CharacterBuildProfile] = {
@@ -900,6 +901,7 @@ def evaluate_shop_item(
             buy=True,
             reason="无文本兜底可购",
             detail_text="",
+            level=getattr(item, "level", None),
         )
 
     cat_w = profile.category_weight(item.category)
@@ -926,6 +928,7 @@ def evaluate_shop_item(
             buy=False,
             reason=f"避坑负收益({hit_hard_trap})",
             detail_text=detail_desc.strip(),
+            level=getattr(item, "level", None),
         )
 
     # 攒券守卫：若店内有当前买不起的金色商品，对低契合非金商品抬高门槛
@@ -962,4 +965,5 @@ def evaluate_shop_item(
         buy=buy,
         reason=reason,
         detail_text=detail_desc.strip(),
+        level=getattr(item, "level", None),
     )

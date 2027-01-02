@@ -228,6 +228,7 @@ class HilbertLayout:
     # ---------- 补给商店 ----------
     roi_shop_list: NormBox = (0.01, 0.10, 0.67, 0.93)            # 左侧商品列表，覆盖全部七列，避开右侧详情
     roi_shop_detail: NormBox = (0.71, 0.11, 0.98, 0.72)          # 右侧详情标题与效果说明区
+    roi_shop_title_item: NormBox = (0.72, 0.126, 0.905, 0.198)  # 只复核选中商品名，跳过长说明
     roi_shop_detail_price: NormBox = (0.78, 0.81, 0.92, 0.87)    # 右侧详情下方价格或「已售罄」
     roi_shop_buy_btn: NormBox = (0.76, 0.88, 0.96, 0.96)         # 右下「购买」按钮（实测 1663, 988）
     # 首屏可见的完整商品格。礼宾卡多于七张时会占用第三行。
@@ -296,6 +297,7 @@ class ShopSlotItem:
     name: str = ""
     rarity: str = "未知"    # "金" | "紫" | "蓝" | "未知"
     rarity_tier: int = 0    # 3=金, 2=紫, 1=蓝, 0=未知
+    level: int | None = None  # 催化剂的独立等级，不能用售价推算
 
 
 def _safe_crop(image: np.ndarray, rect: PixelRect) -> np.ndarray:
@@ -1711,11 +1713,16 @@ def parse_shop_items(
             price: int | None = None
             name = ""
             sold_out = False
+            level = None
             for ln in lines:
                 cx, cy = ln.center
                 if abs(cx - col_x) > 82:
                     continue
                 txt = ln.text.strip()
+                if row_idx == 0 and 160 <= cy <= 220 and ln.confidence >= 0.75:
+                    match = re.fullmatch(r"Lv[.．·]?([1-3])", "".join(txt.split()), flags=re.IGNORECASE)
+                    if match:
+                        level = int(match[1])
                 if sy_band[0] <= cy <= sy_band[1] and "已售罄" in txt:
                     sold_out = True
                 if ny_band[0] <= cy <= ny_band[1] and ln.confidence >= 0.65:
@@ -1738,6 +1745,7 @@ def parse_shop_items(
                         name=name,
                         rarity=rarity_label,
                         rarity_tier=rarity_tier,
+                        level=level,
                     )
                 )
     return items

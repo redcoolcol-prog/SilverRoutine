@@ -2533,6 +2533,90 @@ def test_build_profiles_external_json_extensibility(tmp_path):
     assert cfg.build_profile == "crimson_rose"
 
 
+def test_shop_catalog_only_uses_purchasable_names_and_exact_levels():
+    import csv
+    from collections import Counter
+    from dataclasses import replace
+    from pathlib import Path
+    from svhp.activities.hilbert import shop_catalog
+    from svhp.activities.hilbert.vision import ShopSlotItem
+
+    path = Path(shop_catalog.__file__).with_name("shop_catalog.csv")
+    with path.open(encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+    assert len({(r["类别"], r["名称"]) for r in rows}) == 162
+    assert Counter(r["类别"] for r in rows if r["来源"] == "商店") == {"礼宾卡": 96, "纪念品": 25}
+    for r in rows:
+        item = ShopSlotItem(r["类别"], 1, 0, (122, 540), 126, False, r["名称"], r["品质"])
+        expected = r["效果摘要"] if r["来源"] == "商店" else None
+        assert shop_catalog.shop_effect(item) == expected
+        if r["别名"]:
+            assert shop_catalog.shop_effect(replace(item, name=r["别名"])) == expected
+
+    img = _blank_frame()
+    ocr = _ScriptedOcr([
+        ("Lv.1", _box(122, 190), 0.99), ("Lv.2", _box(296, 190), 0.99),
+        ("Lv.3", _box(470, 190), 0.99), ("Lv.1", _box(644, 190), 0.40),
+        *[("寒水方", _box(x, 344), 0.99) for x in (122, 296, 470, 644)],
+        *[("126", _box(x, 384), 0.99) for x in (122, 296, 470, 644)],
+    ])
+    items = parse_shop_items(img, ocr)
+    assert [it.level for it in items] == [1, 2, 3, None]
+    effects = [shop_catalog.shop_effect(it) for it in items]
+    assert all(s in e for s, e in zip(("10%", "15%", "22.5%"), effects[:3]))
+    assert effects[-1] is None
+    assert not shop_catalog.shop_effect(replace(items[0], category="礼宾卡"))
+
+
+def test_shop_scores_list_without_inspection_then_rechecks_discounted_purchase(monkeypatch):
+    from svhp.activities.hilbert import runner
+
+    def no_inspection(*args, **kwargs):
+        pytest.fail("图鉴已收录的商品不应逐个读取详情")
+
+    monkeypatch.setattr(runner, "parse_shop_item_detail", no_inspection)
+    img = _blank_frame()
+    # 先选打折金卡，余额变化后根据新的预算重算，不能把原来的可买状态带到下一帧。
+    img[575:628, 224:368] = (93, 176, 207)
+    img[575:628, 50:194] = (143, 96, 112)
+    shop = [
+        ("Lv.1", _box(122, 190), 0.99), ("寒水方", _box(122, 344), 0.99), ("126", _box(122, 384), 0.99),
+        ("开幕示威", _box(122, 622), 0.99), ("126", _box(122, 664), 0.99),
+        ("冰镇潘趣", _box(296, 622), 0.99), ("252", _box(296, 664), 0.99),
+        ("翻倍的筹码", _box(122, 896), 0.99), ("210", _box(122, 943), 0.99),
+        ("购买", _box(1662, 990), 0.99),
+    ]
+    initial = [*shop, ("300", _box(1680, 60), 0.99)]
+    selected = [*initial, ("冰镇潘趣", _box(1460, 166), 0.99), ("252", _box(1620, 910), 0.99)]
+    after = [*shop, ("48", _box(1680, 60), 0.99), ("已售罄", _box(296, 550), 0.99)]
+    ocr, backend = _ScriptedOcr(), DryRunInput()
+    src = _SequenceSource([(img, x) for x in (initial, selected, after)], ocr)
+    ctx = BotContext(src, ocr=ocr, input_backend=backend, dry_run=False, stop_check=lambda: False, **_fast_time_kwargs())
+    stats, inspected = runner.HilbertStats(), {}
+    act, pending = runner._handle_shop(ctx, ctx.grab(), DEFAULT_LAYOUT, stats, inspected_cache=inspected)
+    assert (act, pending) == ("bought", ((1, 1), 300))
+    assert len(inspected) == 4 and inspected[0, 0].level == 1
+    assert [(a["x"], a["y"]) for a in backend.actions] == [(296, 540), (1662, 990)]
+    act, _ = runner._handle_shop(ctx, ctx.grab(), DEFAULT_LAYOUT, stats, inspected_cache=inspected, pending_purchase=pending)
+    assert act == "exited" and stats.shop_buys == 1
+
+
+@pytest.mark.parametrize("title, price", [("另一件商品", "360"), ("冰镇潘趣", "已售罄"), ("冰镇潘趣", "720")])
+def test_shop_skips_stale_or_changed_detail(title, price):
+    from svhp.activities.hilbert.runner import HilbertStats, _handle_shop
+
+    img, ocr, backend = _blank_frame(), _ScriptedOcr(), DryRunInput()
+    shop = [("500", _box(1680, 60), 0.99), ("冰镇潘趣", _box(122, 622), 0.99),
+            ("360", _box(122, 664), 0.99), ("购买", _box(1662, 990), 0.99)]
+    selected = [*shop, (title, _box(1460, 166), 0.99), (price, _box(1620, 910), 0.99)]
+    src = _SequenceSource([(img, shop), (img, selected)], ocr)
+    ctx = BotContext(src, ocr=ocr, input_backend=backend, dry_run=False, stop_check=lambda: False, **_fast_time_kwargs())
+    stats = HilbertStats()
+    _handle_shop(ctx, ctx.grab(), DEFAULT_LAYOUT, stats)
+    assert stats.shop_buys == 0
+    assert [(a["x"], a["y"]) for a in backend.actions if a["kind"] == "click"] == [(122, 540)]
+
+
 def test_smart_shop_inspects_skips_low_synergy_and_buys_best_item():
     """验证智能商店逐格检视右侧详情，跳过低收益「日出红」，只购高契合礼宾卡并保留剩余招待券退出。"""
     from svhp.activities.hilbert.runner import HilbertStats, _handle_shop

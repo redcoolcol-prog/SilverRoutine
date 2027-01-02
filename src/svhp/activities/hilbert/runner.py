@@ -25,7 +25,7 @@ from svhp.tasks.nav import (
     inspect_benign_popup,
     open_menu,
 )
-from svhp.vision import find_text
+from svhp.vision import find_text, normalize_text
 
 from .combat import CombatActions, create_rotation
 from .config import HilbertConfig, load_hilbert_config
@@ -48,6 +48,7 @@ from .profiles import (
     score_text_for_profile,
 )
 from .replay import HilbertReplayRecorder
+from .shop_catalog import shop_effect
 from .vision import (
     DEFAULT_LAYOUT,
     HilbertLayout,
@@ -829,6 +830,19 @@ def _run_hilbert_combat(
             recorder.end_combat(trace, exit_page=exit_page, now=ctx._clock(), final_image=last_img)
 
 
+def _shop_price_matches(ctx: BotContext, frame: CapturedFrame, layout: HilbertLayout, item: ShopSlotItem) -> bool:
+    """用详情区核对库存与本次实际券价，折扣同样适用。"""
+    lines = ctx.read_ocr(frame, roi=layout.roi_shop_detail_price, use_cache=False)
+    if find_text(lines, ("已售罄", "招待券不足"), min_confidence=0.70):
+        return False
+    for line in lines:
+        text = line.text.strip().replace(",", "")
+        if line.confidence >= 0.75 and text.isdecimal() and int(text) != item.price:
+            log.warning("希尔伯特旅馆：「%s」详情价格与列表不符，跳过该格", item.name)
+            return False
+    return True
+
+
 def _handle_shop(
     ctx: BotContext,
     frame,
@@ -845,7 +859,7 @@ def _handle_shop(
     stat_state: DamageFormulaState | None = None,
     telemetry_sink: list[dict] | None = None,
 ) -> tuple[str, tuple[tuple[int, int], int] | None]:
-    """在补给商店内按角色构筑策略智能检视并选购最佳商品（避坑负收益、留券防乱买、单格最多试 2 次），完毕按 Esc 退出。"""
+    """一次读取列表并按当前构筑选购，未知项按需补查，每次购买后由主循环核验余额和售罄状态。"""
     attempts = slot_attempts if slot_attempts is not None else {}
     skipped = skipped_slots if skipped_slots is not None else set()
     cache = inspected_cache if inspected_cache is not None else {}
@@ -888,53 +902,66 @@ def _handle_shop(
             and (it.row, it.col) not in skipped
             and attempts.get((it.row, it.col), 0) < _SHOP_SLOT_MAX_ATTEMPTS
         ]
-        # 逐格点击读取右侧详情描述（带本房缓存，避免每次购买后重复检视未买商品）
+        # 列表可确定的商品一起打分。只复用效果文字，余额、构筑和属性在每次购买后都会变化。
         last_selected_slot: tuple[int, int] | None = None
         evals: list[tuple[ShopSlotItem, ShopItemEvaluation]] = []
-        for item in affordable:
-            slot_key = (item.row, item.col)
-            if slot_key in cache:
-                ev = cache[slot_key]
-                evals.append((item, ev))
-                continue
-            if not ctx.dry_run:
-                _click_ref(ctx, item.center[0], item.center[1], cooldown_s=0.22)
-                last_selected_slot = slot_key
-                try:
-                    frame = ctx.grab()
-                except (BlackFrameError, CaptureError):
-                    pass
-                detail_price_lines = ctx.read_ocr(frame, roi=layout.roi_shop_detail_price)
-                if find_text(detail_price_lines, ["已售罄"], min_confidence=0.70) is not None:
-                    skipped.add(slot_key)
-                    continue
-                detail_title, detail_desc = parse_shop_item_detail(frame.image, ctx.ocr, layout=layout)
-                # 兜底：若已读不到标题/描述则用左侧商品名
-                ev = evaluate_shop_item(
-                    profile,
-                    item,
-                    detail_title=detail_title,
-                    detail_desc=detail_desc,
-                    card_strategy=card_strategy,
-                    room_progress=room_progress,
-                    currency=currency,
-                    all_items=items,
-                    stat_state=stat_state,
-                )
-            else:
-                ev = evaluate_shop_item(
-                    profile,
-                    item,
-                    detail_title=item.name,
-                    detail_desc="",
-                    card_strategy=card_strategy,
-                    room_progress=room_progress,
-                    currency=currency,
-                    all_items=items,
-                    stat_state=stat_state,
-                )
-            cache[slot_key] = ev
+        unknown: list[ShopSlotItem] = []
+        best_tier = -1
+
+        def score(item: ShopSlotItem, title: str, effect: str) -> None:
+            nonlocal best_tier
+            ev = evaluate_shop_item(
+                profile, item, detail_title=title, detail_desc=effect, card_strategy=card_strategy,
+                room_progress=room_progress, currency=currency, all_items=items, stat_state=stat_state,
+            )
+            cache[ev.slot] = ev
             evals.append((item, ev))
+            if ev.buy:
+                best_tier = max(best_tier, item.rarity_tier)
+
+        for item in affordable:
+            effect = shop_effect(item)
+            saved = cache.get((item.row, item.col))
+            if effect is not None:
+                score(item, item.name, effect)
+            elif (
+                saved and item.name and normalize_text(saved.name) == normalize_text(item.name)
+                and (saved.category, saved.level, saved.rarity) == (item.category, item.level, item.rarity)
+            ):
+                score(item, saved.name, saved.detail_text)
+            elif ctx.dry_run:
+                score(item, item.name, "")
+            else:
+                unknown.append(item)
+
+        # 同档或更高品质的未知商品才可能改变本次选择，低档留到下次有需要再查。
+        inspected = 0
+        for item in sorted(unknown, key=lambda it: -it.rarity_tier):
+            if item.rarity_tier < best_tier:
+                break
+            slot_key = (item.row, item.col)
+            _click_ref(ctx, *item.center, cooldown_s=0.22)
+            inspected += 1
+            last_selected_slot = None
+            try:
+                frame = ctx.grab()
+            except (BlackFrameError, CaptureError):
+                continue
+            if not _shop_price_matches(ctx, frame, layout, item):
+                skipped.add(slot_key)
+                continue
+            title, desc = parse_shop_item_detail(frame.image, ctx.ocr, layout=layout)
+            if not title or (item.name and normalize_text(title) != normalize_text(item.name)):
+                log.warning("希尔伯特旅馆：商品 %s 与详情「%s」不符，跳过本次选择", item.name, title)
+                continue
+            last_selected_slot = slot_key
+            score(item, title, desc)
+
+        if affordable:
+            log.info(
+                "希尔伯特旅馆：可选商品 %d 件，列表直接评估 %d 件，补查详情 %d 件",
+                len(affordable), len(affordable) - len(unknown), inspected,
+            )
 
         # 保留预算、禁购词条与构筑筛选，在可买商品中按金、紫、蓝排序，同档再比评分和价格。
         evals.sort(key=lambda pair: (pair[0].rarity_tier, pair[1].score, -pair[0].price), reverse=True)
@@ -967,16 +994,23 @@ def _handle_shop(
                 item.center,
             )
             if last_selected_slot != slot_key:
-                _click_ref(ctx, item.center[0], item.center[1], cooldown_s=0.28)
+                _click_ref(ctx, *item.center, cooldown_s=0.28)
                 last_selected_slot = slot_key
                 if not ctx.dry_run:
                     frame = ctx.grab()
-            # 实机选中后复核详情。离线帧始终显示初始商品，售罄状态以左侧对应格为准。
-            if not ctx.dry_run:
-                detail_lines = ctx.read_ocr(frame, roi=layout.roi_shop_detail_price)
-                if find_text(detail_lines, ["已售罄"], min_confidence=0.70) is not None:
-                    skipped.add(slot_key)
-                    continue
+                    # 只复核准备购买的这一格。右侧标题仍停留在前一件时不点击购买。
+                    title_lines = ctx.read_ocr(frame, roi=layout.roi_shop_title_item, use_cache=False)
+                    if not find_text(title_lines, ev.name, exact=True):
+                        ctx.sleep(0.10)
+                        frame = ctx.grab()
+                        title_lines = ctx.read_ocr(frame, roi=layout.roi_shop_title_item, use_cache=False)
+                        if not find_text(title_lines, ev.name, exact=True):
+                            log.warning("希尔伯特旅馆：未确认选中「%s」，跳过该格", ev.name)
+                            skipped.add(slot_key)
+                            continue
+                    if not _shop_price_matches(ctx, frame, layout, item):
+                        skipped.add(slot_key)
+                        continue
             buy_btn = find_text(ctx.read_ocr(frame, roi=layout.roi_shop_buy_btn), ["购买"], min_confidence=0.68)
             if buy_btn is not None:
                 attempts[slot_key] = attempts.get(slot_key, 0) + 1
@@ -994,6 +1028,7 @@ def _handle_shop(
                             "slot": list(slot_key),
                             "category": item.category,
                             "name": ev.name,
+                            "level": item.level,
                             "rarity": ev.rarity,
                             "price": int(item.price),
                             "score": ev.score,
@@ -1005,6 +1040,7 @@ def _handle_shop(
                                 "slot": [it.row, it.col],
                                 "category": it.category,
                                 "name": ev_i.name,
+                                "level": it.level,
                                 "rarity": ev_i.rarity,
                                 "price": int(it.price),
                                 "score": ev_i.score,
@@ -1040,6 +1076,7 @@ def _handle_shop(
                             "slot": [it.row, it.col],
                             "category": it.category,
                             "name": ev_i.name,
+                            "level": it.level,
                             "rarity": ev_i.rarity,
                             "price": int(it.price),
                             "score": ev_i.score,
@@ -1066,6 +1103,7 @@ def _handle_shop(
                     "slot": [it.row, it.col],
                     "category": it.category,
                     "name": it.name,
+                    "level": it.level,
                     "rarity": it.rarity,
                     "price": int(it.price),
                     "sold_out": it.sold_out,
