@@ -7,6 +7,7 @@ import pytest
 
 from svhp.activities.hilbert.combat import COMBAT_PRESETS, CombatActions, Rotation, create_rotation
 from svhp.activities.hilbert.config import COMBAT_PRESET_OPTIONS, VALID_COMBAT_PRESETS, HilbertConfig
+from svhp.activities.hilbert.replay import CombatTrace
 from svhp.capture import CapturedFrame
 from svhp.coords import CanvasTransform
 from svhp.engine import BotContext
@@ -55,7 +56,8 @@ def test_defend_releases_before_counter_and_cancels_combo(monkeypatch, prompt, c
 
     monkeypatch.setattr("svhp.activities.hilbert.combat.actions.detect_hilbert_defend_prompt", lambda *a: prompt)
     ctx = _context()
-    combat = CombatActions(ctx, auto_defend=True)
+    trace = CombatTrace(1, None, "sample", 0.0)
+    combat = CombatActions(ctx, auto_defend=True, trace=trace)
     combat.run_combo(SampleRotation())
     actions = ctx.input.actions
     assert [a["kind"] for a in actions[:-2]] == {
@@ -65,4 +67,6 @@ def test_defend_releases_before_counter_and_cancels_combo(monkeypatch, prompt, c
     }[action]
     assert actions[-2].get("key", actions[-2].get("button")) == counter
     assert actions[-1]["button"] == "left"
-    assert combat.last_q is None
+    assert trace.parries + trace.dodges == 1
+    assert trace.e_casts == int(action == "skill")
+    assert trace.q_casts == 0 and combat.last_q is None

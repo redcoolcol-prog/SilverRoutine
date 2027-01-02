@@ -5851,6 +5851,9 @@ def launch_gui(
         show_warning(None, "命令行启动参数错误", f"{opts.parse_error}\n\n{CLI_HELP_SUMMARY}")
         return EXIT_BAD_ARGS
 
+    if opts.hilbert_replay:
+        os.environ["SVHP_HILBERT_REPLAY"] = "1"
+
     guard: SingleInstanceGuard | None = None
     if opts.is_auto_run:
         guard = instance_guard if instance_guard is not None else SingleInstanceGuard()

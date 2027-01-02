@@ -169,6 +169,7 @@ class LaunchOptions:
     skip_disclaimer: bool = False
     is_trial: bool = False
     skip_notify: bool = False
+    hilbert_replay: bool = False
     show_help: bool = False
     parse_error: str = ""
 
@@ -246,6 +247,13 @@ def add_gui_launch_arguments(parser: argparse.ArgumentParser) -> argparse.Argume
         action="store_true",
         help="跳过启动免责声明弹窗（使用 --run/--pipeline 时默认开启）",
     )
+    # 隐藏开发者/协作者离线复盘采集开关：不暴露在 --help 与 Release GUI 中
+    parser.add_argument(
+        "--hilbert-replay",
+        dest="hilbert_replay",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     return parser
 
 
@@ -300,6 +308,7 @@ def launch_options_from_namespace(ns: argparse.Namespace) -> LaunchOptions:
         minimized=bool(getattr(ns, "minimized", False)),
         delay_s=delay_s,
         skip_disclaimer=skip_disclaimer,
+        hilbert_replay=bool(getattr(ns, "hilbert_replay", False)),
     )
 
 

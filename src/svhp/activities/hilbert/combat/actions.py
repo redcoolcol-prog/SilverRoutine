@@ -1,4 +1,4 @@
-"""共用战斗动作。统一检测红黄光和释放按住的键。"""
+"""共用战斗动作。统一统计输入、检测红黄光和释放按住的键。"""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from svhp.capture import CapturedFrame
     from svhp.engine import BotContext
 
+    from ..replay import CombatTrace
 
 log = logging.getLogger("svhp")
 
@@ -44,6 +45,7 @@ class Rotation(ABC):
 class CombatActions:
     ctx: BotContext
     auto_defend: bool
+    trace: CombatTrace | None = None
     round_no: int = 0
     simplified: bool = False
     last_e: float | None = None
@@ -61,6 +63,8 @@ class CombatActions:
 
     def run_combo(self, rotation: Rotation) -> None:
         self.round_no += 1
+        if self.trace is not None:
+            self.trace.combo_rounds = self.round_no
         try:
             rotation.step(self)
         except _Defended:
@@ -79,9 +83,13 @@ class CombatActions:
     def _counter(self, prompt: str) -> None:
         cooldown = 0.0 if self.ctx.dry_run else 0.06
         if prompt == "dodge":
+            if self.trace is not None:
+                self.trace.dodges += 1
             log.info("希尔伯特旅馆：子弹时间红光 -> Shift 闪避")
             self.ctx.press("SHIFT", hold_s=0.035, cooldown_s=cooldown)
         else:
+            if self.trace is not None:
+                self.trace.parries += 1
             log.info("希尔伯特旅馆：子弹时间黄光 -> 右键化解")
             self._click("right", cooldown)
         self._click("left", 0.0 if self.ctx.dry_run else 0.08)
@@ -141,9 +149,13 @@ class CombatActions:
     def basic(self, count: int = 1, *, gap: float = 0.12) -> None:
         for _ in range(count):
             self._click("left")
+            if self.trace is not None:
+                self.trace.basic_attacks += 1
             self.wait(gap)
 
     def heavy(self, seconds: float) -> None:
+        if self.trace is not None:
+            self.trace.heavy_attacks += 1
         backend = self.ctx.input
         if not hasattr(backend, "mouse_down") or not hasattr(backend, "mouse_up"):
             self.ctx.click_norm(0.5, 0.5, button="left", cooldown_s=0.0, instant=True, hold_s=seconds)
@@ -163,14 +175,21 @@ class CombatActions:
 
     def skill(self, *, hold: float = 0.0, after: float = 0.0) -> None:
         if hold > 0:
+            # 复盘按起手计数，即便蓄力中途防御，也保留这次输入。
+            if self.trace is not None:
+                self.trace.e_casts += 1
             backend = self.ctx.input
             self._hold(lambda: backend.key_down("E"), lambda: backend.key_up("E"), hold)
         else:
             self.ctx.press("E", hold_s=0.04, cooldown_s=0.0)
+            if self.trace is not None:
+                self.trace.e_casts += 1
         self.last_e = self.now
         self.wait(after)
 
     def ultimate(self, *, after: float) -> None:
         self.ctx.press("Q", hold_s=0.04, cooldown_s=0.0)
         self.last_q = self.now
+        if self.trace is not None:
+            self.trace.mark_q_cast(self.last_q)
         self.wait(after)

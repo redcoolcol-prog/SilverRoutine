@@ -47,6 +47,7 @@ from .profiles import (
     resolve_build_profile,
     score_text_for_profile,
 )
+from .replay import HilbertReplayRecorder
 from .vision import (
     DEFAULT_LAYOUT,
     HilbertLayout,
@@ -677,6 +678,7 @@ def _run_hilbert_combat(
     q_grace_s: float = 5.0,
     selected_cards: tuple[str, ...] = (),
     room_key: tuple[int, int] | None = None,
+    recorder: HilbertReplayRecorder | None = None,
 ) -> str:
     """旅馆专属战斗循环（1 主控站场 + 协战位仅放技能/大招，绝不切人站场）。
 
@@ -698,111 +700,133 @@ def _run_hilbert_combat(
     helper_keys = ("2", "3", "4")
     preset = cfg.combat_preset
     rotation = create_rotation(preset, selected_cards)
-    combat = CombatActions(ctx, cfg.auto_defend)
+    trace = recorder.begin_combat(room_key=room_key, preset=preset, now=ctx._clock()) if recorder is not None else None
+    combat = CombatActions(ctx, cfg.auto_defend, trace)
+    exit_page = "timeout"
+    last_img = None
 
     log.info("希尔伯特旅馆：进入自动战斗（1主控 + 协战大招触发，预设=%s，随时可按 F8 急停）", preset)
 
-    with fast_capture_mode(ctx.source, 0.016):
-        while ctx._clock() < deadline:
-            ctx.check_stop()
-            try:
-                frame = ctx.grab()
-            except BlackFrameError:
+    try:
+        with fast_capture_mode(ctx.source, 0.016):
+            while ctx._clock() < deadline:
+                ctx.check_stop()
+                try:
+                    frame = ctx.grab()
+                except BlackFrameError:
+                    capture_err_streak = 0
+                    ctx.sleep(0.4 if not ctx.dry_run else 0.0)
+                    continue
+                except CaptureError as exc:
+                    capture_err_streak += 1
+                    if capture_err_streak > _CAPTURE_RETRY_MAX:
+                        exit_page = "capture_error"
+                        log.error("希尔伯特旅馆：战斗中连续 %d 次抓帧失败，中止运行：%s", capture_err_streak, exc)
+                        raise
+                    log.warning(
+                        "希尔伯特旅馆：战斗中抓帧瞬时抖动（第 %d/%d 次）：%s，%.1fs 后重新抓帧复核",
+                        capture_err_streak,
+                        _CAPTURE_RETRY_MAX,
+                        exc,
+                        _CAPTURE_RETRY_SLEEP_S,
+                    )
+                    ctx.sleep(_CAPTURE_RETRY_SLEEP_S if not ctx.dry_run else 0.0)
+                    continue
                 capture_err_streak = 0
-                ctx.sleep(0.4 if not ctx.dry_run else 0.0)
-                continue
-            except CaptureError as exc:
-                capture_err_streak += 1
-                if capture_err_streak > _CAPTURE_RETRY_MAX:
-                    log.error("希尔伯特旅馆：战斗中连续 %d 次抓帧失败，中止运行：%s", capture_err_streak, exc)
-                    raise
-                log.warning(
-                    "希尔伯特旅馆：战斗中抓帧瞬时抖动（第 %d/%d 次）：%s，%.1fs 后重新抓帧复核",
-                    capture_err_streak,
-                    _CAPTURE_RETRY_MAX,
-                    exc,
-                    _CAPTURE_RETRY_SLEEP_S,
-                )
-                ctx.sleep(_CAPTURE_RETRY_SLEEP_S if not ctx.dry_run else 0.0)
-                continue
-            capture_err_streak = 0
+                last_img = frame.image
 
-            now = ctx._clock()
+                now = ctx._clock()
+                if recorder is not None and trace is not None:
+                    recorder.maybe_sample_combat_frame(trace, frame.image, now)
 
-            # 1) 已知处于战斗态时，首帧最高优先级秒检子弹时间（黄光化解 / 红光闪避）
-            if confirmed_in_combat and combat.defend(frame):
-                last_combat_check_t = -1e9
-                continue
-
-            # 2) 战斗态低开销保活（每 0.55s 仅扫极小战斗 HUD ROI）；仅在首次进房或战斗 HUD 消失时才做全页结算/弹窗扫描
-            if not confirmed_in_combat or (now - last_combat_check_t) >= 0.55:
-                last_combat_check_t = now
-                if confirmed_in_combat and is_hilbert_combat(frame.image, ctx.ocr, layout=layout):
-                    in_combat = True
-                else:
-                    st = detect_hilbert_page(frame.image, ctx.ocr, layout=layout, fast_in_run=True)
-                    if st.page in _HILBERT_COMBAT_EXIT_PAGES:
-                        log.info("希尔伯特旅馆：战斗结束，切入 %s", st.page)
-                        return st.page
-                    in_combat = st.page == "combat"
-
-                if not in_combat:
-                    confirmed_in_combat = False
-                    if combat.last_q is not None and (now - combat.last_q) < q_grace_s:
-                        non_combat_streak = 0
-                        non_combat_since = None
-                        ctx.sleep(0.4 if not ctx.dry_run else 0.0)
-                        continue
-                    if non_combat_since is None:
-                        non_combat_since = now
-                    non_combat_streak += 1
-                    if ctx.dry_run or (non_combat_streak >= 4 and (now - non_combat_since) >= 6.0):
-                        log.info("希尔伯特旅馆：连续未见战斗 HUD，退出战斗循环")
-                        return "ended"
-                    ctx.sleep(0.45)
+                # 1) 已知处于战斗态时，首帧最高优先级秒检子弹时间（黄光化解 / 红光闪避）
+                if confirmed_in_combat and combat.defend(frame):
+                    last_combat_check_t = -1e9
                     continue
 
-                if not confirmed_in_combat:
-                    confirmed_in_combat = True
-                    if combat.defend(frame):
+                # 2) 战斗态低开销保活（每 0.55s 仅扫极小战斗 HUD ROI）；仅在首次进房或战斗 HUD 消失时才做全页结算/弹窗扫描
+                if not confirmed_in_combat or (now - last_combat_check_t) >= 0.55:
+                    last_combat_check_t = now
+                    if confirmed_in_combat and is_hilbert_combat(frame.image, ctx.ocr, layout=layout):
+                        in_combat = True
+                    else:
+                        st = detect_hilbert_page(frame.image, ctx.ocr, layout=layout, fast_in_run=True)
+                        if st.page in _HILBERT_COMBAT_EXIT_PAGES:
+                            exit_page = st.page
+                            log.info("希尔伯特旅馆：战斗结束，切入 %s", st.page)
+                            return st.page
+                        in_combat = st.page == "combat"
+
+                    if not in_combat:
+                        confirmed_in_combat = False
+                        if combat.last_q is not None and (now - combat.last_q) < q_grace_s:
+                            non_combat_streak = 0
+                            non_combat_since = None
+                            ctx.sleep(0.4 if not ctx.dry_run else 0.0)
+                            continue
+                        if non_combat_since is None:
+                            non_combat_since = now
+                        non_combat_streak += 1
+                        if ctx.dry_run or (non_combat_streak >= 4 and (now - non_combat_since) >= 6.0):
+                            exit_page = "ended"
+                            log.info("希尔伯特旅馆：连续未见战斗 HUD，退出战斗循环")
+                            return "ended"
+                        ctx.sleep(0.45)
                         continue
 
-            non_combat_streak = 0
-            non_combat_since = None
+                    if not confirmed_in_combat:
+                        confirmed_in_combat = True
+                        if combat.defend(frame):
+                            continue
 
-            # 3) 中键锁定：开战仅锁定一次，严禁每隔几轮再点中键把锁定开关关掉！
-            if not locked_once:
-                ctx.click_norm(0.50, 0.50, button="middle", cooldown_s=0.0, instant=True, hold_s=0.035)
-                locked_once = True
-                if combat.wait_or_defend(0.08):
-                    continue
+                non_combat_streak = 0
+                non_combat_since = None
 
-            # 4) 定时触发协战大招按键（2 / 3 / 4，旅馆中协战位只放技不抢占主控站场）
-            if cfg.helper_skill_interval_s > 0 and (now - last_helper_t) >= cfg.helper_skill_interval_s:
-                hkey = helper_keys[helper_idx % len(helper_keys)]
-                helper_idx += 1
-                log.info("希尔伯特旅馆：触发协战位 %s 技能/大招", hkey)
-                ctx.press(hkey, hold_s=0.04, cooldown_s=0.0)
-                last_helper_t = ctx._clock()
-                if combat.wait_or_defend(0.16):
-                    continue
+                # 3) 中键锁定：开战仅锁定一次，严禁每隔几轮再点中键把锁定开关关掉！
+                if not locked_once:
+                    ctx.click_norm(0.50, 0.50, button="middle", cooldown_s=0.0, instant=True, hold_s=0.035)
+                    locked_once = True
+                    if combat.wait_or_defend(0.08):
+                        continue
 
-            # 5) 主控输出（按角色预设执行；所有普攻/长按重击/技能微步均可被黄/红光秒断）
-            if cached_simplified is None:
-                cached_simplified = is_hilbert_simplified(frame.image, ctx.ocr, layout=layout)
-                combat.simplified = cached_simplified
-            combat.run_combo(rotation)
+                # 4) 定时触发协战大招按键（2 / 3 / 4，旅馆中协战位只放技不抢占主控站场）
+                if cfg.helper_skill_interval_s > 0 and (now - last_helper_t) >= cfg.helper_skill_interval_s:
+                    hkey = helper_keys[helper_idx % len(helper_keys)]
+                    helper_idx += 1
+                    log.info("希尔伯特旅馆：触发协战位 %s 技能/大招", hkey)
+                    ctx.press(hkey, hold_s=0.04, cooldown_s=0.0)
+                    if trace is not None:
+                        trace.mark_helper_cast(hkey)
+                    last_helper_t = ctx._clock()
+                    if combat.wait_or_defend(0.16):
+                        continue
 
-            if ctx.dry_run:
-                return "dry_run_combat_done"
+                # 5) 主控输出（按角色预设执行；所有普攻/长按重击/技能微步均可被黄/红光秒断）
+                if cached_simplified is None:
+                    cached_simplified = is_hilbert_simplified(frame.image, ctx.ocr, layout=layout)
+                    if trace is not None:
+                        trace.simplified_combat = cached_simplified
+                    combat.simplified = cached_simplified
+                combat.run_combo(rotation)
 
-    raise TaskTimeoutError(
-        _format_failure_attribution(
-            f"希尔伯特旅馆单房战斗超时（{max_combat_s:.0f}s）",
-            _stage_with_room("战斗中", room_key),
-            room_key,
+                if ctx.dry_run:
+                    exit_page = "dry_run_combat_done"
+                    return "dry_run_combat_done"
+
+        exit_page = "timeout"
+        raise TaskTimeoutError(
+            _format_failure_attribution(
+                f"希尔伯特旅馆单房战斗超时（{max_combat_s:.0f}s）",
+                _stage_with_room("战斗中", room_key),
+                room_key,
+            )
         )
-    )
+    except StopRequested:
+        exit_page = "stopped"
+        raise
+    finally:
+        if recorder is not None and trace is not None:
+            recorder.end_combat(trace, exit_page=exit_page, now=ctx._clock(), final_image=last_img)
 
 
 def _handle_shop(
@@ -1159,11 +1183,59 @@ def run_hilbert(
     layout: HilbertLayout = DEFAULT_LAYOUT,
     max_loops: int | None = None,
     telemetry_sink: list[dict] | None = None,
+    replay_recorder: HilbertReplayRecorder | None = None,
 ) -> str:
     """执行希尔伯特旅馆自动爬塔 / 速刷主循环。"""
     cfg = config or HilbertConfig()
     stats = HilbertStats()
     active_build_profile = resolve_build_profile(cfg.build_profile, combat_preset=cfg.combat_preset)
+    recorder = replay_recorder
+    if recorder is None and not ctx.dry_run:
+        recorder = HilbertReplayRecorder.from_env(
+            cfg,
+            resolved_profile_id=active_build_profile.id,
+            clock=ctx._clock,
+        )
+    effective_sink = recorder.make_decision_sink(telemetry_sink) if recorder is not None else telemetry_sink
+    summary = ""
+    run_err: BaseException | None = None
+    try:
+        summary = _run_hilbert_impl(
+            ctx,
+            cfg,
+            stats,
+            active_build_profile=active_build_profile,
+            layout=layout,
+            max_loops=max_loops,
+            telemetry_sink=effective_sink,
+            recorder=recorder,
+        )
+        return summary
+    except BaseException as exc:
+        run_err = exc
+        raise
+    finally:
+        if recorder is not None:
+            recorder.finalize(
+                stats=stats,
+                summary=summary or _format_summary(stats, dry_run=ctx.dry_run),
+                error=run_err,
+                now=ctx._clock(),
+            )
+
+
+def _run_hilbert_impl(
+    ctx: BotContext,
+    cfg: HilbertConfig,
+    stats: HilbertStats,
+    *,
+    active_build_profile: CharacterBuildProfile,
+    layout: HilbertLayout = DEFAULT_LAYOUT,
+    max_loops: int | None = None,
+    telemetry_sink: list[dict] | None = None,
+    recorder: HilbertReplayRecorder | None = None,
+) -> str:
+    """希尔伯特旅馆主状态机实现（由 ``run_hilbert`` 负责隐藏复盘生命周期包裹）。"""
     loop_budget = int(max_loops) if max_loops is not None else max(3000, int(cfg.max_rounds) * 2000)
 
     if not ctx.dry_run:
@@ -1651,7 +1723,7 @@ def run_hilbert(
             last_stage = _stage_with_room("战斗中", last_room_key)
             door_nav.reset_room()
             _run_hilbert_combat(
-                ctx, cfg, layout, room_key=last_room_key, selected_cards=tuple(selected_cards),
+                ctx, cfg, layout, room_key=last_room_key, recorder=recorder, selected_cards=tuple(selected_cards),
             )
             stats.rooms_cleared += 1
             round_deadline = max(round_deadline, ctx._clock() + 300.0)
