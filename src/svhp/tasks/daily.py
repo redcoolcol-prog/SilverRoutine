@@ -105,6 +105,7 @@ _NON_RETRYABLE_KEYWORDS: tuple[str, ...] = (
     "敏感确认",
     "放弃奖励",
     "退出游戏",
+    "尚未解锁直接快速移动",
 )
 
 

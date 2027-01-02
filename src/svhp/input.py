@@ -10,7 +10,7 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from svhp.config import STOP_HOTKEY_VK
+from svhp.config import STOP_HOTKEY_VK, is_high_performance_mode
 from svhp.window import bring_to_foreground, get_foreground_window, window_info
 
 _IS_WINDOWS = os.name == "nt"
@@ -104,6 +104,8 @@ def is_stop_hotkey_pressed(vk: int = STOP_HOTKEY_VK) -> bool:
 
 class InputBackend(Protocol):
     def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None: ...
+    def mouse_down(self, *, button: str = "left") -> None: ...
+    def mouse_up(self, *, button: str = "left") -> None: ...
     def drag(self, x0: int, y0: int, x1: int, y1: int, *, duration_s: float = 0.35, steps: int = 12) -> None: ...
     def scroll(self, x: int, y: int, clicks: int) -> None: ...
     def press(self, key: str, *, hold_s: float = 0.05) -> None: ...
@@ -121,11 +123,20 @@ class DryRunInput:
     def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
         self.actions.append({"kind": "click", "x": int(x), "y": int(y), "button": button, "hold_s": hold_s})
 
+    def mouse_down(self, *, button: str = "left") -> None:
+        self.actions.append({"kind": "mouse_down", "button": str(button).lower()})
+
+    def mouse_up(self, *, button: str = "left") -> None:
+        self.actions.append({"kind": "mouse_up", "button": str(button).lower()})
+
     def drag(self, x0: int, y0: int, x1: int, y1: int, *, duration_s: float = 0.35, steps: int = 12) -> None:
         self.actions.append({"kind": "drag", "from": [int(x0), int(y0)], "to": [int(x1), int(y1)]})
 
     def scroll(self, x: int, y: int, clicks: int) -> None:
         self.actions.append({"kind": "scroll", "x": int(x), "y": int(y), "clicks": int(clicks)})
+
+    def scroll_wheel(self, clicks: int) -> None:
+        self.actions.append({"kind": "scroll_wheel", "clicks": int(clicks)})
 
     def press(self, key: str, *, hold_s: float = 0.05) -> None:
         self.actions.append({"kind": "press", "key": str(key).upper(), "hold_s": hold_s})
@@ -376,7 +387,12 @@ class Win32Input:
             self._move(tx, ty)
             return True
         sx, sy = get_cursor_pos()
-        pts, step_sleep = plan_human_move_path(sx, sy, tx, ty)
+        if is_high_performance_mode():
+            pts, step_sleep = plan_human_move_path(
+                sx, sy, tx, ty, px_per_sec=4200.0, min_duration_s=0.035, max_duration_s=0.095
+            )
+        else:
+            pts, step_sleep = plan_human_move_path(sx, sy, tx, ty)
         if step_sleep <= 0.0:
             self._move(tx, ty)
             return False
@@ -385,7 +401,15 @@ class Win32Input:
             time.sleep(step_sleep)
         return True
 
-    def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.075) -> None:
+    def click(
+        self,
+        x: int,
+        y: int,
+        *,
+        button: str = "left",
+        hold_s: float = 0.075,
+        instant: bool = False,
+    ) -> None:
         flags = {
             "left": (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP),
             "right": (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP),
@@ -394,7 +418,22 @@ class Win32Input:
         if flags is None:
             raise ValueError(f"不支持的鼠标按键: {button}")
         self._ensure_front()
+        if instant:
+            # 战斗即时按键模式（左键普攻/右键化解/中键锁定）：3D 锁定视角下无需曲线移鼠与 UI 悬停等待，0ms 立刻触发
+            self._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(0, 0, 0, flags[0], 0, 0)))
+            time.sleep(max(0.025, float(hold_s)))
+            self._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(0, 0, 0, flags[1], 0, 0)))
+            return
         moved = self._human_move(x, y)
+        if is_high_performance_mode():
+            # 高性能模式缩短 UI hover/hold/收尾停顿（兼顾 UE5 Slate 稳定命中）
+            time.sleep(0.065 if moved else 0.025)
+            self._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(0, 0, 0, flags[0], 0, 0)))
+            time.sleep(max(0.030, min(hold_s, 0.055)))
+            self._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(0, 0, 0, flags[1], 0, 0)))
+            if moved:
+                time.sleep(0.020)
+            return
         # 跨按钮移动后留足 hover 识别时间，确保 UE5 UI 完整触发悬停与命中检测
         time.sleep(0.10 if moved else 0.03)
         self._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(0, 0, 0, flags[0], 0, 0)))
@@ -402,6 +441,29 @@ class Win32Input:
         self._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(0, 0, 0, flags[1], 0, 0)))
         if moved:
             time.sleep(0.04)
+
+    def mouse_down(self, *, button: str = "left") -> None:
+        """按下指定鼠标按键（用于长按重击等可中断蓄力操作，须配合 mouse_up 使用）。"""
+        flags = {
+            "left": _MOUSEEVENTF_LEFTDOWN,
+            "right": _MOUSEEVENTF_RIGHTDOWN,
+            "middle": _MOUSEEVENTF_MIDDLEDOWN,
+        }.get(str(button).lower())
+        if flags is None:
+            raise ValueError(f"不支持的鼠标按键: {button}")
+        self._ensure_front()
+        self._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(0, 0, 0, flags, 0, 0)))
+
+    def mouse_up(self, *, button: str = "left") -> None:
+        """松开指定鼠标按键（安全释放，无需强制抢焦点）。"""
+        flags = {
+            "left": _MOUSEEVENTF_LEFTUP,
+            "right": _MOUSEEVENTF_RIGHTUP,
+            "middle": _MOUSEEVENTF_MIDDLEUP,
+        }.get(str(button).lower())
+        if flags is None:
+            raise ValueError(f"不支持的鼠标按键: {button}")
+        self._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(0, 0, 0, flags, 0, 0)))
 
     def move_rel(self, dx: int, dy: int, *, steps: int | None = None) -> None:
         """发送相对鼠标位移（用于 3D 视角水平转动，按幅度自动拆步更平滑且不易被 UE5 限幅）。"""
@@ -421,7 +483,7 @@ class Win32Input:
             if sx != 0 or sy != 0:
                 self._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(sx, sy, 0, _MOUSEEVENTF_MOVE, 0, 0)))
             if n > 1:
-                time.sleep(0.010)
+                time.sleep(0.005 if is_high_performance_mode() else 0.010)
 
     def key_down(self, key: str) -> None:
         self._ensure_front()
@@ -479,6 +541,12 @@ class Win32Input:
         self._ensure_front()
         self._human_move(x, y)
         time.sleep(0.05)
+        delta = wintypes.DWORD(int(clicks * _WHEEL_DELTA) & 0xFFFFFFFF)
+        self._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(0, 0, delta, _MOUSEEVENTF_WHEEL, 0, 0)))
+
+    def scroll_wheel(self, clicks: int) -> None:
+        """原地发送鼠标滚轮事件（不移动光标，适用于 3D 视角下切换多行 `[F]` 交互列表）。"""
+        self._ensure_front()
         delta = wintypes.DWORD(int(clicks * _WHEEL_DELTA) & 0xFFFFFFFF)
         self._send(_INPUT(type=_INPUT_MOUSE, mi=_MOUSEINPUT(0, 0, delta, _MOUSEEVENTF_WHEEL, 0, 0)))
 

@@ -524,3 +524,32 @@ def test_styled_message_dialog_frameless_and_chinese_choices():
     finally:
         prompt.close()
         app.processEvents()
+
+
+def test_confirm_safe_activity_exit_and_risk_blocking() -> None:
+    from svhp.pipeline import _confirm_safe_activity_exit
+
+    # 安全退出咖啡工坊确认弹窗 -> 允许点击「确认」
+    safe_ocr = _FakeOcr(
+        [
+            ("是否退出咖啡工坊？", (820, 480, 1100, 520), 0.99),
+            ("确认", (1080, 620, 1180, 660), 0.99),
+            ("取消", (740, 620, 840, 660), 0.99),
+        ]
+    )
+    dry = DryRunInput()
+    ctx = BotContext(_StaticSource(_blank_frame()), ocr=safe_ocr, input_backend=dry, dry_run=True)
+    assert _confirm_safe_activity_exit(ctx) is True
+    assert len(dry.actions) == 1 and "click" in str(dry.actions[0])
+
+    # 含风险词（如放弃奖励/购买/退出游戏）-> 绝不点击
+    risk_ocr = _FakeOcr(
+        [
+            ("是否退出咖啡工坊并放弃奖励？", (760, 480, 1160, 520), 0.99),
+            ("确认", (1080, 620, 1180, 660), 0.99),
+        ]
+    )
+    dry2 = DryRunInput()
+    ctx2 = BotContext(_StaticSource(_blank_frame()), ocr=risk_ocr, input_backend=dry2, dry_run=True)
+    assert _confirm_safe_activity_exit(ctx2) is False
+    assert not dry2.actions

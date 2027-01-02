@@ -62,6 +62,15 @@ def test_gui_prefs_persistence_and_fallback():
         assert legacy.stamina_queue == ()
         assert not hasattr(legacy, "external_map_dir")
         assert not hasattr(legacy, "radar_hotkeys")
+        assert legacy.high_performance_mode is False
+
+        # 高性能识别模式持久化往返
+        from dataclasses import replace
+        from svhp.gui.prefs import save_launcher_prefs
+
+        save_launcher_prefs(replace(legacy, high_performance_mode=True), prefs)
+        reloaded = load_launcher_prefs(valid, prefs)
+        assert reloaded.high_performance_mode is True
 
 
 def test_gui_window_constructs_offscreen():
@@ -1060,3 +1069,83 @@ def test_gui_perf_caches_backdrop_stepcard_and_launcher_probe(tmp_path, monkeypa
     finally:
         win.close()
         app.processEvents()
+
+
+def test_no_wheel_guard_prevents_accidental_combo_and_spin_changes():
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication, QComboBox, QScrollArea, QSpinBox, QVBoxLayout, QWidget
+    from svhp.gui.widgets import install_no_wheel_guard
+
+    app = QApplication.instance() or QApplication([])
+    filt = install_no_wheel_guard(app)
+    assert filt is not None
+    assert install_no_wheel_guard(app) is filt
+
+    scroll = QScrollArea()
+    scroll.resize(300, 120)
+    content = QWidget()
+    lay = QVBoxLayout(content)
+    cmb = QComboBox()
+    cmb.addItems(["a", "b", "c"])
+    cmb.setCurrentIndex(1)
+    cmb_edit = QComboBox()
+    cmb_edit.setEditable(True)
+    cmb_edit.addItems(["m1", "m2", "m3"])
+    cmb_edit.setCurrentIndex(1)
+    spn = QSpinBox()
+    spn.setRange(1, 100)
+    spn.setValue(10)
+    lay.addWidget(cmb)
+    lay.addWidget(cmb_edit)
+    lay.addWidget(spn)
+    spacer = QWidget()
+    spacer.setMinimumHeight(600)
+    lay.addWidget(spacer)
+    scroll.setWidget(content)
+    scroll.setWidgetResizable(True)
+    scroll.show()
+    app.processEvents()
+
+    def _wheel(target: QWidget) -> None:
+        gpos = QPointF(target.mapToGlobal(QPoint(5, 5)))
+        ev = QWheelEvent(
+            QPointF(5, 5),
+            gpos,
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+            Qt.MouseEventSource.MouseEventNotSynthesized,
+        )
+        QApplication.sendEvent(target, ev)
+        app.processEvents()
+
+    try:
+        sb = scroll.verticalScrollBar()
+        sb.setValue(0)
+        _wheel(cmb)
+        assert cmb.currentIndex() == 1
+        assert sb.value() > 0
+
+        sb.setValue(0)
+        _wheel(cmb_edit.lineEdit())
+        assert cmb_edit.currentIndex() == 1
+        assert sb.value() > 0
+
+        sb.setValue(0)
+        _wheel(spn)
+        assert spn.value() == 10
+        assert sb.value() > 0
+
+        sb.setValue(0)
+        _wheel(spn.lineEdit())
+        assert spn.value() == 10
+        assert sb.value() > 0
+    finally:
+        scroll.close()

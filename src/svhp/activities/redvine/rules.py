@@ -654,6 +654,138 @@ def parse_informant_effect(name: str, text: str) -> InformantEffect:
     )
 
 
+def compile_informant_effect_local(eff: InformantEffect) -> InformantEffect:
+    """纯本地确定性词条编译（零 LLM 依赖）：解锁零弃牌、末手、留手触发与成长卡「当前」实时数值。
+
+    保持与 ``parse_informant_effect`` 解耦：原始解析器仍保守标 ``conditional_uncertain=True``，
+    调用本函数后在本地算牌器中安全激活可精确校验的状态/留手/当前成长增益。
+    """
+    if not eff.conditional_uncertain and eff.condition_tag not in ("", "scaling"):
+        return eff
+    norm = _normalize_effect_text(f"{eff.name} {eff.raw_text}")
+    if not norm:
+        return eff
+
+    # 随机/概率/自毁类仍保持保守不虚高
+    if any(kw in norm for kw in ("概率", "几率", "随机", "自毁")) or re.search(r"\d+/\d+概率|\d+/\d+几率", norm):
+        return eff
+
+    # 1) 留手触发倍率（如「留在手牌中的每张 K 触发 ×1.5 可信度」或「手牌中人物牌 ×1.5」）
+    if any(kw in norm for kw in ("留在手牌", "手牌中的", "手牌中每张", "手牌中若有")):
+        m_hm = re.search(r"x(\d+(?:\.\d+)?)\s*(?:可信度|可信|倍率)?", norm)
+        if m_hm is None:
+            m_hm = re.search(r"(?:可信度|可信|倍率)x(\d+(?:\.\d+)?)", norm)
+        hold_mult = float(m_hm.group(1)) if m_hm is not None else 1.0
+        if 1.0 < hold_mult <= 4.0:
+            is_hold_face = any(kw in norm for kw in ("人物", "人头"))
+            hold_ranks: list[int] = []
+            if is_hold_face:
+                hold_ranks = [11, 12, 13]
+            else:
+                for ch, val in (("A", 14), ("K", 13), ("Q", 12), ("J", 11)):
+                    if re.search(rf"(?:每张|手牌中[的每]?|留在手牌中?[的每]?|[AKQJ][与和、/])[^+x]{{0,6}}{ch}", norm):
+                        hold_ranks.append(val)
+                for m_num in re.finditer(r"(?:每张|手牌中[的每]?|留在手牌中?[的每]?)[^\d]{0,4}(10|[2-9])", norm):
+                    hold_ranks.append(int(m_num.group(1)))
+            if is_hold_face or hold_ranks:
+                return InformantEffect(
+                    name=eff.name,
+                    raw_text=eff.raw_text,
+                    add_rumor=0,
+                    add_cred=0.0,
+                    mult_cred=1.0,
+                    required_hand=eff.required_hand,
+                    excluded_hand=eff.excluded_hand,
+                    required_suit=eff.required_suit,
+                    required_ranks=eff.required_ranks,
+                    parity=eff.parity,
+                    face_only=eff.face_only,
+                    trigger_scope="hand",
+                    max_cards=eff.max_cards,
+                    conditional_uncertain=False,
+                    condition_tag="held_face" if is_hold_face else "held_rank",
+                    hold_trigger_ranks=tuple(sorted(set(hold_ranks))),
+                    hold_trigger_mult=round(hold_mult, 4),
+                )
+
+    # 2) 本地 score_hand 已精确校验的状态前置条件：zero_discards / last_play / all_four_suits
+    if eff.condition_tag in ("zero_discards", "last_play", "all_four_suits"):
+        has_gain = eff.add_rumor > 0 or eff.add_cred > 0.0 or eff.mult_cred > 1.0
+        # 仅在没有其余不可建模限制词（如“首次打出/连续/不重复”）时解锁
+        hard_unknown = any(
+            kw in norm
+            for kw in ("首次打出", "第一次打出", "连续", "不重复", "不同牌型", "相同牌型", "最左侧", "最右侧")
+        )
+        if has_gain and not hard_unknown:
+            return InformantEffect(
+                name=eff.name,
+                raw_text=eff.raw_text,
+                add_rumor=eff.add_rumor,
+                add_cred=eff.add_cred,
+                mult_cred=eff.mult_cred,
+                required_hand=eff.required_hand,
+                excluded_hand=eff.excluded_hand,
+                required_suit=eff.required_suit,
+                required_ranks=eff.required_ranks,
+                parity=eff.parity,
+                face_only=eff.face_only,
+                trigger_scope=eff.trigger_scope,
+                max_cards=eff.max_cards,
+                conditional_uncertain=False,
+                condition_tag=eff.condition_tag,
+                hold_trigger_ranks=eff.hold_trigger_ranks,
+                hold_trigger_mult=eff.hold_trigger_mult,
+            )
+
+    # 3) 成长叠层卡：文本明确给出「当前/目前/已有/已累计」实时叠加值时直接本地解锁
+    cur_match = re.search(r"(?:当前|目前|已有|已累计)[^。；\n]{0,28}", norm)
+    if cur_match is not None:
+        seg = cur_match.group(0)
+        add_r = 0
+        for m in re.finditer(r"\+(\d+(?:\.\d+)?)\s*(?:传闻|筹码|点数)", seg):
+            add_r += int(round(float(m.group(1))))
+        if add_r == 0:
+            for m in re.finditer(r"(?:传闻|筹码)\+(\d+(?:\.\d+)?)", seg):
+                add_r += int(round(float(m.group(1))))
+        add_c = 0.0
+        for m in re.finditer(r"\+(\d+(?:\.\d+)?)\s*(?:可信度|可信|倍率)", seg):
+            add_c += float(m.group(1))
+        if add_c == 0.0:
+            for m in re.finditer(r"(?:可信度|可信|倍率)\+(\d+(?:\.\d+)?)", seg):
+                add_c += float(m.group(1))
+        mult_c = 1.0
+        for m in re.finditer(r"x(\d+(?:\.\d+)?)\s*(?:可信度|可信|倍率)?", seg):
+            v = float(m.group(1))
+            if 1.0 < v <= 15.0:
+                mult_c *= v
+        if mult_c == 1.0:
+            for m in re.finditer(r"(?:可信度|可信|倍率)x(\d+(?:\.\d+)?)", seg):
+                v = float(m.group(1))
+                if 1.0 < v <= 15.0:
+                    mult_c *= v
+        if add_r > 0 or add_c > 0.0 or mult_c > 1.0:
+            return InformantEffect(
+                name=eff.name,
+                raw_text=eff.raw_text,
+                add_rumor=add_r,
+                add_cred=add_c,
+                mult_cred=mult_c,
+                required_hand=eff.required_hand,
+                excluded_hand=eff.excluded_hand,
+                required_suit=eff.required_suit,
+                required_ranks=eff.required_ranks,
+                parity=eff.parity,
+                face_only=eff.face_only,
+                trigger_scope=eff.trigger_scope,
+                max_cards=eff.max_cards,
+                conditional_uncertain=False,
+                condition_tag="scaling",
+                hold_trigger_ranks=eff.hold_trigger_ranks,
+                hold_trigger_mult=eff.hold_trigger_mult,
+            )
+    return eff
+
+
 def _is_straight(cards: Sequence[Card]) -> bool:
     """判断 5 张牌是否构成顺子（含 A-2-3-4-5 最小顺子）。"""
     if len(cards) != 5:
@@ -945,14 +1077,21 @@ class ScoreCalibrator:
 
     def apply_to_state(self, state: TableState) -> None:
         scales = dict(self.hand_scales)
-        # 防低阶牌型倒挂高阶超集牌型：仅向「尚未有实测样本」的超集牌型保底传导 0.90x，
-        # 绝不拿三条/成对的偶发高比值覆盖已经实测收敛过的三二互补/两对真实校准系数！
+        # 防低阶牌型倒挂高阶超集牌型：
+        # - 对「尚未有实测样本」的超集牌型保底传导 0.90x；
+        # - 对已有旧样本且当前系数 >= 1.0 的超集牌型（排除实测虚高下修 < 1.0 的牌型），补充 0.80x 保守防倒挂下限，
+        #   防止后期乘算成长后 one_pair(4.85x) 倒挂旧样本 two_pair(2.87x) 导致误打弱牌型。
         pair_sc = float(scales.get("one_pair", 0.0) or 0.0)
         if pair_sc > 1.25:
             floor_sc = round(min(6.0, pair_sc * 0.90), 4)
+            stale_floor = round(min(6.0, pair_sc * 0.80), 4)
             for sup in ("two_pair", "three_of_a_kind", "full_house", "four_of_a_kind", "five_of_a_kind"):
-                if not self.hand_real_samples.get(sup) and float(scales.get(sup, 0.0) or 0.0) < floor_sc:
-                    scales[sup] = floor_sc
+                cur_sc = float(scales.get(sup, 0.0) or 0.0)
+                if not self.hand_real_samples.get(sup):
+                    if cur_sc < floor_sc:
+                        scales[sup] = floor_sc
+                elif cur_sc >= 1.0 and cur_sc < stale_floor:
+                    scales[sup] = stale_floor
         for sub in ("two_pair", "three_of_a_kind"):
             sub_sc = float(scales.get(sub, 0.0) or 0.0)
             if sub_sc > 1.25:
@@ -966,6 +1105,14 @@ class ScoreCalibrator:
         """返回指定牌型历史最高单手实测得分（无样本时返回 0）。"""
         vals = self.hand_real_samples.get(hand_type)
         return int(max(vals)) if vals else 0
+
+    def observed_hand_averages(self) -> dict[str, int]:
+        """返回各已实测牌型的平均得分映射（供本地确定性牌桌与商店算法直接参考，无需文本解析）。"""
+        return {
+            ht: int(round(sum(vals) / len(vals)))
+            for ht, vals in self.hand_real_samples.items()
+            if vals
+        }
 
     def summary_text(self) -> str:
         if not self.hand_real_samples:

@@ -310,6 +310,59 @@ def test_parse_shop_items_and_incentive_stamina():
     assert parse_room_progress(img, ocr) == (5, 12)
 
 
+def test_shop_seven_columns_and_continuation_row_use_rarity_before_score():
+    """首屏最右列的金卡、下一行的紫卡、左边高分蓝卡应该按品质购买。"""
+    from svhp.activities.hilbert.profiles import ShopItemEvaluation
+    from svhp.activities.hilbert.runner import HilbertStats, _handle_shop
+
+    img = _blank_frame()
+    lines = [("2252", _box(1680, 60), 0.99), ("购买", _box(1662, 990), 0.99),
+             ("礼宾卡", _box(85, 420), 0.99), ("纪念品", _box(85, 944), 0.99)]
+    data = [
+        (122, 540, 664, "蓝", (149, 130, 90), 120, 100),
+        (1166, 540, 664, "金", (93, 176, 207), 360, 10),
+        (818, 815, 910, "紫", (143, 96, 112), 180, 40),
+    ]
+    for x, y, price_y, color, bgr, price, _ in data:
+        img[y + 35:y + 88, x - 72:x + 72] = bgr
+        lines += [(color + "卡", _box(x, price_y - 42), 0.99), (str(price), _box(x, price_y), 0.99)]
+    ocr = _ScriptedOcr(lines)
+    items = parse_shop_items(img, ocr)
+    assert [(i.category, i.name, i.rarity) for i in items] == [
+        ("礼宾卡", "蓝卡", "蓝"), ("礼宾卡", "金卡", "金"), ("礼宾卡", "紫卡", "紫"),
+    ]
+    cache = {
+        (it.row, it.col): ShopItemEvaluation((it.row, it.col), it.name, it.category, it.rarity,
+                                             it.price, row[-1], True, "测试")
+        for it, row in zip(items, data)
+    }
+    for expected in [(1, 6), (2, 4), (1, 0)]:
+        ctx = BotContext(_SequenceSource([(img, lines)], ocr), ocr=ocr,
+                         input_backend=DryRunInput(), dry_run=True, **_fast_time_kwargs())
+        act, result = _handle_shop(ctx, ctx.grab(), DEFAULT_LAYOUT, HilbertStats(), inspected_cache=cache)
+        assert act == "bought" and result == (expected, 2252)
+        lines.append(("已售罄", _box(DEFAULT_LAYOUT.shop_col_xs[expected[1]], DEFAULT_LAYOUT.shop_row_ys[expected[0]]), 0.99))
+
+
+def test_lobby_red_dots_ignore_wood_grain_and_wait_for_points_animation():
+    from svhp.activities.hilbert.runner import _settle_reward_page
+
+    img = _blank_frame()
+    img[262:312, 148:159] = (49, 90, 168)
+    img[373:377, 111:175] = (25, 35, 180)
+    cv2.circle(img, (180, 188), 8, (36, 69, 236), -1)
+    assert detect_lobby_reward_red_dots(img) == (False, False)
+    cv2.circle(img, (151, 397), 7, (36, 69, 236), -1)
+    assert detect_lobby_reward_red_dots(img) == (False, True)
+    title = ("积分兑换", _box(175, 66), 0.99)
+    ready = [title, ("29", _box(335, 526), 0.99), ("积分等级", _box(336, 606), 0.99)]
+    ocr = _ScriptedOcr()
+    src = _SequenceSource([(img, [title]), (img, [title]), (img, ready)], ocr)
+    ctx = BotContext(src, ocr=ocr, input_backend=DryRunInput(), dry_run=True, **_fast_time_kwargs())
+    frame = _settle_reward_page(ctx, ctx.grab(), "points_exchange", DEFAULT_LAYOUT)
+    assert frame is not None and ocr.entries == ready
+
+
 # ---------- 3. 状态机离线全流程演练（严禁发真输入） ----------
 
 
@@ -435,11 +488,25 @@ def test_runner_shop_buy_and_sidestep_and_card_recast():
     ]
     ctx = BotContext(_SequenceSource(steps, ocr), ocr=ocr, input_backend=backend, dry_run=True, **_fast_time_kwargs())
     summary = run_hilbert(ctx, HilbertConfig(start_mode="in_game", supply_buy=True), max_loops=10)
-    assert "选卡 1 次" in summary
+    assert "选卡 0 次 / 重塑 1 次" in summary
     assert "商店购入 1 件" in summary
     key_downs = [a.get("key") for a in backend.actions if a["kind"] == "key_down"]
-    assert "A" in key_downs
+    # 退出商店后改为 S 后退 + D 右移绕开左侧餐桌与 NPC
+    assert "S" in key_downs and "D" in key_downs
     assert "W" in key_downs
+
+
+def test_recast_title_lingers_after_confirm_without_pressing_f_or_counting_twice():
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    image = _blank_frame()
+    title = [("催化剂重塑", _box(171, 64), 0.99)]
+    steps = [(image, [*title, ("确认", _box(1717, 987), 0.99)]), (image, title), (image, title)]
+    ctx = BotContext(_SequenceSource(steps, ocr), ocr=ocr, input_backend=backend, dry_run=True,
+                     **_fast_time_kwargs())
+    result = run_hilbert(ctx, HilbertConfig(start_mode="in_game"), max_loops=len(steps))
+    assert "选卡 0 次 / 重塑 1 次" in result
+    assert [a["kind"] for a in backend.actions] == ["click", "click"]
 
 
 def test_runner_door_closed_loop_align_and_backout_and_unstuck():
@@ -537,15 +604,22 @@ def test_runner_door_closed_loop_align_and_backout_and_unstuck():
 
     backend_p = DryRunInput()
     ctx_p = BotContext(
-        _SequenceSource([(img_giant, hud_door), (img, [("补充精力", _box(960, 480), 0.99)])], ocr),
+        _SequenceSource(
+            [
+                (img, [*hud_door, ("战斗", _box(920, 240), 0.99)]),  # 先靠近门牌置位 approached_door_recently，防砖墙/灯光误触发
+                (img_giant, hud_door),
+                (img, [("补充精力", _box(960, 480), 0.99)]),
+            ],
+            ocr,
+        ),
         ocr=ocr,
         input_backend=backend_p,
         dry_run=True,
         **_fast_time_kwargs(),
     )
-    run_hilbert(ctx_p, HilbertConfig(start_mode="in_game", play_mode="full_run"), max_loops=4)
+    run_hilbert(ctx_p, HilbertConfig(start_mode="in_game", play_mode="full_run"), max_loops=5)
     kd_p = [a.get("key") for a in backend_p.actions if a["kind"] == "key_down"]
-    assert kd_p[:3] == ["S", "D", "W"]
+    assert kd_p[-3:] == ["S", "D", "W"]
 
     # 4b) 屏幕左边缘半入镜金门（图 2 场景：金门贴左缘 x=0.06..0.26）-> 自动向左转视角 (dx < 0) 把门转正！
     img_left_edge = np.full((1080, 1920, 3), (20, 20, 24), dtype=np.uint8)
@@ -556,13 +630,20 @@ def test_runner_door_closed_loop_align_and_backout_and_unstuck():
 
     backend_l = DryRunInput()
     ctx_l = BotContext(
-        _SequenceSource([(img_left_edge, hud_door), (img, [("补充精力", _box(960, 480), 0.99)])], ocr),
+        _SequenceSource(
+            [
+                (img, [*hud_door, ("战斗", _box(920, 240), 0.99)]),
+                (img_left_edge, hud_door),
+                (img, [("补充精力", _box(960, 480), 0.99)]),
+            ],
+            ocr,
+        ),
         ocr=ocr,
         input_backend=backend_l,
         dry_run=True,
         **_fast_time_kwargs(),
     )
-    run_hilbert(ctx_l, HilbertConfig(start_mode="in_game", play_mode="full_run"), max_loops=4)
+    run_hilbert(ctx_l, HilbertConfig(start_mode="in_game", play_mode="full_run"), max_loops=5)
     moves_l = [a.get("dx") for a in backend_l.actions if a["kind"] == "move_rel"]
     assert moves_l and all(dx < 0 for dx in moves_l)
 
@@ -628,14 +709,11 @@ def test_runner_post_combat_navigates_directly_without_unstuck():
     assert (1786, 986) not in clicks
     assert presses.count("ESC") == 1
 
-    # 2) 导航动作序列：大偏斜先右转视角 -> 中偏斜组合键 W+D 斜跑 -> 对正后纯 W 直行
+    # 2) 导航动作序列：大/中偏斜均先旋转视角把门牌文字居中（不斜跑卡门框）-> 居中后纯 W 直行
     nav_seq = [(a["kind"], a.get("key") or a.get("dx")) for a in backend.actions if a["kind"] in ("move_rel", "key_down", "key_up")]
     assert nav_seq[0][0] == "move_rel" and nav_seq[0][1] > 0
-    # 校验组合键 W+D 按下并逆序释放 D -> W
     kd_pairs = [(a["kind"], a["key"]) for a in backend.actions if a["kind"] in ("key_down", "key_up")]
-    assert ("key_down", "W") in kd_pairs and ("key_down", "D") in kd_pairs
-    w_idx = kd_pairs.index(("key_down", "W"))
-    assert kd_pairs[w_idx:w_idx + 4] == [("key_down", "W"), ("key_down", "D"), ("key_up", "D"), ("key_up", "W")]
+    assert kd_pairs[:2] == [("key_down", "W"), ("key_up", "W")]
 
 
 def test_runner_no_door_scans_then_repositions_before_ever_unstuck():
@@ -648,10 +726,10 @@ def test_runner_no_door_scans_then_repositions_before_ever_unstuck():
         ("2/12", _box(82, 165), 0.99),
         ("选择一扇门进入下一房间", _box(182, 304), 0.99),
     ]
-    # 8 帧持续看不到门：第 1 帧先微左看(dx<0)，第 2..7 帧右转环视，第 8 帧触发挥换位探索(S 后退)，全程零 ESC！
-    steps = [(img, hud_2) for _ in range(8)] + [(img, [("补充精力", _box(960, 480), 0.99)])]
+    # 10 帧持续看不到门：第 1 帧先微左看(dx<0)，第 2..9 帧右转环视，第 10 帧触发换位探索(S 后退)，全程零 ESC！
+    steps = [(img, hud_2) for _ in range(10)] + [(img, [("补充精力", _box(960, 480), 0.99)])]
     ctx = BotContext(_SequenceSource(steps, ocr), ocr=ocr, input_backend=backend, dry_run=True, **_fast_time_kwargs())
-    run_hilbert(ctx, HilbertConfig(start_mode="in_game", play_mode="full_run"), max_loops=12)
+    run_hilbert(ctx, HilbertConfig(start_mode="in_game", play_mode="full_run"), max_loops=14)
 
     presses = [a.get("key") for a in backend.actions if a["kind"] == "press"]
     moves = [a["dx"] for a in backend.actions if a["kind"] == "move_rel"]
@@ -763,15 +841,15 @@ def test_runner_door_low_sensitivity_strafe_and_semi_open_portal():
     backend1 = DryRunInput()
     steps_low = [
         (img, [*hud_door, ("战斗", _box(1100, 238), 0.99)]),  # 近距偏右 -> 直接 D 横移平移对正！
-        (img, [*hud_door, ("战斗", _box(845, 238), 0.99)]),   # 对正 0.44 -> 按 W 前进并置位 approached_door_recently
+        (img, [*hud_door, ("战斗", _box(902, 238), 0.99)]),   # 居中 0.47 -> 按 W 前进并置位 approached_door_recently
         (img, hud_door),                                       # 门牌升出屏幕顶 -> 临门接力直穿 W，绝不原地水平乱扫！
         (img, [("补充精力", _box(960, 480), 0.99)]),
     ]
     ctx1 = BotContext(_SequenceSource(steps_low, ocr), ocr=ocr, input_backend=backend1, dry_run=True, **_fast_time_kwargs())
     run_hilbert(ctx1, HilbertConfig(start_mode="in_game", play_mode="full_run"), max_loops=8)
     nav_actions = [(a["kind"], a.get("key") or a.get("dx")) for a in backend1.actions if a["kind"] in ("move_rel", "key_down")]
-    assert nav_actions == [("key_down", "D"), ("key_down", "W"), ("key_down", "W")]
-    assert not any(k == "move_rel" for k, _ in nav_actions)
+    assert nav_actions[0][0] == "move_rel" and nav_actions[0][1] > 0
+    assert nav_actions[1:] == [("key_down", "W"), ("key_down", "W")]
 
 
 def test_runner_pre_interact_overshoot_backtrack_and_obstacle_jump_bypass():
@@ -788,7 +866,7 @@ def test_runner_pre_interact_overshoot_backtrack_and_obstacle_jump_bypass():
     #    立刻按 S 回退找回（绝不继续按 W 撞红叉门！）-> 第 3 帧出现 [F] 开启事件 -> 立刻按 F！
     backend1 = DryRunInput()
     steps_overshoot = [
-        (img, [*hud_event, ("随机事件", _box(700, 295), 0.99)]),
+        (img, [*hud_event, ("随机事件", _box(930, 295), 0.99)]),
         (img, hud_event),  # 走过头：任务框仍显示「与目标交互后进行随机事件」，但 beacon 消失！
         (img, [*hud_event, ("开启事件", _box(1097, 563), 0.99)]),
         (img, [("补充精力", _box(960, 480), 0.99)]),
@@ -808,7 +886,7 @@ def test_runner_pre_interact_overshoot_backtrack_and_obstacle_jump_bypass():
     for x in range(1020, 1760, 60):
         cv2.rectangle(wall_img, (x, 260), (x + 24, 840), (155, 145, 135), -1)
     backend2 = DryRunInput()
-    stuck_event = [*hud_event, ("随机事件", _box(700, 295), 0.99)]
+    stuck_event = [*hud_event, ("随机事件", _box(930, 295), 0.99)]
     steps_blocked = [
         (wall_img, stuck_event),  # 第 1 步 W 逼近撞茶几
         (wall_img, stuck_event),  # 静止 -> 1 阶 W+SPACE 跳越 + 侧绕
@@ -938,11 +1016,11 @@ def test_runner_door_memory_recall_and_angled_close_door_fix():
         ("选择一扇门进入下一房间", _box(182, 304), 0.99),
     ]
 
-    # 1) 第 1 帧模拟图一：补给商店在左上方 (584, 119 -> x=0.304, y=0.110)，镜头斜对着右墙 -> 必先 S 微退 + 左转视角 (dx < 0)
+    # 1) 第 1 帧模拟图一：补给商店在左上方 (675, 119 -> x=0.352, y=0.110, 相对实测 target=0.472 为 dx=-0.120)，镜头斜对着右墙 -> 必先 S 微退 + 左转视角 (dx < 0)
     #    第 2 帧模拟图二：门牌丢失 -> DoorMemory 已记住门在左前方，直接 S 微退 + 左转一键回看，绝不向右转圈！
     backend1 = DryRunInput()
     steps = [
-        (img, [*hud_3, ("补给商店", _box(584, 119), 0.99)]),
+        (img, [*hud_3, ("补给商店", _box(675, 119), 0.99)]),
         (img, hud_3),
         (img, [("补充精力", _box(960, 480), 0.99)]),
     ]
@@ -1518,7 +1596,9 @@ def test_shop_slot_guard_card_confirm_retry_and_event_choice_fallback():
     clicks_evt = [(a["x"], a["y"]) for a in backend_evt.actions if a["kind"] == "click"]
     assert clicks_evt[:4] == [(1440, 500), (1440, 500), (1440, 500), (1440, 600)]
 
-    # 3) 选卡确认防吞击：连续 3 帧停留在「礼宾卡选择」-> 第 1 帧正常选卡确认，第 2~3 帧补点确认 + 按 F，不虚增 cards_picked
+    # 3) 连续三帧同一牌面可补选，但每次只确认一次，不向下一组牌补发 F。
+    assert DEFAULT_LAYOUT.card_click_y <= 380, "card_click_y 必须落在顶部图标安全区，避开 y>=450 的蓝色词条超链接"
+    assert DEFAULT_LAYOUT.recast_card_pos[1] <= 380
     card_frame = [("礼宾卡选择", _box(171, 64), 0.99), ("确认", _box(1717, 987), 0.99)]
     backend_card = DryRunInput()
     steps_card = [
@@ -1530,7 +1610,10 @@ def test_shop_slot_guard_card_confirm_retry_and_event_choice_fallback():
     ctx_card = BotContext(_SequenceSource(steps_card, ocr), ocr=ocr, input_backend=backend_card, dry_run=True, **_fast_time_kwargs())
     summary_card = run_hilbert(ctx_card, HilbertConfig(start_mode="in_game"), max_loops=8)
     presses_card = [a.get("key") for a in backend_card.actions if a["kind"] == "press"]
-    assert presses_card.count("F") == 2
+    clicks_card = [(a["x"], a["y"]) for a in backend_card.actions if a["kind"] == "click"]
+    assert "F" not in presses_card
+    assert clicks_card.count((1717, 987)) == 3
+    assert clicks_card.count((DEFAULT_LAYOUT.card_centers_x[0], DEFAULT_LAYOUT.card_click_y)) == 3
     assert "选卡 1 次" in summary_card
 
 
@@ -1677,3 +1760,1695 @@ def test_floor1_farm_settle_confirm_popup_clicks_confirm_and_full_run_clicks_can
     clicks_full = [(a["x"], a["y"]) for a in backend_full.actions if a["kind"] == "click"]
     assert (740, 845) in clicks_full
     assert (1180, 845) not in clicks_full
+
+
+def test_tier_select_resume_room():
+    """验证层级页存在未结算进度（「续订客房」/「终止并结算」）时可识别并优先点击「续订客房」恢复局内。"""
+    from svhp.activities.hilbert.runner import _handle_tier_select
+
+    img = _blank_frame()
+    entries = [
+        ("辉煌岁月层级", _box(1515, 116), 0.99),
+        ("终止并结算", _box(1420, 988), 0.99),
+        ("续订客房", _box(1680, 988), 0.99),
+    ]
+    ocr = _ScriptedOcr(entries)
+    assert detect_hilbert_page(img, ocr).page == "tier_select"
+
+    backend = DryRunInput()
+    src = _SequenceSource([(img, entries)], ocr)
+    ctx = BotContext(src, ocr=ocr, input_backend=backend, dry_run=True, **_fast_time_kwargs())
+    frame = ctx.grab()
+    res = _handle_tier_select(ctx, frame, HilbertConfig(difficulty=2), DEFAULT_LAYOUT, exiting_to_lobby=False)
+    assert res == "checkin"
+    clicks = [(a["x"], a["y"]) for a in backend.actions if a["kind"] == "click"]
+    assert clicks == [(1680, 988)]
+
+
+def test_hilbert_combat_hot_path_skips_full_page_ocr_and_interrupts_combo():
+    """验证旅馆战斗热路径不再每轮扫描大弹窗 ROI，且连招中途遇红光闪避立即打断。"""
+    from svhp.activities.hilbert.runner import _run_hilbert_combat
+    from svhp.tasks.stamina import ROI_DEFEND_PROMPT
+
+    img = _blank_frame()
+    roi_counts: dict[tuple[float, ...], int] = {}
+
+    def _poly(cx: int, cy: int) -> tuple[tuple[int, int], ...]:
+        x0, y0, x1, y1 = _box(cx, cy)
+        return ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+
+    class _HotPathOcr:
+        def __init__(self) -> None:
+            self.left_clicks = 0
+            self.dodged = False
+            self.combat_done = False
+
+        def read(self, _img, *, roi=None):
+            if roi is not None:
+                roi_counts[roi] = roi_counts.get(roi, 0) + 1
+            if roi == DEFAULT_LAYOUT.roi_combat_obj:
+                return [] if self.combat_done else [OcrBox("击败所有敌人：2/6", 0.99, _poly(150, 270))]
+            if roi == DEFAULT_LAYOUT.roi_combat_hints:
+                return [] if self.combat_done else [OcrBox("简化模式", 0.99, _poly(1860, 508))]
+            if roi == DEFAULT_LAYOUT.roi_top_left_title and self.combat_done:
+                return [OcrBox("礼宾卡选择", 0.99, _poly(171, 64))]
+            if roi == ROI_DEFEND_PROMPT and self.left_clicks >= 4 and not self.dodged:
+                return [OcrBox("闪避", 0.99, _poly(960, 680))]
+            return []
+
+    ocr = _HotPathOcr()
+
+    class _Inp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if button == "left" and not ocr.dodged:
+                ocr.left_clicks += 1
+
+        def press(self, key: str, *, hold_s: float = 0.05) -> None:
+            super().press(key, hold_s=hold_s)
+            if key.upper() == "SHIFT":
+                ocr.dodged = True
+                ocr.combat_done = True
+
+    class _StaticSrc:
+        kind = "test"
+
+        def grab(self) -> CapturedFrame:
+            return CapturedFrame(image=img, client_image=img, transform=CanvasTransform.identity(1920, 1080), source="test")
+
+        def close(self) -> None:
+            pass
+
+    now = [0.0]
+
+    def _sleep(dt: float) -> None:
+        now[0] += float(dt)
+
+    inp = _Inp()
+    ctx = BotContext(_StaticSrc(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=_sleep, clock_fn=lambda: now[0])
+    out = _run_hilbert_combat(ctx, HilbertConfig(auto_defend=True), DEFAULT_LAYOUT)
+
+    assert out == "card_select"
+    assert ocr.dodged is True
+    # 第 1 轮打完 3 下左键，第 2 轮仅打第 1 下左键（累计第 4 下）即被红光打断立刻按 Shift，绝不会打完第 5/6 下
+    assert ocr.left_clicks == 4
+    # 右侧「简化模式」标志入战缓存 1 次 + 离战兜底 1 次（绝不每轮重复扫描）
+    assert roi_counts.get(DEFAULT_LAYOUT.roi_combat_hints, 0) <= 2
+    # 大弹窗 ROI 仅入战首次 + 离战确认时扫描（共 2 次），跨多轮战斗期间 0 次扫描
+    assert roi_counts.get(DEFAULT_LAYOUT.roi_center_popup, 0) <= 2
+
+
+def test_in_game_mode_does_not_abort_on_transient_hud_frame_during_room_transition(monkeypatch):
+    """回归：局内穿门过场帧右下先出现探索键位（被 detect_page 误判 hud）时，in_run 状态下绝不得误中止。"""
+    import svhp.activities.hilbert.runner as runner_mod
+    from svhp.tasks.nav import PageResult
+
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+    monkeypatch.setattr(runner_mod, "detect_page", lambda *_a, **_kw: PageResult("hud", "mock-hud", ("跳跃",)))
+
+    # 帧1: 局内选卡（置 in_run=True）；帧2: 穿门过场 unknown（detect_page 返回 hud，不得中止）；帧3: 进入选卡后的下一正常状态/风险拦截结束
+    steps = [
+        (img, [("礼宾卡选择", _box(171, 64), 0.99), ("确认", _box(1717, 987), 0.99)]),
+        (img, []),
+        (img, [("补充精力", _box(960, 480), 0.99)]),
+    ]
+    backend = DryRunInput()
+    ctx = BotContext(_SequenceSource(steps, ocr), ocr=ocr, input_backend=backend, dry_run=False, **_fast_time_kwargs())
+    summary = run_hilbert(ctx, HilbertConfig(start_mode="in_game"), max_loops=6)
+    assert "当前处于大世界" not in summary
+    assert "补充精力" in summary
+
+
+def test_door_nav_gain_no_cross_door_explosion_and_fast_sprint_entry():
+    """回归：跨门求差不得导致灵敏度增益暴涨到 18000+，且闭环冲刺穿门在离场后秒松 W 返回 entered。"""
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    nav = DoorNavigator(px_per_norm=3200.0)
+    nav.prev_align_dx = 0.25
+    nav.prev_align_turn = 1000
+    nav.prev_align_kind = "战斗"
+    # 下一帧换成了另一扇门「随机事件」且 dx 几乎不变 -> 绝不能触发 *=1.25/1.75 增益爆炸
+    nav._update_turn_gain(0.249, door_kind="随机事件")
+    assert nav.px_per_norm == 3200.0
+
+    # 即便同门连续低响应，上限也严格锁在 14000（兼容高 DPI/低灵敏度与指针加速，同时杜绝无限暴涨）
+    for _ in range(10):
+        nav.prev_align_dx = 0.25
+        nav.prev_align_turn = 1000
+        nav.prev_align_kind = "战斗"
+        nav._update_turn_gain(0.249, door_kind="战斗")
+    assert nav.px_per_norm <= 14000.0
+
+    # 闭环冲刺：第 1 帧仍见门牌，第 2 帧穿门离场（选择一扇门消失）-> 立刻松开 W 返回 entered
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+    hud_door = [("进度", _box(77, 131), 0.99), ("3/12", _box(82, 165), 0.99), ("选择一扇门进入下一房间", _box(182, 304), 0.99)]
+    steps = [
+        (img, [*hud_door, ("战斗", _box(920, 300), 0.99)]),
+        (img, [("进度", _box(77, 131), 0.99), ("4/12", _box(82, 165), 0.99), ("与目标交互后开启战斗", _box(182, 304), 0.99)]),
+    ]
+    now = [0.0]
+
+    def _clock() -> float:
+        now[0] += 0.35
+        return now[0]
+
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource(steps, ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=False,
+        stop_check=lambda: False,
+        sleep_fn=lambda _dt: None,
+        clock_fn=_clock,
+    )
+    frame0 = ctx.grab()
+    res = nav.step(ctx, frame0, door_priority=("战斗",), layout=DEFAULT_LAYOUT)
+    assert res == "entered"
+    kd = [a["key"] for a in backend.actions if a["kind"] == "key_down"]
+    ku = [a["key"] for a in backend.actions if a["kind"] == "key_up"]
+    presses = [a["key"] for a in backend.actions if a["kind"] == "press"]
+    assert "W" in kd and "W" in ku
+    assert "SHIFT" in presses
+
+
+def test_checkout_room_recognized_even_when_beacon_overlaps_hud_text():
+    """回归：终局 12/12 房中「退房离店」浮标恰好遮挡左上「交互后结算本局」导致错字时，仍能通过副行/满进度精准判为 room_checkout。"""
+    img = _blank_frame()
+    ocr = _ScriptedOcr([
+        ("进度", _box(77, 133), 1.0),
+        ("12/12", _box(93, 167), 1.0),
+        ("交互后结景床店", _box(171, 299), 0.89),
+        ("(可选)消耗精力换取奖励", _box(202, 334), 0.99),
+    ])
+    assert detect_hilbert_page(img, ocr, fast_in_run=True).page == "room_checkout"
+
+
+def test_detect_hilbert_page_parallel_high_perf_preserves_priority():
+    """验证高性能并行两段式 detect_hilbert_page 保持与顺序版完全一致的优先级（含 refill_blocked 最高优先级）。"""
+    import queue
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from svhp.config import is_high_performance_mode, set_performance_mode
+    from svhp.vision import OcrEngine
+
+    prev = is_high_performance_mode()
+    set_performance_mode(True)
+    try:
+        def _make_ocr(entries):
+            ocr = OcrEngine(cache_enabled=False)
+
+            def _mock_infer_with_engine(_eng, _target, ox, oy, *, scale=1.0):
+                th, tw = _target.shape[:2]
+                rx0, ry0, rx1, ry1 = ox, oy, ox + tw, oy + th
+                out = []
+                for text, (x0, y0, x1, y1), conf in entries:
+                    cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+                    if rx0 <= cx <= rx1 and ry0 <= cy <= ry1:
+                        out.append(OcrBox(text=text, confidence=conf, box=((x0, y0), (x1, y0), (x1, y1), (x0, y1))))
+                return out
+
+            q: queue.Queue = queue.Queue()
+            q.put(SimpleNamespace())
+            q.put(SimpleNamespace())
+            ocr._pool_engines = q
+            ocr._pool_executor = ThreadPoolExecutor(max_workers=2)
+            ocr._engine = SimpleNamespace()
+            ocr._infer_with_engine = _mock_infer_with_engine  # type: ignore[method-assign]
+            return ocr
+
+        img = _blank_frame()
+        # 1. refill_blocked 即使与选卡标题同时出现也必须最高优先级拦截
+        o1 = _make_ocr([
+            ("补充精力", _box(960, 500), 0.99),
+            ("催化剂选择", _box(180, 60), 0.99),
+        ])
+        try:
+            assert detect_hilbert_page(img, o1).page == "refill_blocked"
+        finally:
+            o1._pool_executor.shutdown(wait=True)
+
+        # 2. card_select 命中
+        o2 = _make_ocr([("礼宾卡选择", _box(180, 60), 0.99)])
+        try:
+            st = detect_hilbert_page(img, o2)
+            assert st.page == "card_select"
+            assert st.hits == ("礼宾卡选择",)
+        finally:
+            o2._pool_executor.shutdown(wait=True)
+
+        # 3. room_door_select 命中
+        o3 = _make_ocr([
+            ("进度", _box(77, 131), 0.99),
+            ("3/12", _box(82, 165), 0.99),
+            ("选择一扇门进入下一房间", _box(182, 304), 0.99),
+        ])
+        try:
+            assert detect_hilbert_page(img, o3, fast_in_run=True).page == "room_door_select"
+        finally:
+            o3._pool_executor.shutdown(wait=True)
+
+        # 4. 终局 12/12 退房遮挡错字兜底
+        o4 = _make_ocr([
+            ("进度", _box(77, 133), 1.0),
+            ("12/12", _box(93, 167), 1.0),
+            ("交互后结景床店", _box(171, 299), 0.89),
+        ])
+        try:
+            assert detect_hilbert_page(img, o4, fast_in_run=True).page == "room_checkout"
+        finally:
+            o4._pool_executor.shutdown(wait=True)
+    finally:
+        set_performance_mode(prev)
+
+
+def test_elite_room_optional_stamina_line_not_misclassified_as_checkout():
+    """回归：精英房 5/12 同时显示「选择一扇门进入下一房间」和「(可选)消耗精力换取奖励」时，均衡与高性能模式都必须判为 room_door_select。"""
+    import queue
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from svhp.config import is_high_performance_mode, set_performance_mode
+    from svhp.vision import OcrEngine
+
+    entries = [
+        ("进度", _box(76, 132), 1.0),
+        ("5/12", _box(84, 167), 1.0),
+        ("选择一扇门进入下一房间", _box(192, 306), 1.0),
+        ("(可选)消耗精力换取奖励", _box(204, 334), 1.0),
+    ]
+    img = _blank_frame()
+    # 均衡模式
+    assert detect_hilbert_page(img, _ScriptedOcr(entries), fast_in_run=True).page == "room_door_select"
+    # 高性能并行模式
+    prev = is_high_performance_mode()
+    set_performance_mode(True)
+    try:
+        ocr = OcrEngine(cache_enabled=False)
+
+        def _mock_infer(_eng, _target, ox, oy, *, scale=1.0):
+            th, tw = _target.shape[:2]
+            rx0, ry0, rx1, ry1 = ox, oy, ox + tw, oy + th
+            return [
+                OcrBox(text=t, confidence=c, box=((x0, y0), (x1, y0), (x1, y1), (x0, y1)))
+                for t, (x0, y0, x1, y1), c in entries
+                if rx0 <= (x0 + x1) // 2 <= rx1 and ry0 <= (y0 + y1) // 2 <= ry1
+            ]
+
+        q: queue.Queue = queue.Queue()
+        q.put(SimpleNamespace())
+        q.put(SimpleNamespace())
+        ocr._pool_engines = q
+        ocr._pool_executor = ThreadPoolExecutor(max_workers=2)
+        ocr._engine = SimpleNamespace()
+        ocr._infer_with_engine = _mock_infer  # type: ignore[method-assign]
+        try:
+            assert detect_hilbert_page(img, ocr, fast_in_run=True).page == "room_door_select"
+        finally:
+            ocr._pool_executor.shutdown(wait=True)
+    finally:
+        set_performance_mode(prev)
+
+
+def test_door_nav_centers_door_text_before_sprinting():
+    """验证首次看到中等偏斜门牌（|dx|=0.11, y=0.30）时，必须先旋转视角把文字居中，而不是直接斜跑卡门框。"""
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    # target_x = 0.470 -> x=0.580*1920=1114 => dx = +0.11
+    ocr = _ScriptedOcr([("战斗", _box(1114, 324), 0.99)])
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource([(img, ocr.entries)], ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=True,
+        stop_check=lambda: False,
+        **_fast_time_kwargs(),
+    )
+    nav = DoorNavigator()
+    res = nav.step(ctx, ctx.grab(), door_priority=("战斗",), layout=DEFAULT_LAYOUT)
+    assert res == "continued"
+    assert any(a["kind"] == "move_rel" and a["dx"] > 0 for a in backend.actions)
+    assert not any(a["kind"] == "key_down" and a["key"] == "W" for a in backend.actions)
+
+
+def test_door_nav_sprint_opens_supply_shop_on_interact_prompt():
+    """验证向「补给商店」奔跑途中出现 [F] 购买 时，立刻松开 W 并按 F 打开商店返回 shop_opened。"""
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    hud_door = [("进度", _box(77, 131), 0.99), ("4/12", _box(82, 165), 0.99), ("选择一扇门进入下一房间", _box(182, 304), 0.99)]
+    steps = [
+        (img, [*hud_door, ("补给商店", _box(893, 300), 0.99)]),
+        (img, [*hud_door, ("补给商店", _box(893, 250), 0.99), ("购买", _box(1060, 560), 0.99)]),
+    ]
+    ocr = _ScriptedOcr()
+    now = [0.0]
+
+    def _clock() -> float:
+        now[0] += 0.30
+        return now[0]
+
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource(steps, ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=False,
+        stop_check=lambda: False,
+        sleep_fn=lambda _dt: None,
+        clock_fn=_clock,
+    )
+    nav = DoorNavigator()
+    res = nav.step(
+        ctx,
+        ctx.grab(),
+        door_priority=("补给商店", "战斗"),
+        layout=DEFAULT_LAYOUT,
+        watch_shop_interact=True,
+    )
+    assert res == "shop_opened"
+    assert any(a["kind"] == "key_up" and a["key"] == "W" for a in backend.actions)
+    assert any(a["kind"] == "press" and a["key"] == "F" for a in backend.actions)
+
+
+def test_card_rarity_gold_beats_purple_beats_blue_even_with_keywords():
+    """验证三类选卡（催化剂/礼宾卡/纪念品）均严格按 金色 > 紫色 > 蓝色 优先，不被低品质关键词反超。"""
+    from svhp.activities.hilbert.vision import detect_card_rarities
+
+    img = _blank_frame()
+    # BGR: 左卡蓝 (220, 120, 40)，中卡金 (40, 195, 240)，右卡紫 (195, 70, 155)
+    for cx, color in zip(DEFAULT_LAYOUT.card_centers_x, [(220, 120, 40), (40, 195, 240), (195, 70, 155)]):
+        img[215:275, cx - 120:cx + 120] = color
+
+    assert detect_card_rarities(img) == ("蓝", "金", "紫")
+
+    # 故意给蓝卡塞入多个高权重输出关键词，金色卡仍必须胜出
+    ocr_blue_kw = _ScriptedOcr([
+        ("伤害提升 暴击率 暴击伤害 攻击力 易伤 破盾", _box(DEFAULT_LAYOUT.card_centers_x[0], 540), 0.99),
+        ("普通效果", _box(DEFAULT_LAYOUT.card_centers_x[1], 540), 0.99),
+    ])
+    for kind in ("催化剂选择", "礼宾卡选择", "纪念品选择"):
+        assert choose_best_card_index(img, kind, strategy="smart_damage", ocr=ocr_blue_kw) == 1
+
+    # 将中卡改成灰色（未知），则右卡紫色必须击败左卡蓝色
+    img2 = img.copy()
+    cx_mid = DEFAULT_LAYOUT.card_centers_x[1]
+    img2[215:275, cx_mid - 120:cx_mid + 120] = (50, 50, 50)
+    assert detect_card_rarities(img2) == ("蓝", "未知", "紫")
+    for kind in ("催化剂选择", "礼宾卡选择", "纪念品选择"):
+        assert choose_best_card_index(img2, kind, strategy="smart_damage", ocr=ocr_blue_kw) == 2
+
+
+@pytest.mark.parametrize("strategy", ["smart", "smart_damage", "smart_survival"])
+def test_catalyst_fit_and_build_score_cannot_override_rarity(monkeypatch, strategy):
+    """构筑极度偏好左卡，左卡另有适配条时，仍须选高一档的右卡。"""
+    import svhp.activities.hilbert.profiles as profiles
+
+    def score(text, *args, **kwargs):
+        return (100 if "普攻" in text else -100), []
+
+    monkeypatch.setattr(profiles, "score_text_for_profile", score)
+    img = np.full((1080, 1920, 3), 90, dtype=np.uint8)
+    left, _, right = DEFAULT_LAYOUT.card_centers_x
+    img[690:760, left - 130:left + 130] = 245
+    ocr = _ScriptedOcr([
+        ("普攻伤害 暴击率 易伤", _box(left, 500), 0.99),
+        ("治疗", _box(right, 500), 0.99),
+    ])
+    blue, purple, gold = (149, 130, 90), (143, 96, 112), (93, 176, 207)
+    for weaker, stronger in ((blue, purple), (purple, gold)):
+        img[395:455, left - 130:left + 130] = weaker
+        img[395:455, right - 130:right + 130] = stronger
+        assert choose_best_card_index(
+            img, "催化剂选择", strategy=strategy, ocr=ocr, build_profile="cinderella",
+        ) == 2
+
+
+def test_two_consecutive_rewards_of_same_type_are_scored_separately():
+    """上一轮的确认动画后可紧接下一轮礼宾卡，不能补点旧卡位或漏记选择。"""
+    left, mid, right = DEFAULT_LAYOUT.card_centers_x
+    blue, purple, gold = (149, 130, 90), (143, 96, 112), (93, 176, 207)
+    steps = []
+    for colors, highlight in [((gold, gold, gold), left), ((blue, purple, blue), left),
+                              ((blue, blue, blue), mid), ((blue, blue, blue), right)]:
+        img = _blank_frame()
+        for cx, color in zip(DEFAULT_LAYOUT.card_centers_x, colors):
+            img[395:455, cx - 130:cx + 130] = color
+        steps.append((img, [
+            ("礼宾卡选择", _box(171, 64), 0.99), ("确认", _box(1717, 987), 0.99),
+            ("普攻伤害 暴击率 暴击伤害", _box(highlight, 520), 0.99),
+        ]))
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    ctx = BotContext(_SequenceSource(steps, ocr), ocr=ocr, input_backend=backend, dry_run=True, **_fast_time_kwargs())
+    records = []
+    run_hilbert(ctx, HilbertConfig(start_mode="in_game", card_strategy="smart_damage"),
+                max_loops=len(steps), telemetry_sink=records)
+    assert [(r["chosen_slot"], r["chosen_rarity"]) for r in records] == [(1, "金"), (2, "紫"), (2, "蓝"), (3, "蓝")]
+    assert [a["x"] for a in backend.actions if a["kind"] == "click" and a["y"] == DEFAULT_LAYOUT.card_click_y] == [
+        left, mid, mid, right,
+    ]
+
+
+def test_wait_for_card_offer_rejects_animation_room_and_changed_title():
+    """翻牌时等确认按钮，退场后只要原页面消失就不能再点击。"""
+    from svhp.activities.hilbert.runner import _wait_for_card_offer
+
+    img = _blank_frame()
+    for cx in DEFAULT_LAYOUT.card_centers_x:
+        img[395:455, cx - 135:cx + 135] = (149, 130, 90)
+    title = ("礼宾卡选择", _box(171, 64), 0.99)
+    confirm = ("确认", _box(1717, 987), 0.99)
+    for next_entries in ([title, confirm], [("纪念品选择", _box(171, 64), 0.99), confirm],
+                         [("选择一扇门进入下一房间", _box(182, 304), 0.99)], [title]):
+        ocr = _ScriptedOcr()
+        backend = DryRunInput()
+        src = _SequenceSource([(img, [title]), (img, [title]), (img, next_entries)], ocr)
+        ctx = BotContext(src, ocr=ocr, input_backend=backend, dry_run=True, **_fast_time_kwargs())
+        settled = _wait_for_card_offer(ctx, ctx.grab(), DEFAULT_LAYOUT, "礼宾卡选择")
+        assert (settled is not None) == (next_entries == [title, confirm])
+        assert backend.actions == []
+
+
+def test_combat_preset_config_and_cinderella_rotation():
+    """验证 HilbertConfig.combat_preset 持久化与灰姑娘 22s 淬火锁 6A+重击循环（不提前二段 Q、不乱长按 E）。"""
+    from svhp.activities.hilbert.runner import _run_hilbert_combat
+
+    cfg = HilbertConfig(combat_preset="cinderella")
+    restored = HilbertConfig.from_dict(cfg.to_dict())
+    assert restored.combat_preset == "cinderella"
+    assert HilbertConfig.from_dict({"combat_preset": "unknown"}).combat_preset == "general"
+
+    img = _blank_frame()
+    combat_hud = [("击败所有敌人: 0/3", _box(160, 280), 0.99), ("简化模式", _box(1800, 500), 0.99)]
+    end_hud = [("催化剂选择", _box(180, 60), 0.99)]
+    # 模拟足够多轮（约 18s < 22s 锁）验证：仅 1 次 Q、零长按 E、淬火期零 E、持续 6A + 重击
+    steps = [(img, combat_hud)] * 12 + [(img, end_hud)]
+    ocr = _ScriptedOcr()
+    now = [0.0]
+
+    def _sleep(dt: float) -> None:
+        now[0] += float(dt)
+
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource(steps, ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=False,
+        stop_check=lambda: False,
+        sleep_fn=_sleep,
+        clock_fn=lambda: now[0],
+    )
+    res = _run_hilbert_combat(
+        ctx,
+        HilbertConfig(combat_preset="cinderella", auto_defend=False, helper_skill_interval_s=0.0),
+        DEFAULT_LAYOUT,
+        max_combat_s=40.0,
+    )
+    assert res == "card_select"
+    q_presses = [a for a in backend.actions if a["kind"] == "press" and a["key"] == "Q"]
+    assert len(q_presses) == 1  # 22s 淬火锁内绝不提前二段 Q
+    heavy_downs = [a for a in backend.actions if a["kind"] == "mouse_down" and a["button"] == "left"]
+    heavy_ups = [a for a in backend.actions if a["kind"] == "mouse_up" and a["button"] == "left"]
+    assert len(heavy_downs) >= 3 and len(heavy_downs) == len(heavy_ups)
+    # 全程无长按 E 扫射，且开 Q 后按 >=6.0s 冷却最多轻点少量单发 E 倾泻满炽烬/火海流淌（绝不连按机枪 E）
+    assert not any(a["kind"] == "key_down" and a["key"] == "E" for a in backend.actions)
+    first_q_idx = next(i for i, a in enumerate(backend.actions) if a["kind"] == "press" and a["key"] == "Q")
+    e_after_q = [a for a in backend.actions[first_q_idx + 1:] if a["kind"] == "press" and a["key"] == "E"]
+    assert len(e_after_q) <= 3
+
+
+def test_door_nav_straight_through_near_door_and_backup_instead_of_spin():
+    """验证：(1) 近门小偏斜（y=0.18, dx=+0.06）纯 W 直穿不左右乱拐；(2) 临门接力 2/2 失败先后退 S 0.65s 拉视野，不原地转 360°。"""
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    hud_door = [("进度", _box(77, 131), 0.99), ("2/12", _box(82, 165), 0.99), ("选择一扇门进入下一房间", _box(182, 304), 0.99)]
+    # 1) 近门 y=0.18 (194, 左越肩 target=0.436), x=0.484 (930) -> dx=+0.048 <= 0.065 -> 纯 W 直穿，绝不按 A/D！
+    steps = [
+        (img, [*hud_door, ("战斗", _box(930, 194), 0.99)]),
+        (img, [("进度", _box(77, 131), 0.99), ("3/12", _box(82, 165), 0.99), ("与目标交互后开启战斗", _box(182, 304), 0.99)]),
+    ]
+    ocr = _ScriptedOcr()
+    now = [0.0]
+
+    def _clock() -> float:
+        now[0] += 0.30
+        return now[0]
+
+    backend1 = DryRunInput()
+    ctx1 = BotContext(_SequenceSource(steps, ocr), ocr=ocr, input_backend=backend1, dry_run=False, stop_check=lambda: False, sleep_fn=lambda _dt: None, clock_fn=_clock)
+    nav1 = DoorNavigator()
+    assert nav1.step(ctx1, ctx1.grab(), door_priority=("战斗",), layout=DEFAULT_LAYOUT) == "entered"
+    assert not any(a["kind"] == "key_down" and a["key"] in ("A", "D") for a in backend1.actions)
+
+    # 2) 临门接力 2/2 仍无门牌 -> 必须执行 S 后退拉视野，绝不触发 move_rel 转圈
+    backend2 = DryRunInput()
+    ctx2 = BotContext(_SequenceSource([(img, hud_door)], ocr), ocr=ocr, input_backend=backend2, dry_run=True, stop_check=lambda: False, **_fast_time_kwargs())
+    nav2 = DoorNavigator()
+    nav2.approached_door_recently = True
+    nav2.blind_approach_tries = 2
+    assert nav2.step(ctx2, ctx2.grab(), door_priority=("战斗",), layout=DEFAULT_LAYOUT) == "continued"
+    assert any(a["kind"] == "key_down" and a["key"] == "S" for a in backend2.actions)
+    assert not any(a["kind"] == "move_rel" for a in backend2.actions)
+
+
+def _draw_highlighted_interact_row(img, rx0: int, ry0: int, rx1: int, ry1: int) -> None:
+    """绘制与实机一致的 `[F]` 金框高亮行与左侧白色按键标。"""
+    import cv2
+
+    cv2.rectangle(img, (rx0 - 70, ry0 - 16), (rx1 + 110, ry1 + 16), (110, 175, 220), 4)
+    cv2.rectangle(img, (rx0 - 150, ry0 - 8), (rx0 - 105, ry1 + 8), (240, 240, 240), -1)
+
+
+def test_multi_option_interact_prompt_detects_selected_row():
+    """验证双行 `[F]` 交互列表能通过金框+白标区分选中行（兼容「恢复生命值」上行与「购买」下行）。"""
+    from svhp.activities.hilbert.vision import find_interact_prompt_options
+
+    row1_box = (1056, 512, 1168, 541)
+    row2_box = (1056, 587, 1107, 616)
+    ocr = _ScriptedOcr()
+    ocr.entries = [
+        ("恢复生命值", row1_box, 0.99),
+        ("购买", row2_box, 0.99),
+    ]
+
+    img1 = _blank_frame()
+    _draw_highlighted_interact_row(img1, 1056, 512, 1168, 541)
+    opts1 = find_interact_prompt_options(img1, ocr)
+    assert [(o.label, o.selected) for o in opts1] == [("恢复生命值", True), ("购买", False)]
+    assert find_interact_prompt(img1, ocr) == "恢复生命值"
+
+    img2 = _blank_frame()
+    _draw_highlighted_interact_row(img2, 1056, 587, 1107, 616)
+    opts2 = find_interact_prompt_options(img2, ocr)
+    assert [(o.label, o.selected) for o in opts2] == [("恢复生命值", False), ("购买", True)]
+    assert find_interact_prompt(img2, ocr) == "购买"
+
+
+def test_select_and_press_interact_scrolls_wheel_to_buy():
+    """验证「购买」在第二行未选中时，会先发 scroll_wheel(-1) 切换高亮再按 F。"""
+    from svhp.activities.hilbert.door_nav import select_and_press_interact
+
+    row1_box = (1056, 512, 1168, 541)
+    row2_box = (1056, 587, 1107, 616)
+    img_row1 = _blank_frame()
+    _draw_highlighted_interact_row(img_row1, 1056, 512, 1168, 541)
+    img_row2 = _blank_frame()
+    _draw_highlighted_interact_row(img_row2, 1056, 587, 1107, 616)
+
+    lines = [("恢复生命值", row1_box, 0.99), ("购买", row2_box, 0.99)]
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource([(img_row1, lines), (img_row2, lines)], ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=False,
+        stop_check=lambda: False,
+        **_fast_time_kwargs(),
+    )
+    ok = select_and_press_interact(ctx, "购买", DEFAULT_LAYOUT)
+    assert ok is True
+    scrolls = [a for a in backend.actions if a["kind"] == "scroll_wheel"]
+    presses = [a for a in backend.actions if a["kind"] == "press" and a["key"] == "F"]
+    assert scrolls == [{"kind": "scroll_wheel", "clicks": -1}]
+    assert len(presses) == 1
+    assert backend.actions.index(scrolls[0]) < backend.actions.index(presses[0])
+
+
+def test_door_nav_supply_shop_walks_without_shift_and_wheel_selects_row2_buy():
+    """验证走向「补给商店」时不按 Shift 冲刺，遇双行「恢复生命值 + 购买」时停步滚轮选中「购买」再按 F。"""
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    row1_box = (1056, 512, 1168, 541)
+    row2_box = (1056, 587, 1107, 616)
+    img_row1 = _blank_frame()
+    _draw_highlighted_interact_row(img_row1, 1056, 512, 1168, 541)
+    img_row2 = _blank_frame()
+    _draw_highlighted_interact_row(img_row2, 1056, 587, 1107, 616)
+
+    hud_door = [("进度", _box(77, 131), 0.99), ("4/12", _box(82, 165), 0.99), ("选择一扇门进入下一房间", _box(182, 304), 0.99)]
+    dual_lines = [*hud_door, ("补给商店", _box(900, 320), 0.99), ("恢复生命值", row1_box, 0.99), ("购买", row2_box, 0.99)]
+    steps = [
+        (img_row1, dual_lines),
+        (img_row2, dual_lines),
+    ]
+    ocr = _ScriptedOcr()
+    now = [0.0]
+
+    def _clock() -> float:
+        now[0] += 0.25
+        return now[0]
+
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource(steps, ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=False,
+        stop_check=lambda: False,
+        sleep_fn=lambda _dt: None,
+        clock_fn=_clock,
+    )
+    nav = DoorNavigator()
+    res = nav._sprint_toward_door(
+        ctx,
+        target_kind="补给商店",
+        init_y_norm=0.30,
+        init_dx_norm=0.0,
+        door_priority=("补给商店", "战斗"),
+        layout=DEFAULT_LAYOUT,
+        watch_shop_interact=True,
+        watch_heal_interact=True,
+    )
+    assert res == "shop_opened"
+    assert not any(a["kind"] == "press" and a["key"] == "SHIFT" for a in backend.actions)
+    assert any(a["kind"] == "scroll_wheel" and a["clicks"] == -1 for a in backend.actions)
+    assert any(a["kind"] == "press" and a["key"] == "F" for a in backend.actions)
+
+
+def test_build_profiles_cinderella_scoring_and_trap_veto():
+    """验证灰姑娘构筑评分：跳过纯治疗低收益「日出红」，推荐核心输出/前期经济，硬否决负收益陷阱。"""
+    from svhp.activities.hilbert.profiles import evaluate_shop_item, resolve_build_profile
+    from svhp.activities.hilbert.vision import ShopSlotItem
+
+    prof = resolve_build_profile("auto", combat_preset="cinderella")
+    assert prof.id == "cinderella"
+
+    unaffordable_gold = ShopSlotItem("礼宾卡", 1, 0, (122, 540), 720, False, name="狩猎的骑士", rarity="金", rarity_tier=3)
+    heal_cat = ShopSlotItem("催化剂", 0, 0, (122, 270), 180, False, name="日出红", rarity="未知", rarity_tier=0)
+    crit_card = ShopSlotItem("礼宾卡", 1, 1, (296, 540), 120, False, name="焚焰连击", rarity="蓝", rarity_tier=1)
+    econ_souvenir = ShopSlotItem("纪念品", 2, 0, (122, 815), 180, False, name="启动资金", rarity="蓝", rarity_tier=1)
+    trap_item = ShopSlotItem("纪念品", 2, 1, (296, 815), 100, False, name="贪婪契约", rarity="紫", rarity_tier=2)
+    all_items = [heal_cat, unaffordable_gold, crit_card, econ_souvenir, trap_item]
+
+    ev_heal = evaluate_shop_item(
+        prof,
+        heal_cat,
+        detail_title="日出红",
+        detail_desc="释放奇袭技时，主控角色每秒获得等效于最大生命值上限1.5%的治疗量。",
+        room_progress=(4, 12),
+        currency=530,
+        all_items=all_items,
+    )
+    assert ev_heal.buy is False
+
+    ev_crit = evaluate_shop_item(
+        prof,
+        crit_card,
+        detail_title="焚焰连击",
+        detail_desc="普攻伤害提高30%，暴击伤害提高40%，燃烧目标额外造成最终伤害。",
+        room_progress=(4, 12),
+        currency=530,
+        all_items=all_items,
+    )
+    assert ev_crit.buy is True and ev_crit.score > ev_heal.score
+
+    ev_econ_early = evaluate_shop_item(
+        prof,
+        econ_souvenir,
+        detail_title="启动资金",
+        detail_desc="每层战斗额外获得招待券。",
+        room_progress=(4, 12),
+        currency=530,
+        all_items=all_items,
+    )
+    assert ev_econ_early.buy is True
+
+    ev_trap = evaluate_shop_item(
+        prof,
+        trap_item,
+        detail_title="贪婪契约",
+        detail_desc="最终伤害提高10%，但降低招待券收益且商品价格提高50%。",
+        room_progress=(4, 12),
+        currency=530,
+        all_items=all_items,
+    )
+    assert ev_trap.buy is False and "避坑负收益" in ev_trap.reason
+
+
+def test_build_profiles_external_json_extensibility(tmp_path):
+    """验证外部 JSON 可零代码新增/继承角色构筑模板并被 config/resolve 识别。"""
+    import json
+
+    from svhp.activities.hilbert.profiles import (
+        list_build_profile_options,
+        load_build_profiles,
+        resolve_build_profile,
+    )
+
+    ext = tmp_path / "hilbert_profiles.json"
+    ext.write_text(
+        json.dumps(
+            {
+                "profiles": [
+                    {
+                        "id": "crimson_rose",
+                        "display_name": "红蔷薇 · 燃烧辅助直伤",
+                        "extends": "cinderella",
+                        "min_buy_score": 4.0,
+                        "favorite_items": [["蔷薇徽章", 6.5]],
+                        "avoid_keywords": [["某负面词条", -9.0]],
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    profiles = load_build_profiles([ext])
+    assert "crimson_rose" in profiles
+    prof = resolve_build_profile("crimson_rose", combat_preset="general", profiles=profiles)
+    assert prof.combat_preset == "cinderella"
+    assert dict(prof.favorite_items)["蔷薇徽章"] == 6.5
+    assert dict(prof.favorite_items)["烈焰盐"] == 5.5  # 继承自 cinderella
+    assert dict(prof.avoid_keywords)["某负面词条"] == -9.0
+    assert any(k == "crimson_rose" and "扩展" in lbl for k, lbl in list_build_profile_options(profiles))
+    cfg = HilbertConfig.from_dict({"build_profile": "crimson_rose"})
+    assert cfg.build_profile == "crimson_rose"
+
+
+def test_smart_shop_inspects_skips_low_synergy_and_buys_best_item():
+    """验证智能商店逐格检视右侧详情，跳过低收益「日出红」，只购高契合礼宾卡并保留剩余招待券退出。"""
+    from svhp.activities.hilbert.runner import HilbertStats, _handle_shop
+
+    img_list = _blank_frame()
+    list_lines = [
+        ("530", _box(1680, 60), 0.99),
+        ("日出红", _box(122, 344), 0.99),
+        ("180", _box(122, 384), 0.99),
+        ("焚焰强袭", _box(296, 622), 0.99),
+        ("120", _box(296, 664), 0.99),
+        ("购买", _box(1662, 990), 0.99),
+    ]
+    detail_heal = [*list_lines, ("日出红", _box(1464, 168), 0.99), ("释放奇袭技时每秒获得治疗量。", _box(1600, 384), 0.99)]
+    detail_dmg = [*list_lines, ("焚焰强袭", _box(1464, 168), 0.99), ("普攻伤害提高，暴击伤害提高，燃烧易伤。", _box(1600, 384), 0.99)]
+    list_after_buy = [
+        ("410", _box(1680, 60), 0.99),
+        ("日出红", _box(122, 344), 0.99),
+        ("180", _box(122, 384), 0.99),
+        ("已售罄", _box(296, 551), 0.99),
+        ("120", _box(296, 664), 0.99),
+    ]
+
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource([(img_list, list_lines), (img_list, detail_heal), (img_list, detail_dmg), (img_list, list_after_buy)], ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=False,
+        stop_check=lambda: False,
+        **_fast_time_kwargs(),
+    )
+    cfg = HilbertConfig(combat_preset="cinderella", build_profile="auto")
+    stats = HilbertStats()
+    cache = {}
+    act1, pending = _handle_shop(ctx, ctx.grab(), DEFAULT_LAYOUT, stats, cfg=cfg, room_progress=(4, 12), inspected_cache=cache)
+    # 先检视了 (0,0) 与 (1,1)，但只买了 (1,1)
+    assert act1 == "bought"
+    assert pending == ((1, 1), 530)
+    assert cache[(0, 0)].buy is False
+    assert cache[(1, 1)].buy is True
+
+    # 购买完成后仅剩低收益「日出红」，应保留 410 券直接按 Esc 退出！
+    act2, _ = _handle_shop(ctx, ctx.grab(), DEFAULT_LAYOUT, stats, cfg=cfg, room_progress=(4, 12), pending_purchase=pending, inspected_cache=cache)
+    assert act2 == "exited"
+    assert stats.shop_buys == 1
+    assert any(a["kind"] == "press" and a["key"] == "ESC" for a in backend.actions)
+
+
+def test_choose_best_card_index_uses_build_profile_within_same_tier():
+    """验证同品质下 build_profile='cinderella' 优先选普攻/暴击/燃烧，且仍严格保持 金>紫>蓝。"""
+    import cv2
+
+    from svhp.activities.hilbert.vision import choose_best_card_index
+
+    img = _blank_frame()
+    for cx in DEFAULT_LAYOUT.card_centers_x:
+        cv2.rectangle(img, (cx - 120, 220), (cx + 120, 440), (200, 120, 60), -1)  # 三张同为蓝色
+    ocr = _ScriptedOcr([
+        ("治疗量提升，受击时恢复生命。", (420, 500, 580, 600), 0.99),
+        ("普攻与重击最终伤害提高，暴击率提升。", (880, 500, 1040, 600), 0.99),
+        ("低频技能伤害小幅提升。", (1340, 500, 1500, 600), 0.99),
+    ])
+    idx = choose_best_card_index(img, "礼宾卡选择", strategy="smart", ocr=ocr, build_profile="cinderella")
+    assert idx == 1
+
+    # 第一张升为金色 -> 即使词条普通仍硬优先金卡！
+    cx0 = DEFAULT_LAYOUT.card_centers_x[0]
+    cv2.rectangle(img, (cx0 - 120, 220), (cx0 + 120, 440), (60, 200, 240), -1)
+    idx_gold = choose_best_card_index(img, "礼宾卡选择", strategy="smart", ocr=ocr, build_profile="cinderella")
+    assert idx_gold == 0
+
+
+def test_card_rarity_ignores_yellow_center_icon():
+    """验证卡片中央圆形黄色图标（如「焦化铜」雷电徽章）不会将蓝卡误判为金卡。"""
+    import cv2
+
+    from svhp.activities.hilbert.vision import detect_card_rarities
+
+    img = _blank_frame()
+    cx0 = DEFAULT_LAYOUT.card_centers_x[0]
+    # 蓝色标题渐变带（蓝卡真实底色）+ 中央亮黄图标圆盘
+    cv2.rectangle(img, (cx0 - 135, 395), (cx0 + 135, 455), (210, 140, 65), -1)
+    cv2.circle(img, (cx0, 340), 55, (45, 205, 235), -1)
+    # 第二张为真正金色卡片
+    cx1 = DEFAULT_LAYOUT.card_centers_x[1]
+    cv2.rectangle(img, (cx1 - 135, 210), (cx1 + 135, 265), (70, 205, 240), -1)
+    cv2.rectangle(img, (cx1 - 135, 395), (cx1 + 135, 455), (70, 205, 240), -1)
+    assert detect_card_rarities(img) == ("蓝", "金", "未知")
+
+
+def test_damage_formula_diminishing_returns_and_crit_cap():
+    """验证独立乘区公式：高 ATK% 稀释时优先未稀释最终伤害/易伤；暴击率满 100% 后额外暴击率收益为 0。"""
+    from svhp.activities.hilbert.profiles import DamageFormulaState, marginal_dps_gain
+
+    st_atk = DamageFormulaState(atk_pct=1.80, dmg_pct=0.40, crit_rate=1.00, crit_dmg=1.20)
+    g_atk = marginal_dps_gain(st_atk, "攻击力提高30%")
+    g_final = marginal_dps_gain(st_atk, "最终伤害提高20%")
+    g_vuln = marginal_dps_gain(st_atk, "易伤20%")
+    g_cr = marginal_dps_gain(st_atk, "暴击率提高25%")
+    g_cd = marginal_dps_gain(st_atk, "暴击伤害提高40%")
+    assert g_final > g_atk
+    assert g_vuln > g_atk
+    assert g_cr == 0.0
+    assert g_cd > g_cr
+
+
+def test_telemetry_records_card_and_shop_offers_and_choices():
+    """验证 telemetry_sink 完整记录三选一待选/选中项以及商店所有候选与购买结果。"""
+    from svhp.activities.hilbert.runner import HilbertStats, _handle_card_select
+
+    img = _blank_frame()
+    ocr = _ScriptedOcr([
+        ("治疗量提升。", (420, 500, 580, 600), 0.99),
+        ("最终伤害提高25%，暴击伤害提高30%。", (880, 500, 1040, 600), 0.99),
+        ("确认", _box(1715, 990), 0.99),
+    ])
+    backend = DryRunInput()
+    ctx = BotContext(_SequenceSource([(img, ocr.entries)], ocr), ocr=ocr, input_backend=backend, dry_run=True, stop_check=lambda: False, **_fast_time_kwargs())
+    from svhp.activities.hilbert.profiles import DamageFormulaState, resolve_build_profile
+
+    sink: list[dict] = []
+    stats = HilbertStats()
+    cfg = HilbertConfig(combat_preset="cinderella", build_profile="auto")
+    prof = resolve_build_profile(cfg.build_profile, combat_preset=cfg.combat_preset)
+    st = DamageFormulaState.from_profile(prof)
+    picked = _handle_card_select(
+        ctx,
+        ctx.grab(),
+        cfg,
+        DEFAULT_LAYOUT,
+        stats,
+        card_kind="礼宾卡选择",
+        build_profile=prof,
+        room_progress=(5, 12),
+        stat_state=st,
+        telemetry_sink=sink,
+    )
+    assert picked == 1
+    assert len(sink) == 1
+    rec = sink[0]
+    assert rec["kind"] == "card_select"
+    assert rec["chosen_slot"] == 2
+    assert len(rec["offered"]) == 3
+    assert rec["offered"][1]["dps_gain_pct"] > rec["offered"][0]["dps_gain_pct"]
+
+
+def test_detect_and_handle_combat_failed_retries_once_then_settles():
+    """验证战斗失败页识别（y=0.224），首次点「重新挑战」，二次失败点「终止并结算」。"""
+    img = _blank_frame()
+    failed_entries = [
+        ("战斗失败", _box(959, 242), 0.99),
+        ("终止并结算", _box(705, 988), 0.99),
+        ("重新挑战", _box(1214, 989), 0.99),
+    ]
+    ocr = _ScriptedOcr(failed_entries)
+    assert detect_hilbert_page(img, ocr).page == "combat_failed"
+
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource([(img, failed_entries), (img, failed_entries)], ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=False,
+        stop_check=lambda: False,
+        **_fast_time_kwargs(),
+    )
+    run_hilbert(ctx, HilbertConfig(start_mode="in_game", auto_claim_rewards=False), max_loops=2)
+    clicks = [(a["x"], a["y"]) for a in backend.actions if a["kind"] == "click"]
+    assert clicks == [(1214, 989), (705, 988)]
+
+
+def test_cinderella_combat_locks_once_and_steps_forward():
+    """验证灰姑娘战斗仅在开战锁定一次中键（不反复关锁），并周期性前压 W 贴近远程怪。"""
+    from svhp.activities.hilbert.runner import _run_hilbert_combat
+
+    img = _blank_frame()
+    combat_hud = [("击败所有敌人: 0/3", _box(160, 280), 0.99), ("简化模式", _box(1800, 500), 0.99)]
+    end_hud = [("催化剂选择", _box(180, 60), 0.99)]
+    steps = [(img, combat_hud)] * 10 + [(img, end_hud)]
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    now = [0.0]
+
+    def _sleep(dt: float) -> None:
+        now[0] += float(dt)
+
+    ctx = BotContext(
+        _SequenceSource(steps, ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=False,
+        stop_check=lambda: False,
+        sleep_fn=_sleep,
+        clock_fn=lambda: now[0],
+    )
+    res = _run_hilbert_combat(ctx, HilbertConfig(combat_preset="cinderella", auto_defend=False), DEFAULT_LAYOUT, max_combat_s=40.0)
+    assert res == "card_select"
+    middles = [a for a in backend.actions if a["kind"] == "click" and a["button"] == "middle"]
+    w_downs = [a for a in backend.actions if a["kind"] == "key_down" and a["key"] == "W"]
+    assert len(middles) == 1
+    assert len(w_downs) >= 2
+    # 每次 E 后跃齐射后紧跟 W + Shift 冲刺贴回近战距离
+    first_e_idx = next(i for i, a in enumerate(backend.actions) if a["kind"] == "press" and a["key"] == "E")
+    after_e = backend.actions[first_e_idx + 1 : first_e_idx + 4]
+    assert any(a["kind"] == "key_down" and a["key"] == "W" for a in after_e)
+    assert any(a["kind"] == "press" and a["key"] == "SHIFT" for a in after_e)
+
+
+def test_door_nav_supply_shop_no_blind_relay_steps_back_and_opens():
+    """验证「补给商店」标签升出顶边后禁止盲目 W 接力穿人，会微退 S 并检测打开 [F] 购买。"""
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    row2_box = (1056, 587, 1107, 616)
+    img_no_prompt = _blank_frame()
+    img_buy = _blank_frame()
+    _draw_highlighted_interact_row(img_buy, 1056, 587, 1107, 616)
+
+    hud_door = [("进度", _box(77, 131), 0.99), ("4/12", _box(82, 165), 0.99), ("选择一扇门进入下一房间", _box(182, 304), 0.99)]
+    steps = [
+        (img_no_prompt, hud_door),
+        (img_buy, [*hud_door, ("购买", row2_box, 0.99)]),
+    ]
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource(steps, ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=False,
+        stop_check=lambda: False,
+        **_fast_time_kwargs(),
+    )
+    nav = DoorNavigator()
+    nav.approached_door_recently = True
+    nav.last_target_kind = "补给商店"
+    res = nav.step(ctx, ctx.grab(), door_priority=("补给商店", "战斗"), layout=DEFAULT_LAYOUT, watch_shop_interact=True)
+    assert res == "shop_opened"
+    assert not any(a["kind"] == "key_down" and a["key"] == "W" for a in backend.actions)
+    assert any(a["kind"] == "key_down" and a["key"] == "S" for a in backend.actions)
+    assert any(a["kind"] == "press" and a["key"] == "F" for a in backend.actions)
+
+
+def test_detect_settle_confirm_page():
+    """验证终止并结算二次确认弹窗识别为 settle_confirm。"""
+    img = _blank_frame()
+    entries = [
+        ("当前进度可获得以上奖励，是否结算？", _box(960, 500), 0.99),
+        ("取消", _box(788, 763), 0.99),
+        ("确认", _box(1133, 764), 0.99),
+    ]
+    assert detect_hilbert_page(img, _ScriptedOcr(entries)).page == "settle_confirm"
+
+
+def test_find_blue_checkout_portal_1080p_and_4k():
+    """验证 12/12 远距淡蓝「退房离店」传送门矩形纯视觉检出（兼容 1080p/4K，无蓝门返回 None）。"""
+    from svhp.activities.hilbert.vision import find_blue_checkout_portal
+
+    img = _blank_frame()
+    assert find_blue_checkout_portal(img) is None
+    # BGR 淡蓝紫发光矩形 (230, 170, 140) -> H≈108, S≈100, V≈230
+    img[410:470, 980:1012] = (230, 170, 140)
+    pt = find_blue_checkout_portal(img)
+    assert pt is not None and 980 <= pt[0] <= 1012 and 410 <= pt[1] <= 470
+    # 4K 缩放验证
+    img4k = cv2.resize(img, (3840, 2160), interpolation=cv2.INTER_NEAREST)
+    pt4k = find_blue_checkout_portal(img4k)
+    assert pt4k is not None and 1960 <= pt4k[0] <= 2024 and 820 <= pt4k[1] <= 940
+
+
+def test_runner_watch_shop_only_inside_shop_interior(monkeypatch):
+    """验证 3/12 门外「补给商店」出口门不会开启 watch_shop_interact（正常直穿进房），4/12 房内才开启防穿人模式。"""
+    import svhp.activities.hilbert.runner as runner_mod
+
+    seen_watch: list[bool] = []
+
+    def _fake_step(self, ctx, frame, *, door_priority, layout, ignore_supply_shop=False, watch_shop_interact=False, watch_heal_interact=False):
+        seen_watch.append(bool(watch_shop_interact))
+        return "continued"
+
+    monkeypatch.setattr(runner_mod.DoorNavigator, "step", _fake_step)
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+    frame_3 = (img, [("进度", _box(77, 131), 0.99), ("3/12", _box(82, 165), 0.99), ("选择一扇门进入下一房间", _box(182, 304), 0.99), ("补给商店", _box(900, 300), 0.99)])
+    frame_4 = (img, [("进度", _box(77, 131), 0.99), ("4/12", _box(82, 165), 0.99), ("选择一扇门进入下一房间", _box(182, 304), 0.99), ("补给商店", _box(900, 300), 0.99)])
+    # 3/12 立即直穿，4/12 优先寻店。找店次数耗尽后仍须带着交互检测进入导航。
+    steps = [frame_3] + [frame_4] * (runner_mod._SHOP_NPC_MAX_ATTEMPTS + 1)
+    ctx = BotContext(
+        _SequenceSource(steps, ocr),
+        ocr=ocr,
+        input_backend=DryRunInput(),
+        dry_run=True,
+        stop_check=lambda: False,
+        **_fast_time_kwargs(),
+    )
+    run_hilbert(ctx, HilbertConfig(start_mode="in_game", supply_buy=True, auto_claim_rewards=False), max_loops=len(steps))
+    assert seen_watch == [False, True]
+
+
+def test_damage_formula_mechanic_god_cards_and_no_catalyst_false_lv():
+    """验证机制型神卡等效乘区与双词条解析，且催化剂「角色等级*2」缩放文本不会误判为等级提升。"""
+    from svhp.activities.hilbert.profiles import parse_stat_deltas_from_text
+
+    assert parse_stat_deltas_from_text("冰镇潘趣 所有伤害均被视为暴击。").get("crit_rate", 0.0) >= 1.0
+    d_lv = parse_stat_deltas_from_text("隐秘的成长 战斗开始时，参与伤害结算的[角色等级]系数均提升1级。")
+    assert d_lv.get("mult_pct") == pytest.approx(0.12)
+    assert parse_stat_deltas_from_text("双重奇袭 全队角色释放奇袭技时，均被视为释放2次。").get("final_dmg_pct") == pytest.approx(0.14)
+    assert parse_stat_deltas_from_text("火中锻剑 灰姑娘同时处于[临时淬火状态]和[淬火状态]时，每次攻击额外造成真实伤害。").get("final_dmg_pct") == pytest.approx(0.28)
+    d_knight = parse_stat_deltas_from_text("狩猎的骑士 每击败1个敌人，暴击率和暴击伤害永久提升10%。")
+    assert d_knight.get("crit_rate", 0.0) > 0.0 and d_knight.get("crit_dmg", 0.0) > 0.0
+    # 焦化铜的「角色等级*2」是伤害系数公式，不是等级+2！
+    d_copper = parse_stat_deltas_from_text("焦化铜 击晕敌人时造成（角色等级*2*[破韧增势]+250%攻击力）电激伤害。")
+    assert d_copper.get("mult_pct", 0.0) == 0.0
+
+
+def test_card_and_shop_rarity_16_9_multi_res():
+    """验证 detect_card_rarities 与 _detect_shop_tile_rarity 在 1080p / 2K / 4K 下结果完全一致。"""
+    from svhp.activities.hilbert.vision import _detect_shop_tile_rarity, detect_card_rarities
+
+    img = _blank_frame()
+    for cx, color in zip(DEFAULT_LAYOUT.card_centers_x, [(220, 120, 40), (40, 195, 240), (195, 70, 155)]):
+        img[215:275, cx - 120:cx + 120] = color
+    img[270 + 40:270 + 82, 122 - 60:122 + 60] = (40, 195, 240)  # 商店格 (122,270) 金色底部色光
+
+    for (w, h) in ((1920, 1080), (2560, 1440), (3840, 2160)):
+        scaled = img if (w, h) == (1920, 1080) else cv2.resize(img, (w, h), interpolation=cv2.INTER_NEAREST)
+        assert detect_card_rarities(scaled) == ("蓝", "金", "紫")
+        assert _detect_shop_tile_rarity(scaled, 122, 270) == (3, "金")
+
+
+def test_door_nav_rechecks_buy_after_stopping_on_heal():
+    """验证补给房内停步瞬间仅见「恢复生命值」，滞后 1 帧叠出「购买」时优先滚轮选中打开商店。"""
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    row1_box = (1056, 512, 1168, 541)
+    row2_box = (1056, 587, 1107, 616)
+    img_row1 = _blank_frame()
+    _draw_highlighted_interact_row(img_row1, 1056, 512, 1168, 541)
+    img_row2 = _blank_frame()
+    _draw_highlighted_interact_row(img_row2, 1056, 587, 1107, 616)
+
+    hud_door = [("进度", _box(77, 131), 0.99), ("4/12", _box(82, 165), 0.99), ("选择一扇门进入下一房间", _box(182, 304), 0.99)]
+    steps = [
+        (img_row1, [*hud_door, ("补给商店", _box(900, 320), 0.99), ("恢复生命值", row1_box, 0.99)]),
+        (img_row1, [*hud_door, ("补给商店", _box(900, 320), 0.99), ("恢复生命值", row1_box, 0.99), ("购买", row2_box, 0.99)]),
+        (img_row2, [*hud_door, ("补给商店", _box(900, 320), 0.99), ("恢复生命值", row1_box, 0.99), ("购买", row2_box, 0.99)]),
+    ]
+    ocr = _ScriptedOcr()
+    now = [0.0]
+
+    def _clock() -> float:
+        now[0] += 0.25
+        return now[0]
+
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource(steps, ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=False,
+        stop_check=lambda: False,
+        sleep_fn=lambda _dt: None,
+        clock_fn=_clock,
+    )
+    nav = DoorNavigator()
+    res = nav._sprint_toward_door(
+        ctx,
+        target_kind="补给商店",
+        init_y_norm=0.30,
+        init_dx_norm=0.0,
+        door_priority=("补给商店", "战斗"),
+        layout=DEFAULT_LAYOUT,
+        watch_shop_interact=True,
+        watch_heal_interact=True,
+    )
+    assert res == "shop_opened"
+    assert any(a["kind"] == "scroll_wheel" and a["clicks"] == -1 for a in backend.actions)
+    assert any(a["kind"] == "press" and a["key"] == "F" for a in backend.actions)
+
+
+def test_incentive_approach_watches_interact_and_presses_f():
+    """验证开启住宿激励后，走近宝箱期间一旦出现 [F] 住宿激励 立即停步按 F（绝不走过头）。"""
+    img = _blank_frame()
+    hud_door = [
+        ("进度", _box(77, 131), 0.99),
+        ("5/12", _box(82, 165), 0.99),
+        ("选择一扇门进入下一房间", _box(182, 304), 0.99),
+    ]
+    steps = [
+        (img, [*hud_door, ("住宿激励", _box(900, 320), 0.99)]),
+        (img, [*hud_door, ("住宿激励", _box(1060, 560), 0.99)]),
+    ]
+    ocr = _ScriptedOcr()
+    now = [0.0]
+
+    def _clock() -> float:
+        now[0] += 0.12
+        return now[0]
+
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource(steps, ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=False,
+        stop_check=lambda: False,
+        sleep_fn=lambda _dt: None,
+        clock_fn=_clock,
+    )
+    run_hilbert(
+        ctx,
+        HilbertConfig(start_mode="in_game", incentive_mode="double", auto_claim_rewards=False),
+        max_loops=1,
+    )
+    assert any(a["kind"] == "key_down" and a["key"] == "W" for a in backend.actions)
+    assert any(a["kind"] == "key_up" and a["key"] == "W" for a in backend.actions)
+    assert any(a["kind"] == "press" and a["key"] == "F" for a in backend.actions)
+
+
+def test_elite_chest_disappearing_cannot_trigger_next_door():
+    """看见可选奖励后，浮标短暂消失也不能直接冲进下一房。"""
+    hud = [("进度", _box(77, 131), 0.99), ("5/12", _box(82, 165), 0.99),
+           ("选择一扇门进入下一房间", _box(182, 304), 0.99), ("战斗", _box(922, 320), 0.99)]
+    img = _blank_frame()
+    frames = [(img, [*hud, ("消耗精力换取奖励", _box(190, 335), 0.99)])] + [(img, hud)] * 8
+    backend = DryRunInput()
+    ocr = _ScriptedOcr()
+    ctx = BotContext(_SequenceSource(frames, ocr), ocr=ocr, input_backend=backend, dry_run=True, **_fast_time_kwargs())
+    result = run_hilbert(ctx, HilbertConfig(start_mode="in_game", incentive_mode="double"), max_loops=len(frames))
+    assert "保留奖励" in result
+    assert not any(a.get("key") in ("W", "F") for a in backend.actions)
+
+
+def test_door_to_supply_room_stops_when_both_have_same_task():
+    """3 和 4 房任务相同，房号变化当帧应停止穿门接力。"""
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    lines = [("进度", _box(77, 131), 0.99), ("4/12", _box(82, 165), 0.99),
+             ("选择一扇门进入下一房间", _box(182, 304), 0.99)]
+    backend = DryRunInput()
+    ocr = _ScriptedOcr()
+    ctx = BotContext(_SequenceSource([(_blank_frame(), lines)], ocr), ocr=ocr,
+                     input_backend=backend, dry_run=True, **_fast_time_kwargs())
+    nav = DoorNavigator(room_progress=(3, 12), approached_door_recently=True, last_target_kind="补给商店")
+    assert nav.step(ctx, ctx.grab(), door_priority=("补给商店",), layout=DEFAULT_LAYOUT) == "entered"
+    assert nav.room_progress == (4, 12) and not backend.actions
+
+
+def test_checkout_searches_for_incentive_before_exiting_when_enabled():
+    """验证终局房开启住宿激励且未领取时，遇到 [F] 退房离店 会先向右微移寻找宝箱 3 次，再允许退房。"""
+    img = _blank_frame()
+    checkout_prompt = [
+        ("进度", _box(77, 131), 0.99),
+        ("12/12", _box(93, 167), 0.99),
+        ("交互后结算本局", _box(150, 306), 0.99),
+        ("退房离店", _box(1060, 560), 0.99),
+    ]
+    steps = [(img, checkout_prompt)] * 4
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource(steps, ocr),
+        ocr=ocr,
+        input_backend=backend,
+        dry_run=True,
+        stop_check=lambda: False,
+        **_fast_time_kwargs(),
+    )
+    run_hilbert(
+        ctx,
+        HilbertConfig(start_mode="in_game", incentive_mode="double", auto_claim_rewards=False),
+        max_loops=4,
+    )
+    d_downs = [a for a in backend.actions if a["kind"] == "key_down" and a["key"] == "D"]
+    f_presses = [a for a in backend.actions if a["kind"] == "press" and a["key"] == "F"]
+    assert len(d_downs) == 3
+    assert len(f_presses) == 1
+    assert backend.actions.index(d_downs[-1]) < backend.actions.index(f_presses[0])
+
+
+def test_door_target_x_norm_left_tps_parallax():
+    """验证实测左越肩 TPS 视差曲线：中远距 0.490，中距平滑左移，近距保守收敛至 0.472。"""
+    from svhp.activities.hilbert.door_nav import door_target_x_norm
+
+    assert door_target_x_norm(0.35) == pytest.approx(0.490)
+    assert door_target_x_norm(0.28) == pytest.approx(0.490)
+    assert door_target_x_norm(0.20) == pytest.approx(0.481)
+    assert door_target_x_norm(0.12) == pytest.approx(0.472)
+    assert door_target_x_norm(0.08) == pytest.approx(0.472)
+
+
+def test_checkout_reward_before_exit_with_two_markers():
+    """同时出现宝箱和出口时，先向右侧宝箱转向，再领双倍，最后才允许向门交互。"""
+    img = _blank_frame()
+    hud = [
+        ("进度", _box(77, 131), 0.99), ("12/12", _box(93, 167), 0.99),
+        ("交互后结算本局", _box(150, 306), 0.99),
+    ]
+    active = [*hud, ("(可选) 消耗精力换取奖励", _box(179, 333), 0.99)]
+    chest = ("住宿激励", _box(1250, 328), 0.99)
+    door = ("退房离店", _box(648, 298), 0.99)
+    entries = [
+        [*active, door, chest],
+        [*active, ("住宿激励", _box(1060, 560), 0.99)],
+        [
+            ("124/240", _box(1760, 60), 0.99),
+            ("放弃", _box(617, 760), 0.99),
+            ("单倍领取", _box(1005, 760), 0.99),
+            ("双倍领取", _box(1355, 758), 0.99),
+        ],
+        [*hud, ("退房离店", _box(1060, 560), 0.99)],
+    ]
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource([(img, lines) for lines in entries], ocr), ocr=ocr,
+        input_backend=backend, dry_run=True, **_fast_time_kwargs(),
+    )
+    run_hilbert(ctx, HilbertConfig(start_mode="in_game", incentive_mode="double"), max_loops=len(entries))
+    turns = [a["dx"] for a in backend.actions if a["kind"] == "move_rel"]
+    assert turns and min(turns) > 0
+    actions = [a for a in backend.actions if a["kind"] in ("press", "click")]
+    assert [a["kind"] for a in actions] == ["press", "click", "press"]
+    assert actions[0]["key"] == actions[2]["key"] == "F"
+    assert (actions[1]["x"], actions[1]["y"]) == (1355, 758)
+
+
+def test_checkout_cannot_skip_advertised_reward_after_three_misses():
+    img = _blank_frame()
+    prompt = [
+        ("进度", _box(77, 131), 0.99),
+        ("12/12", _box(93, 167), 0.99), ("交互后结算本局", _box(150, 306), 0.99),
+        ("退房离店", _box(1060, 560), 0.99),
+    ]
+    first = [*prompt, ("消耗精力换取奖励", _box(179, 333), 0.99)]
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource([(img, first), (img, prompt)], ocr), ocr=ocr,
+        input_backend=backend, dry_run=True, **_fast_time_kwargs(),
+    )
+    result = run_hilbert(ctx, HilbertConfig(start_mode="in_game", incentive_mode="double"), max_loops=9)
+    assert "保留奖励" in result
+    assert not any(a.get("key") == "F" for a in backend.actions)
+
+
+@pytest.mark.parametrize("target", ["购买", "住宿激励", "开启战斗"])
+def test_press_f_immediately_on_single_frame_prompt(target):
+    """运动中提示只出现一帧，松键与按 F 之间不得再次抓帧或休眠。"""
+    from svhp.activities.hilbert.door_nav import move_watching_interact
+
+    timings = _fast_time_kwargs()
+    stamps = []
+
+    class TimedInput(DryRunInput):
+        def key_up(self, key):
+            stamps.append(timings["clock_fn"]())
+            super().key_up(key)
+
+        def press(self, key, *, hold_s=0.05):
+            stamps.append(timings["clock_fn"]())
+            super().press(key, hold_s=hold_s)
+
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+    backend = TimedInput()
+    source = _SequenceSource([(img, [(target, _box(1060, 560), 0.99)]), (img, []), (img, [])], ocr)
+    ctx = BotContext(source, ocr=ocr, input_backend=backend, dry_run=False, stop_check=lambda: False, **timings)
+    hit = move_watching_interact(ctx, ("W",), 0.4, (target,), DEFAULT_LAYOUT, poll_s=0.035, press_on_hit=True)
+    assert hit == target and source.idx == 1
+    assert stamps == [0.035, 0.035]
+    assert [(a["kind"], a["key"]) for a in backend.actions] == [
+        ("key_down", "W"), ("key_up", "W"), ("press", "F"),
+    ]
+
+
+def test_short_interact_prompt_returns_immediately_on_detection():
+    """提示只出现一帧，命中时立即松键并返回，不等下一帧或后退。"""
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    steps = [(img, []), (img, [("退房离店", _box(1060, 560), 0.99)]), (img, [])]
+    ctx = BotContext(
+        _SequenceSource(steps, ocr), ocr=ocr, input_backend=backend, dry_run=False,
+        stop_check=lambda: False, **_fast_time_kwargs(),
+    )
+    result = DoorNavigator().approach_interaction(ctx, ctx.grab(), (908, 190), ("退房离店",), DEFAULT_LAYOUT)
+    assert result == "退房离店"
+    assert [(a["kind"], a["key"]) for a in backend.actions if a["kind"].startswith("key_")] == [
+        ("key_down", "W"), ("key_up", "W"),
+    ]
+    # 退房仍交由上层检查奖励是否已处理。
+    assert not any(a.get("key") == "F" for a in backend.actions)
+
+
+@pytest.mark.parametrize("progress,task,expected", [
+    ("10/12", "选择一扇门进入下一房间", "entered"),
+    ("9/12", "与目标交互后开启战斗", "entered"),
+    ("", "", "continued"),
+    ("9/12", "选择一扇门进入下一房间", "continued"),
+])
+def test_sprint_needs_evidence_of_entry(progress, task, expected):
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    steps = [(img, [(progress, _box(93, 167), 0.99), (task, _box(160, 306), 0.99)])]
+    ctx = BotContext(
+        _SequenceSource(steps, ocr), ocr=ocr, input_backend=backend, dry_run=False,
+        stop_check=lambda: False, **_fast_time_kwargs(),
+    )
+    nav = DoorNavigator(room_progress=(9, 12))
+    result = nav._sprint_toward_door(
+        ctx, target_kind="补给商店", init_y_norm=0.16, init_dx_norm=0.01,
+        door_priority=("补给商店",), layout=DEFAULT_LAYOUT,
+    )
+    assert result == expected
+    assert [a["kind"] for a in backend.actions if a.get("key") == "W"] == ["key_down", "key_up"]
+
+
+@pytest.mark.parametrize("stop_at", [0.20, None])
+def test_duplicate_wgc_frames_and_f8_release_w(stop_at):
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    img[:, ::40] = 245
+    frame = CapturedFrame(img, img, CanvasTransform.identity(1920, 1080), "wgc", timestamp=1.0)
+
+    class RepeatSource:
+        def grab(self):
+            return frame
+
+    time_args = _fast_time_kwargs()
+    backend = DryRunInput()
+    ctx = BotContext(
+        RepeatSource(), ocr=_ScriptedOcr(), input_backend=backend, dry_run=False,
+        stop_check=lambda: stop_at is not None and time_args["clock_fn"]() >= stop_at, **time_args,
+    )
+
+    def run():
+        return DoorNavigator()._sprint_toward_door(
+            ctx, target_kind="战斗", init_y_norm=0.36, init_dx_norm=0.0,
+            door_priority=("战斗",), layout=DEFAULT_LAYOUT,
+        )
+
+    if stop_at is not None:
+        with pytest.raises(StopRequested):
+            run()
+    else:
+        assert run() == "continued"
+        assert 0.35 <= time_args["clock_fn"]() < 0.4
+    assert [a["kind"] for a in backend.actions if a.get("key") == "W"] == ["key_down", "key_up"]
+
+
+def test_direct_combat_entry_needs_banner_after_empty_transition():
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    for banner, expected in [("战斗开始", "entered"), ("", "continued")]:
+        ocr = _ScriptedOcr()
+        backend = DryRunInput()
+        timer = _fast_time_kwargs()
+
+        class DelayedBanner:
+            def grab(self):
+                if backend.actions[-1] == {"kind": "key_up", "key": "W"}:
+                    assert timer["clock_fn"]() >= 0.12
+                    ocr.entries = [(banner, _box(960, 315), 0.99)]
+                return CapturedFrame(img, img, CanvasTransform.identity(1920, 1080), "image")
+
+        ctx = BotContext(
+            DelayedBanner(), ocr=ocr, input_backend=backend, dry_run=False, stop_check=lambda: False, **timer,
+        )
+        nav = DoorNavigator(room_progress=(8, 12), approached_door_recently=True)
+        assert nav._sprint_toward_door(
+            ctx, target_kind="战斗", init_y_norm=0.10, init_dx_norm=0.01,
+            door_priority=("战斗",), layout=DEFAULT_LAYOUT,
+        ) == expected
+        assert nav.room_progress == ((9, 12) if banner else (8, 12))
+
+
+def test_zoom_once_per_room_never_conflicts_with_interact_list():
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    frame = CapturedFrame(img, img, CanvasTransform.identity(1920, 1080), "wgc")
+    ocr = _ScriptedOcr([("恢复生命值", _box(1060, 560), 0.99)])
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource([(img, [])], ocr), ocr=ocr, input_backend=backend, dry_run=False,
+        stop_check=lambda: False, **_fast_time_kwargs(),
+    )
+    nav = DoorNavigator()
+    nav._prepare_camera(ctx, frame, DEFAULT_LAYOUT)
+    assert not backend.actions and not nav.camera_wide
+    ocr.entries = []
+    nav._prepare_camera(ctx, frame, DEFAULT_LAYOUT)
+    nav._prepare_camera(ctx, frame, DEFAULT_LAYOUT)
+    assert nav.camera_wide
+    assert [a["clicks"] for a in backend.actions if a["kind"] == "scroll_wheel"] == [-1] * 12
+    nav.reset_room()
+    assert not nav.camera_wide and nav.pitch_deg is None
+
+
+def test_near_target_disappearing_does_not_switch_to_another_label():
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    ctx = BotContext(
+        _SequenceSource([(img, [("随机事件", _box(1470, 348), 0.99)])], ocr),
+        ocr=ocr, input_backend=backend, dry_run=True, **_fast_time_kwargs(),
+    )
+    nav = DoorNavigator(approached_door_recently=True, last_target_kind="战斗", last_door_dx=0.01)
+    nav.step(ctx, ctx.grab(), door_priority=("随机事件", "战斗"), layout=DEFAULT_LAYOUT)
+    assert [a.get("key") for a in backend.actions] == ["W", "W"]
+    assert nav.last_target_kind == "战斗"
+
+
+@pytest.mark.parametrize("task", [
+    ("选择", "扇门进入下·房间"), ("选择·扇门进入下一房间",), ("选择一扇门",),
+])
+def test_split_door_task_consistent_in_exploration_and_sprint(task):
+    from svhp.activities.hilbert.door_nav import _read_door_status
+    from svhp.activities.hilbert.vision import is_still_door_select
+
+    img = _blank_frame()
+    entries = [("进度", _box(82, 131), 0.99), ("4/12", _box(82, 165), 0.99)]
+    entries.extend((part, _box(115 + i * 87, 305), 0.99) for i, part in enumerate(task))
+    ocr = _ScriptedOcr(entries)
+    assert detect_hilbert_page(img, ocr).page == "room_door_select"
+    assert is_still_door_select(img, ocr)
+    assert _read_door_status(img, ocr, DEFAULT_LAYOUT, watch_interact=False)[:3] == (True, False, (4, 12))
+
+
+@pytest.mark.parametrize("returns", [True, False])
+def test_one_missing_priority_frame_does_not_turn_to_neighbor_or_require_recovery(returns):
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    event = ("随机事件", _box(1307, 371), 0.99)
+    battle = ("战斗", _box(936, 390), 0.99)
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    steps = [(img, [event]), (img, [battle, event] if returns else [event])]
+    ctx = BotContext(_SequenceSource(steps, ocr), ocr=ocr, input_backend=backend, dry_run=True,
+                     **_fast_time_kwargs())
+    nav = DoorNavigator(prev_align_kind="战斗", last_target_kind="战斗", prev_align_turn=434, align_tries=5)
+    for i in range(2):
+        nav.step(ctx, ctx.grab(), door_priority=("战斗", "随机事件"), layout=DEFAULT_LAYOUT)
+        if i == 0:
+            assert backend.actions == []
+    assert nav.recovery_count == 0
+    assert nav.last_target_kind == ("战斗" if returns else "随机事件")
+    assert backend.actions[0]["kind"] == ("key_down" if returns else "move_rel")
+
+
+@pytest.mark.parametrize("progress,expected", [("1/12", "stuck"), ("2/12", "entered"), ("", "continued")])
+def test_near_door_loss_uses_same_room_and_elapsed_motion(progress, expected):
+    """门牌贴顶后只在原房、场景持续停滞时提前绕门扇，优先确认新房。"""
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    img[:, ::15] = 160
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    timer = _fast_time_kwargs()
+    hud = [("选择一扇门进入下一房间", _box(180, 304), 0.99)]
+    steps = [(img, hud), (img + 3, [*hud, (progress, _box(92, 166), 0.99)])]
+
+    class SlowFrames(_SequenceSource):
+        def grab(self):
+            timer["sleep_fn"](0.39)
+            return super().grab()
+
+    ctx = BotContext(SlowFrames(steps, ocr), ocr=ocr, input_backend=backend, dry_run=False,
+                     stop_check=lambda: False, **timer)
+    nav = DoorNavigator(room_progress=(1, 12), approached_door_recently=True)
+    assert nav._sprint_toward_door(
+        ctx, target_kind="战斗", init_y_norm=0.10, init_dx_norm=0.025,
+        door_priority=("战斗",), layout=DEFAULT_LAYOUT, max_duration_s=1.0,
+    ) == expected
+    assert [a["kind"] for a in backend.actions if a.get("key") == "W"] == ["key_down", "key_up"]
+    if expected == "stuck":
+        assert timer["clock_fn"]() < 1 and nav.last_door_dx == 0.025
+
+
+def test_blocked_near_door_keeps_last_direction_before_any_portal_fallback():
+    from svhp.activities.hilbert.door_nav import DoorNavigator, frame_scene_thumb
+
+    img = _blank_frame()
+    img[:, ::15] = 160
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    ctx = BotContext(_SequenceSource([(img, [("1/12", _box(92, 166), 0.99)])], ocr), ocr=ocr,
+                     input_backend=backend, dry_run=True, **_fast_time_kwargs())
+    nav = DoorNavigator(approached_door_recently=True, last_target_kind="战斗", last_door_dx=-0.063,
+                        room_progress=(1, 12), blind_approach_tries=1, prev_nav_thumb=frame_scene_thumb(img + 3))
+    nav.step(ctx, ctx.grab(), door_priority=("战斗",), layout=DEFAULT_LAYOUT)
+    assert [a["key"] for a in backend.actions if a["kind"] == "key_down"] == ["S", "A"]
+
+
+def test_near_door_backstep_remeasures_before_turning():
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    steps = [
+        (img, [("首领战斗", _box(601, 49), 0.99)]),
+        (img, [("首领战斗", _box(1020, 193), 0.99)]),
+    ]
+    ctx = BotContext(_SequenceSource(steps, ocr), ocr=ocr, input_backend=backend, dry_run=False,
+                     stop_check=lambda: False, **_fast_time_kwargs())
+    nav = DoorNavigator(camera_wide=True, pitch_deg=7)
+    nav.step(ctx, ctx.grab(), door_priority=("首领战斗",), layout=DEFAULT_LAYOUT)
+    assert [(a["kind"], a.get("key")) for a in backend.actions] == [("key_down", "S"), ("key_up", "S")]
+    nav.step(ctx, ctx.grab(), door_priority=("首领战斗",), layout=DEFAULT_LAYOUT)
+    assert nav.prev_align_turn > 0 and nav.px_per_norm == 4800
+    assert all(a["dx"] > 0 for a in backend.actions if a["kind"] == "move_rel")
+
+
+def test_supply_npc_precedes_visible_battle_exit_only_when_shopping():
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    entries = [("补给商店", _box(704, 222), 0.99), ("战斗", _box(1230, 289), 0.99)]
+    for watch, target in ((True, "补给商店"), (False, "战斗")):
+        ocr = _ScriptedOcr()
+        ctx = BotContext(_SequenceSource([(_blank_frame(), entries)], ocr), ocr=ocr,
+                         input_backend=DryRunInput(), dry_run=True, **_fast_time_kwargs())
+        nav = DoorNavigator()
+        nav.step(ctx, ctx.grab(), door_priority=("战斗", "补给商店"),
+                 layout=DEFAULT_LAYOUT, watch_shop_interact=watch)
+        assert nav.last_target_kind == target
+
+
+@pytest.mark.parametrize("label,x,confidence,expected", [
+    ("选择一扇门进入下一房间补给商店", 217, 0.99, True),
+    ("辉煌岁月层披雄商店", 156, 0.82, True),
+    ("补给商店", 1688, 0.99, True),
+    ("商店", 965, 0.99, False),
+    ("商店", 145, 0.50, False),
+    ("选择一扇门进入下一房间", 155, 0.99, False),
+])
+def test_merchant_under_hud_only_used_to_turn(label, x, confidence, expected):
+    from svhp.activities.hilbert.vision import find_supply_merchant
+
+    img = _blank_frame()
+    ocr = _ScriptedOcr([(label, _box(x, 252), confidence)])
+    merchant = find_supply_merchant(img, ocr)
+    assert (merchant is not None) == expected
+    if merchant:
+        assert merchant.center == (x, 252)
+        assert not find_interact_prompt(img, ocr)
+
+
+def test_close_merchant_on_right_strafes_and_buys_on_first_prompt():
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    steps = [
+        (img, [("补给商店", _box(960, 244), 0.99), ("战斗", _box(1440, 243), 0.99)]),
+        (img, [("购买", _box(1070, 551), 0.99)]),
+        (img, []),
+    ]
+    ctx = BotContext(_SequenceSource(steps, ocr), ocr=ocr, input_backend=backend, dry_run=False,
+                     stop_check=lambda: False, **_fast_time_kwargs())
+    result = DoorNavigator().step(ctx, ctx.grab(), door_priority=("战斗", "补给商店"), layout=DEFAULT_LAYOUT,
+                                  watch_shop_interact=True)
+    assert result == "shop_opened"
+    assert [(a["kind"], a.get("key")) for a in backend.actions] == [
+        ("key_down", "D"), ("key_up", "D"), ("press", "F"),
+    ]
+
+
+@pytest.mark.parametrize("state,keys", [
+    ("shop", []), ("transition", []), ("still_near", ["F"]), ("overshot", ["S", "S", "F"]),
+])
+def test_shop_approach_retries_only_after_confirmed_room_and_prompt(state, keys):
+    from svhp.activities.hilbert.runner import _after_shop_approach
+
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    hud = [("选择一扇门进入下一房间", _box(150, 304), 0.99)]
+    prompt = ("购买", _box(1080, 552), 0.99)
+    shop = [("商店", _box(135, 64), 0.99), ("购买", _box(1663, 988), 0.99)]
+    start = {"shop": shop, "transition": [], "still_near": [*hud, prompt], "overshot": hud}[state]
+    steps = [(img, start), (img, [*hud, prompt] if state == "overshot" else shop), (img, shop)]
+    ctx = BotContext(_SequenceSource(steps, ocr), ocr=ocr, input_backend=backend, dry_run=False,
+                     stop_check=lambda: False, **_fast_time_kwargs())
+    assert _after_shop_approach(ctx, DEFAULT_LAYOUT) is not None
+    assert [a.get("key") for a in backend.actions] == keys
+
+
+def test_after_shopping_unlock_npc_and_aim_at_exit():
+    from svhp.activities.hilbert.door_nav import DoorNavigator
+
+    img = _blank_frame()
+    ocr = _ScriptedOcr()
+    backend = DryRunInput()
+    entries = [("补给商店", _box(704, 222), 0.99), ("战斗", _box(1230, 289), 0.99)]
+    ctx = BotContext(
+        _SequenceSource([(img, entries)], ocr), ocr=ocr,
+        input_backend=backend, dry_run=True, **_fast_time_kwargs(),
+    )
+    nav = DoorNavigator(approached_door_recently=True, last_target_kind="补给商店", unstuck_used_in_room=1)
+    nav.step(
+        ctx, ctx.grab(), door_priority=("补给商店", "战斗"), layout=DEFAULT_LAYOUT, ignore_supply_shop=True,
+    )
+    assert nav.last_target_kind == "战斗" and nav.unstuck_used_in_room == 1
+    assert backend.actions and all(a["kind"] == "move_rel" and a["dx"] > 0 for a in backend.actions)

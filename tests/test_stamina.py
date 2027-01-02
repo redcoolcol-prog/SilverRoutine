@@ -86,6 +86,28 @@ def test_multiplier_popup_blocks_refill_prompt():
     assert status == "refill_blocked" and st is None and btn is None
 
 
+def test_find_map_teleport_button_supports_go_with_track():
+    from svhp.tasks.stamina import _find_map_teleport_button, _is_map_go_without_fast_travel
+
+    class _MapOcr:
+        def __init__(self, boxes):
+            self._boxes = boxes
+
+        def read(self, _img, *, roi=None):
+            return self._boxes if roi == ROI_MAP_TP else []
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    assert _find_map_teleport_button(img, _MapOcr([_box("快速移动", 1600, 980)])).label == "快速移动"
+    # 仅显示「前往 + 追踪」时不得当作「快速移动」误点
+    go_track = _MapOcr([_box("前往", 1491, 988), _box("追踪", 1753, 988)])
+    assert _find_map_teleport_button(img, go_track) is None
+    assert _is_map_go_without_fast_travel(img, go_track) is True
+    # 若同时存在「快速移动」或缺少「追踪」，则不判定为未解锁
+    both = _MapOcr([_box("快速移动", 1600, 980), _box("前往", 1491, 988), _box("追踪", 1753, 988)])
+    assert _is_map_go_without_fast_travel(img, both) is False
+    assert _is_map_go_without_fast_travel(img, _MapOcr([_box("前往", 1491, 988)])) is False
+
+
 def test_stamina_full_two_round_loop_90_to_0():
     """模拟 90 精力：第 1 轮打完寻光团选 x2(-60) 点「再来一次」，第 2 轮剩 30 选 x1(-30) 点「退出历练」。"""
 
@@ -1851,3 +1873,79 @@ def test_shifted_card_go_fallback_uses_live_title_offset_and_avoids_wrong_column
     assert t_hit is not None
     row2_go = _box("前往", 870, 666)  # 第 2 行「亡者的谕示」的前往按钮 (dy=+0.316)
     assert _match_go_for_title([row2_go], t_hit, spec_grid) is None
+
+
+def test_main_carry_combo_interrupted_immediately_on_bullet_time_flash():
+    """主C连招中途出现黄光「化解」时，必须立刻打断剩余普攻并触发右键化解，不得盲打完 5 刀。"""
+    from svhp.tasks.stamina import CombatConfig
+
+    class _MidFlashOcr:
+        def __init__(self) -> None:
+            self.left_clicks = 0
+            self.parried = False
+
+        def read(self, _img, *, roi=None):
+            if roi == ROI_COMBAT_OBJ:
+                return [_box("击败所有敌人：10/10" if self.parried else "击败所有敌人：3/10", 172, 269)]
+            if roi == ROI_COMBAT_HINTS:
+                return [_box("锁定", 1810, 550), _box("闪避", 1810, 635)]
+            if roi == ROI_DEFEND_PROMPT and self.left_clicks >= 1 and not self.parried:
+                return [_box("化解", 960, 680)]
+            return []
+
+    ocr = _MidFlashOcr()
+
+    class _Inp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if button == "left" and not ocr.parried:
+                ocr.left_clicks += 1
+            elif button == "right":
+                ocr.parried = True
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=ocr, input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    _run_combat_loop(ctx, combat_config=CombatConfig(mode="main_carry", auto_defend=True))
+
+    # 仅打完第 1 下左键即被黄光打断并立刻右键化解，绝非打完 5 下左键才化解
+    assert ocr.parried is True
+    assert ocr.left_clicks == 1
+    first_right_idx = next(i for i, a in enumerate(inp.actions) if a["kind"] == "click" and a["button"] == "right")
+    lefts_before_right = sum(
+        1 for a in inp.actions[:first_right_idx] if a["kind"] == "click" and a["button"] == "left"
+    )
+    assert lefts_before_right == 1
+
+
+def test_find_defend_prompt_fast_template_and_shift_ocr_fallback():
+    """验证 0.24ms 内置中值模板识别、淡出低对比残影拦截，以及 OCR 仅识别到 Shift 时的闪避兜底。"""
+    import cv2
+    from svhp.tasks.defend_templates import _DODGE_ICON, _DODGE_TEXT, _PARRY_ICON, _PARRY_TEXT, match_defend_prompt_fast
+
+    # 1) 空白/低对比度画面直接跳过 OCR（返回 None, False）
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    assert match_defend_prompt_fast(blank) == (None, False)
+
+    # 2) 合成高对比度黄光鼠标右键「化解」提示帧 -> 亚毫秒级直接命中 parry（零 OCR）
+    parry_img = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+    parry_img[688:722, 946:974] = cv2.cvtColor(_PARRY_ICON, cv2.COLOR_GRAY2BGR)
+    parry_img[724:744, 940:980] = cv2.cvtColor(_PARRY_TEXT, cv2.COLOR_GRAY2BGR)
+    assert match_defend_prompt_fast(parry_img) == ("parry", False)
+
+    # 3) 淡出低透明度残影（压缩到 30% 对比度，模拟已化解后的淡出帧）-> 拒绝重复触发！
+    faded = (parry_img.astype(np.float32) * 0.25 + 30.0).astype(np.uint8)
+    assert match_defend_prompt_fast(faded) == (None, False)
+
+    # 4) 合成高对比度红光 [Shift]「闪避」提示帧 -> 亚毫秒级直接命中 dodge（零 OCR）
+    dodge_img = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+    dodge_img[688:722, 916:1004] = cv2.cvtColor(_DODGE_ICON, cv2.COLOR_GRAY2BGR)
+    dodge_img[724:744, 940:980] = cv2.cvtColor(_DODGE_TEXT, cv2.COLOR_GRAY2BGR)
+    assert match_defend_prompt_fast(dodge_img) == ("dodge", False)
+
+    # 5) OCR 兜底：火焰遮挡「闪避」仅剩黑底「Shift」字样时仍精准返回 dodge
+    class _ShiftOnlyOcr:
+        def read(self, _img, *, roi=None):
+            return [_box("Shift", 958, 706)] if roi == ROI_DEFEND_PROMPT else []
+
+    assert find_defend_prompt(blank, _ShiftOnlyOcr()) == "dodge"

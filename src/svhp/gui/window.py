@@ -61,6 +61,8 @@ from svhp.config import (
     PIPELINES_PATH,
     REPO_ROOT,
     SCHEDULES_PATH,
+    is_high_performance_mode,
+    set_performance_mode,
 )
 from svhp.updater import (
     UpdateCheckResult,
@@ -140,6 +142,7 @@ from svhp.gui.widgets import (
     StepCard,
     TitleBar,
     WeeklyBarChart,
+    install_no_wheel_guard,
 )
 from svhp.input import Win32Input, is_stop_hotkey_pressed
 from svhp.launcher import detect_launcher_path, ensure_game_running, launcher_from_exe_path, resolve_launcher_path
@@ -324,6 +327,7 @@ class LauncherWindow(QMainWindow):
         enable_dpi_awareness()
         self._instance_guard = instance_guard
         self._suppress_startup_stamina_notify = bool(suppress_startup_stamina_notify)
+        install_no_wheel_guard()
         self._prefs_path = Path(prefs_path) if prefs_path is not None else LAUNCHER_PREFS_PATH
         self._progress_path = Path(progress_path) if progress_path is not None else DAILY_PROGRESS_PATH
         self._ledger_path = Path(ledger_path) if ledger_path is not None else DAILY_LEDGER_PATH
@@ -403,6 +407,9 @@ class LauncherWindow(QMainWindow):
         self._initial_log_overlay_mode = normalize_log_overlay_mode(prefs.log_overlay_mode)
         self._initial_capture_mode = normalize_capture_mode(prefs.capture_mode)
         self._wgc_crash_recovered = consume_wgc_crash_sentinel(self._prefs_path.parent)
+        self._initial_high_performance_mode = bool(prefs.high_performance_mode)
+        if not is_high_performance_mode() or self._initial_high_performance_mode:
+            set_performance_mode(self._initial_high_performance_mode)
         self._initial_update_mirror_url = normalize_mirror_template(prefs.update_mirror_url)
         self._log_overlay = FloatingLogOverlay(mode=self._initial_log_overlay_mode)
         self._pending_update: UpdateCheckResult | None = None
@@ -1351,6 +1358,16 @@ class LauncherWindow(QMainWindow):
         vl_vis.setContentsMargins(22, 16, 22, 16)
         vl_vis.setSpacing(8)
         vl_vis.addWidget(_label("容错自愈、系统托盘提醒与界面风格", "serif", 11.5, T.GOLD_HI, bold=True))
+        self.cb_high_performance = DiamondCheck(
+            "高性能识别模式（推荐高配电脑：多线程并行 OCR / 60fps 捕获 / 极速界面判定与操作）"
+        )
+        self.cb_high_performance.setToolTip(
+            "启用后将自动开启 4 路并发 RapidOCR 推理池、60fps WGC 捕获与极速点击/转向节奏；\n"
+            "可大幅缩短希尔伯特旅馆与全局页面识别延迟，推荐多核 CPU 高配电脑开启。"
+        )
+        self.cb_high_performance.setChecked(self._initial_high_performance_mode)
+        self.cb_high_performance.toggled.connect(self._on_high_performance_toggled)
+        vl_vis.addWidget(self.cb_high_performance)
         self.cb_retry_failed_step = DiamondCheck("单步偶发超时或异常时，自动安全回到大世界并重试 1 次（推荐）")
         self.cb_retry_failed_step.setToolTip("仅对偶发超时/吞点击等可恢复异常生效；遇到 F8 急停、登录/验证码或付费拦截绝不重试")
         self.cb_retry_failed_step.setChecked(self._initial_retry_failed_step)
@@ -1934,6 +1951,16 @@ class LauncherWindow(QMainWindow):
         queue, _pname, _wday, _src = self.resolve_weekly_status(now=now)
         return queue or self.selected_stamina_queue()
 
+    def _on_high_performance_toggled(self, enabled: bool) -> None:
+        high = bool(enabled)
+        set_performance_mode(high)
+        self._on_prefs_changed()
+        self._append_log(
+            "已切换为「高性能识别模式」（多线程并行 OCR / 60fps 捕获 / 极速界面判定与操作）。"
+            if high
+            else "已切换为「均衡识别模式」（低占用后台线程）。"
+        )
+
     def _on_liquid_glass_toggled(self, enabled: bool) -> None:
         glass = bool(enabled)
         T.set_liquid_glass(glass)
@@ -2042,6 +2069,11 @@ class LauncherWindow(QMainWindow):
             stamina_warn_threshold=self.selected_stamina_warn_threshold(),
             log_overlay_mode=self.selected_log_overlay_mode(),
             capture_mode=self.selected_capture_mode(),
+            high_performance_mode=(
+                self.cb_high_performance.isChecked()
+                if hasattr(self, "cb_high_performance")
+                else self._initial_high_performance_mode
+            ),
         )
 
     def selected_capture_mode(self) -> str:
@@ -4700,6 +4732,7 @@ def launch_gui(
         if QApplication.instance() is None:
             QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
         app = QApplication.instance() or QApplication(sys.argv[:1])
+        install_no_wheel_guard(app)
         app_icon = load_app_icon()
         if not app_icon.isNull():
             app.setWindowIcon(app_icon)

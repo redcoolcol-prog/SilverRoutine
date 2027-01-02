@@ -178,3 +178,20 @@ def test_battle_pass_live_switches_to_chronicle_and_returns_to_claim_levelup():
     # 未知页面必须抛 RuntimeError
     with pytest.raises(RuntimeError):
         get_task("battle_pass").fn(BotContext(ImageFileSource(_blank()), ocr=FakePassOcr(has_track=False)))
+
+
+def test_pass_page_accepts_ocr_variant_track_names():
+    class VariantPassOcr:
+        def read(self, image: np.ndarray, *, roi=None) -> list[OcrBox]:
+            if roi == ROI_WEEKLY_CAP:
+                return [OcrBox("本周经验上限:10400/12000", 0.99, ((1050, 250), (1260, 250), (1260, 280), (1050, 280)))]
+            if roi == ROI_TRACKS:
+                return [
+                    OcrBox("莫相的行迹", 0.95, ((64, 510), (180, 510), (180, 538), (64, 538))),
+                    OcrBox("真理的通途", 0.98, ((64, 768), (180, 768), (180, 794), (64, 794))),
+                ]
+            return []
+
+    res = inspect_pass_page(_blank(), VariantPassOcr())
+    assert res.status == "none"
+    assert res.weekly_exp == "10400/12000"

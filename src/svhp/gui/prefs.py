@@ -170,6 +170,7 @@ class LauncherPrefs:
     stamina_warn_threshold: int = DEFAULT_STAMINA_WARN_THRESHOLD
     log_overlay_mode: str = DEFAULT_LOG_OVERLAY_MODE
     capture_mode: str = DEFAULT_CAPTURE_MODE
+    high_performance_mode: bool = False
 
 
 def load_launcher_prefs(valid_ids: Sequence[str], path: Path = LAUNCHER_PREFS_PATH) -> LauncherPrefs:
@@ -216,6 +217,7 @@ def load_launcher_prefs(valid_ids: Sequence[str], path: Path = LAUNCHER_PREFS_PA
         stamina_warn_threshold = normalize_stamina_warn_threshold(raw.get("stamina_warn_threshold"))
         log_overlay_mode = normalize_log_overlay_mode(raw.get("log_overlay_mode"))
         capture_mode = normalize_capture_mode(raw.get("capture_mode"))
+        high_performance_mode = bool(raw.get("high_performance_mode", False))
         return LauncherPrefs(
             selected_steps=steps,
             launcher_path=launcher_path,
@@ -242,6 +244,7 @@ def load_launcher_prefs(valid_ids: Sequence[str], path: Path = LAUNCHER_PREFS_PA
             stamina_warn_threshold=stamina_warn_threshold,
             log_overlay_mode=log_overlay_mode,
             capture_mode=capture_mode,
+            high_performance_mode=high_performance_mode,
         )
     except Exception:
         return default
@@ -286,6 +289,7 @@ def save_launcher_prefs(prefs: LauncherPrefs, path: Path = LAUNCHER_PREFS_PATH) 
             "stamina_warn_threshold": normalize_stamina_warn_threshold(prefs.stamina_warn_threshold),
             "log_overlay_mode": normalize_log_overlay_mode(prefs.log_overlay_mode),
             "capture_mode": normalize_capture_mode(prefs.capture_mode),
+            "high_performance_mode": bool(prefs.high_performance_mode),
         }
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception as exc:

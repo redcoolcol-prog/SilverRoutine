@@ -9,9 +9,10 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import cv2
@@ -25,9 +26,12 @@ from svhp.activities.redvine.rules import (
     TableState,
     classify_shop_offer_kind,
     parse_rank,
+    rank_label,
 )
 from svhp.coords import NormBox, crop_roi
 from svhp.vision import MatchResult, OcrBox, OcrEngine, find_text
+
+logger = logging.getLogger("svhp.redvine.vision")
 
 # ---------- 1920×1080 归一化 ROI 集中配置表（已按实机 1920×1080 客户区截图校准） ----------
 REDVINE_ROIS: dict[str, NormBox] = {
@@ -923,6 +927,216 @@ def _unselected_baseline_top(rects: Sequence[tuple[int, int, int, int]]) -> floa
     return float(top_ys[-1])
 
 
+def _unselected_baseline_bottom(rects: Sequence[tuple[int, int, int, int]]) -> float:
+    """估算未选中牌的底边基线 y1（与顶边基线对称，用于识别顶边被高亮污染拉长的假弹起）。"""
+    bot_ys = sorted(r[3] for r in rects)
+    if len(bot_ys) >= 7:
+        return float(bot_ys[-2])
+    return float(bot_ys[-1])
+
+
+def _normalize_card_rect_and_selection(
+    rect: tuple[int, int, int, int],
+    baseline_top: float,
+    baseline_bottom: float,
+    median_h: float,
+    shift_thresh: float,
+    *,
+    crop_h: int | None = None,
+) -> tuple[tuple[int, int, int, int], bool]:
+    """区分真实弹起（顶边与底边同步上移、牌高稳定）与上方亮边污染导致的假弹起（顶边拉高、底边不动、牌高异常拉长）。
+
+    注意：当未选中基线底边已紧贴 ROI 下缘（如火漆选牌区 `wax_hand_area` 下缘截断了未选中牌底部）时，
+    真实弹起的牌因完整露出底部会显得比被截断的未选中牌更高，此时禁止触发假弹起过滤，避免误杀真选中的牌。
+    """
+    lx0, ly0, lx1, ly1 = rect
+    top_up = baseline_top - float(ly0)
+    bot_up = baseline_bottom - float(ly1)
+    h_extra = float(ly1 - ly0) - median_h
+    card_w = max(1.0, float(lx1 - lx0))
+    clip_margin = max(6.0, median_h * 0.035)
+    bottom_clipped = crop_h is not None and baseline_bottom >= float(crop_h - clip_margin)
+    # 任意 16:9 分辨率（720p/1080p/2K/4K）下，只要未选中牌保持完整牌高比例（非火漆区被截断的矮牌），
+    # 即使底边紧贴 hand_area 下缘，只要底边几乎未动 (bot_up <= 2.5% 牌高) 且顶边被亮边拉高，仍判为假弹起
+    is_full_height_card = (
+        crop_h is None
+        or median_h >= float(crop_h) * 0.62
+        or (median_h / card_w) >= 1.48
+    )
+    strict_full_height_fake = (
+        bottom_clipped
+        and is_full_height_card
+        and top_up >= shift_thresh
+        and bot_up <= max(4.0, median_h * 0.025)
+        and h_extra >= shift_thresh * 0.65
+    )
+    if (
+        (not bottom_clipped or strict_full_height_fake)
+        and top_up >= shift_thresh
+        and bot_up < shift_thresh * 0.45
+        and h_extra >= shift_thresh * 0.65
+    ):
+        adj_ly0 = max(ly0, min(int(round(baseline_top)), int(round(ly1 - median_h))))
+        if ly1 - adj_ly0 >= int(round(median_h * 0.72)):
+            return (lx0, adj_ly0, lx1, ly1), False
+    # 亚阈值顶边污染（如槽位 4/5 上方亮边将顶边拉高 6~27px 但底边不动）：
+    # 若不截回未选中基线，左上角点数裁片会下移不足而拦腰切掉 9/8 下半截，极易被误识为 0/O->Q
+    if (
+        not bottom_clipped
+        and 6.0 <= top_up < shift_thresh
+        and bot_up < max(6.0, top_up * 0.45)
+        and h_extra >= max(6.0, top_up * 0.65)
+    ):
+        adj_ly0 = max(ly0, min(int(round(baseline_top)), int(round(ly1 - median_h))))
+        if ly1 - adj_ly0 >= int(round(median_h * 0.72)):
+            return (lx0, adj_ly0, lx1, ly1), False
+    return rect, top_up >= shift_thresh
+
+
+def _suppress_partial_glow_selections(
+    norm_rects: list[tuple[int, int, int, int]],
+    selected_flags: list[bool],
+    baseline_top: float,
+    baseline_bottom: float,
+    unselected_h: float,
+) -> None:
+    """同帧相对弹起高度校验：存在真实高弹起牌（中心上移 >=40px）时，抑制半截亮边/悬停导致的浅上移误检。"""
+    base_cy = (baseline_top + baseline_bottom) * 0.5
+    sel_cy_ups = [
+        base_cy - (r[1] + r[3]) * 0.5
+        for r, sel in zip(norm_rects, selected_flags)
+        if sel
+    ]
+    if not sel_cy_ups:
+        return
+    max_cy_up = max(sel_cy_ups)
+    if max_cy_up < max(24.0, unselected_h * 0.23):
+        return
+    max_fake_bot_up = max(10.0, unselected_h * 0.095)
+    for i, (r, sel) in enumerate(zip(norm_rects, selected_flags)):
+        if not sel:
+            continue
+        lx0, ly0, lx1, ly1 = r
+        cy_up = base_cy - (ly0 + ly1) * 0.5
+        bot_up = baseline_bottom - float(ly1)
+        if cy_up <= max_cy_up * 0.58 and bot_up < max_fake_bot_up:
+            adj_ly0 = max(ly0, min(int(round(baseline_top)), int(round(ly1 - unselected_h))))
+            if ly1 - adj_ly0 >= int(round(unselected_h * 0.72)):
+                norm_rects[i] = (lx0, adj_ly0, lx1, ly1)
+            selected_flags[i] = False
+
+
+def _longest_non_increasing_indices(ranks: Sequence[int]) -> set[int]:
+    """返回序列的最长非递增子序列（LNIS）下标集合，用于定位降序手牌中的少量 OCR 离群点。"""
+    n = len(ranks)
+    if n == 0:
+        return set()
+    dp = [1] * n
+    prev = [-1] * n
+    best_i = 0
+    for i in range(n):
+        for j in range(i):
+            if ranks[j] >= ranks[i] and dp[j] + 1 > dp[i]:
+                dp[i] = dp[j] + 1
+                prev[i] = j
+        if dp[i] > dp[best_i]:
+            best_i = i
+    keep: set[int] = set()
+    cur = best_i
+    while cur != -1:
+        keep.add(cur)
+        cur = prev[cur]
+    return keep
+
+
+def _crop_top_left_corner_shifted(card_bgr: np.ndarray) -> np.ndarray:
+    """下移补偿的左上角点数裁片，防止顶边残留亮边导致 9/8/10 下半截被截断。"""
+    h, w = card_bgr.shape[:2]
+    eff_h = min(h, 230)
+    full_w = max(w, int(round(eff_h * 0.64)))
+    x0 = max(0, int(round(w * 0.01)))
+    x1 = min(w, max(2, int(round(full_w * 0.40))))
+    y0 = max(0, int(round(eff_h * 0.04)))
+    y1 = min(h, max(2, int(round(eff_h * 0.28))))
+    return card_bgr[y0:y1, x0:x1]
+
+
+def _repair_out_of_order_ranks(
+    cards: list[HandCard],
+    card_imgs: Sequence[np.ndarray],
+    ocr: OcrEngine,
+) -> list[HandCard]:
+    """对默认降序排列手牌中极少数（1~2 张）异常乱序点数执行多视角复核与合法区间修正。"""
+    if len(cards) < 4 or len(card_imgs) != len(cards):
+        return cards
+    non_stone = [i for i, c in enumerate(cards) if c.card.enhancement != "stone"]
+    if len(non_stone) < 4:
+        return cards
+    ranks = [int(cards[i].card.rank) for i in non_stone]
+    keep_pos = _longest_non_increasing_indices(ranks)
+    outliers_pos = [p for p in range(len(non_stone)) if p not in keep_pos]
+    # 仅在 1~2 张离群时触发，避免误伤玩家手动按花色排序的手牌
+    if not (1 <= len(outliers_pos) <= 2):
+        return cards
+
+    keep_sorted = sorted(keep_pos)
+    out = list(cards)
+    for pos in outliers_pos:
+        card_idx = non_stone[pos]
+        hc = out[card_idx]
+        card_img = card_imgs[card_idx]
+        left_anchors = [p for p in keep_sorted if p < pos]
+        right_anchors = [p for p in keep_sorted if p > pos]
+        high_bound = ranks[left_anchors[-1]] if left_anchors else 14
+        low_bound = ranks[right_anchors[0]] if right_anchors else 2
+        if low_bound > high_bound:
+            continue
+
+        candidates: list[tuple[int, float]] = []
+        if card_img is not None and card_img.size > 0:
+            ch, cw = card_img.shape[:2]
+            eff_h = min(ch, 230)
+            if cw >= int(round(eff_h * 0.60)):
+                br_rank, br_conf = _recognize_rank_rec_only(ocr, _crop_bottom_right_corner_upright(card_img))
+                if br_rank is not None and low_bound <= br_rank <= high_bound:
+                    candidates.append((br_rank, br_conf))
+            sh_rank, sh_conf = _recognize_rank_rec_only(ocr, _crop_top_left_corner_shifted(card_img))
+            if sh_rank is not None and low_bound <= sh_rank <= high_bound:
+                candidates.append((sh_rank, sh_conf))
+            patch = crop_rank_patch(card_img)
+            boxes = ocr.read(patch, use_cache=False) or []
+            for box in boxes:
+                pr = parse_rank(box.text)
+                if pr is not None and low_bound <= pr <= high_bound:
+                    candidates.append((pr, float(box.confidence)))
+
+        new_rank: int | None = None
+        new_conf: float = hc.confidence
+        best_cands = [c for c in candidates if c[1] >= 0.35]
+        if best_cands:
+            best_rank, best_conf = max(best_cands, key=lambda x: x[1])
+            new_rank = best_rank
+            new_conf = round(float(min(max(best_conf, 0.35), 1.0)), 3)
+        elif low_bound == high_bound:
+            new_rank = low_bound
+
+        if new_rank is not None and new_rank != hc.card.rank:
+            logger.info(
+                "[红藤] 手牌点数顺序校验修正槽位%d：%s -> %s（区间[%s,%s]）",
+                hc.slot_index + 1,
+                rank_label(hc.card.rank),
+                rank_label(new_rank),
+                rank_label(low_bound),
+                rank_label(high_bound),
+            )
+            out[card_idx] = replace(
+                hc,
+                card=replace(hc.card, rank=new_rank),
+                confidence=new_conf,
+            )
+    return out
+
+
 def detect_hand_cards(
     image: np.ndarray,
     *,
@@ -943,13 +1157,26 @@ def detect_hand_cards(
     # 选中态检测：对比全体卡片顶边 y0 与未选中基线（实机弹出上移约 65px，阈值 ~28px 抗边缘噪声且防误重置）
     heights = sorted(r[3] - r[1] for r in rects)
     baseline_top = _unselected_baseline_top(rects)
+    baseline_bottom = _unselected_baseline_bottom(rects)
     median_h = float(heights[len(heights) // 2])
-    shift_thresh = max(26.0, median_h * 0.16)
+    unselected_h = max(60.0, min(median_h, baseline_bottom - baseline_top))
+    shift_thresh = max(26.0, unselected_h * 0.16)
+
+    crop_h = int(crop.shape[0])
+    norm_rects: list[tuple[int, int, int, int]] = []
+    selected_flags: list[bool] = []
+    for rect in rects:
+        adj_rect, selected = _normalize_card_rect_and_selection(
+            rect, baseline_top, baseline_bottom, unselected_h, shift_thresh, crop_h=crop_h
+        )
+        norm_rects.append(adj_rect)
+        selected_flags.append(selected)
+    _suppress_partial_glow_selections(norm_rects, selected_flags, baseline_top, baseline_bottom, unselected_h)
 
     cards: list[HandCard] = []
-    for idx, (lx0, ly0, lx1, ly1) in enumerate(rects):
+    card_imgs: list[np.ndarray] = []
+    for idx, ((lx0, ly0, lx1, ly1), selected) in enumerate(zip(norm_rects, selected_flags)):
         card_img = crop[ly0:ly1, lx0:lx1]
-        selected = (baseline_top - float(ly0)) >= shift_thresh
         gx0, gy0, gx1, gy1 = ox + lx0, oy + ly0, ox + lx1, oy + ly1
         center = ((gx0 + gx1) // 2, (gy0 + gy1) // 2)
         # 银灰大理石流纹无面牌（混沌印记/石刻牌）：无点数花色但随任意牌型打出必计分 +50 传闻
@@ -964,6 +1191,7 @@ def detect_hand_cards(
                     confidence=0.95,
                 )
             )
+            card_imgs.append(card_img)
             continue
         suit, suit_conf = classify_suit_hsv(card_img)
         rank, rank_conf = recognize_rank(card_img, ocr=ocr, rank_matcher=rank_matcher)
@@ -984,6 +1212,9 @@ def detect_hand_cards(
                 confidence=conf,
             )
         )
+        card_imgs.append(card_img)
+    if ocr is not None and rank_matcher is None and len(cards) >= 4:
+        cards = _repair_out_of_order_ranks(cards, card_imgs, ocr)
     return cards
 
 
@@ -1004,17 +1235,29 @@ def detect_card_slots(
         return []
     heights = sorted(r[3] - r[1] for r in rects)
     baseline_top = _unselected_baseline_top(rects)
+    baseline_bottom = _unselected_baseline_bottom(rects)
     median_h = float(heights[len(heights) // 2])
-    shift_thresh = max(26.0, median_h * 0.16)
+    unselected_h = max(60.0, min(median_h, baseline_bottom - baseline_top))
+    shift_thresh = max(26.0, unselected_h * 0.16)
+
+    crop_h = int(crop.shape[0])
+    norm_rects: list[tuple[int, int, int, int]] = []
+    selected_flags: list[bool] = []
+    for rect in rects:
+        adj_rect, selected = _normalize_card_rect_and_selection(
+            rect, baseline_top, baseline_bottom, unselected_h, shift_thresh, crop_h=crop_h
+        )
+        norm_rects.append(adj_rect)
+        selected_flags.append(selected)
+    _suppress_partial_glow_selections(norm_rects, selected_flags, baseline_top, baseline_bottom, unselected_h)
 
     out: list[tuple[tuple[int, int, int, int], str, float, bool]] = []
-    for lx0, ly0, lx1, ly1 in rects:
+    for (lx0, ly0, lx1, ly1), selected in zip(norm_rects, selected_flags):
         card_img = crop[ly0:ly1, lx0:lx1]
         if is_stone_marble_card(card_img):
             suit, conf = "stone", 0.95
         else:
             suit, conf = classify_suit_hsv(card_img)
-        selected = (baseline_top - float(ly0)) >= shift_thresh
         out.append(((ox + lx0, oy + ly0, ox + lx1, oy + ly1), suit, conf, selected))
     return out
 
@@ -1300,6 +1543,18 @@ def parse_shop_offers(image: np.ndarray, ocr: OcrEngine) -> tuple[list[ShopOffer
     # 商店内刷新/买卡后余额与卡面即时变化，一律关闭帧差缓存防止读到旧价格/旧余额；同时过滤左上角 '2.0x' 倍速误读
     clue_boxes = ocr.read(image, roi=REDVINE_ROIS["shop_clues"], use_cache=False)
     clues = _parse_shop_clues_from_boxes(clue_boxes, w)
+    # 兜底：余额跌入个位数（如 4/5/6）时 RapidOCR 偶发漏检单数字，放大右半段线索区 2x 补读一次
+    if clues is None:
+        rx0, ry0, rx1, ry1 = REDVINE_ROIS["shop_clues"]
+        sub_roi = (rx0 + (rx1 - rx0) * 0.42, ry0, rx1, ry1)
+        sub_crop, _ = crop_roi(image, sub_roi)
+        if sub_crop.size > 0:
+            up = cv2.resize(sub_crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            try:
+                up_boxes = ocr.read(up, use_cache=False)
+                clues = _parse_shop_clues_from_boxes(up_boxes, 0)
+            except Exception:
+                clues = None
 
     offers: list[ShopOffer] = []
     for idx, roi in enumerate(SHOP_CARD_ROIS):
@@ -1483,14 +1738,18 @@ def parse_char_index(image: np.ndarray, ocr: OcrEngine) -> int | None:
     """解析角色选择页当前选中的角色编号 (1..6)：
     优先读左侧大号编号 (01~06)；若被立绘亮色背景遮挡，回退读右侧首张预告卡编号减 1（循环 1..6）。
     """
-    left_text = _join_ocr(ocr.read(image, roi=REDVINE_ROIS["char_select_num"]))
-    m = re.search(r"0([1-6])", left_text)
-    if m:
-        return int(m.group(1))
-    nxt_text = _join_ocr(ocr.read(image, roi=REDVINE_ROIS["char_select_next_num"]))
-    m_nxt = re.search(r"0([1-6])", nxt_text)
-    if m_nxt:
-        nxt_id = int(m_nxt.group(1))
+    def _extract(text: str) -> int | None:
+        norm = re.sub(r"[OQoD](?=[1-6]\b)", "0", str(text or ""))
+        m = re.search(r"0([1-6])", norm)
+        return int(m.group(1)) if m else None
+
+    left_text = _join_ocr(ocr.read(image, roi=REDVINE_ROIS["char_select_num"], use_cache=False))
+    left_id = _extract(left_text)
+    if left_id is not None:
+        return left_id
+    nxt_text = _join_ocr(ocr.read(image, roi=REDVINE_ROIS["char_select_next_num"], use_cache=False))
+    nxt_id = _extract(nxt_text)
+    if nxt_id is not None:
         return CHARACTER_COUNT if nxt_id == 1 else nxt_id - 1
     return None
 

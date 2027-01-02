@@ -5,9 +5,20 @@ from __future__ import annotations
 import math
 import random
 
-from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient, QRegion
-from PySide6.QtWidgets import QAbstractButton, QFrame, QHBoxLayout, QLabel, QStackedWidget, QWidget
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient, QRegion, QWheelEvent
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QAbstractSpinBox,
+    QApplication,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QScrollArea,
+    QStackedWidget,
+    QWidget,
+)
 
 from svhp.gui import theme as T
 from svhp.gui.theme import font, qc
@@ -1659,3 +1670,80 @@ class WeeklyBarChart(QWidget):
             p.setFont(font("sans", 8.1, bold=pt.is_today))
             p.setPen(qc(T.GOLD_HI if pt.is_today else (T.IVORY if hovered else T.MIST)))
             p.drawText(QRectF(cx - slot_w * 0.48, plot.bottom() + 4, slot_w * 0.96, 16), flags(A.AlignCenter), lbl)
+
+
+class _NoWheelControlFilter(QObject):
+    """全局拦截收起态下拉框与数字输入框的滚轮修改，并将滚轮转发给外层 QScrollArea。"""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._forwarding = False
+
+    @staticmethod
+    def _resolve_guarded_control(watched: QObject) -> QWidget | None:
+        if isinstance(watched, (QComboBox, QAbstractSpinBox)):
+            return watched
+        parent = watched.parent()
+        if isinstance(parent, (QComboBox, QAbstractSpinBox)):
+            return parent
+        return None
+
+    @staticmethod
+    def _find_parent_scroll_area(widget: QWidget) -> QScrollArea | None:
+        cur = widget.parentWidget()
+        while cur is not None:
+            if isinstance(cur, QScrollArea):
+                return cur
+            cur = cur.parentWidget()
+        return None
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if self._forwarding or event.type() != QEvent.Type.Wheel:
+            return False
+        target = self._resolve_guarded_control(watched)
+        if target is None:
+            return False
+        if isinstance(target, QComboBox):
+            try:
+                view = target.view()
+                if view is not None and view.isVisible():
+                    return False
+            except Exception:
+                pass
+        scroll_area = self._find_parent_scroll_area(target)
+        event.ignore()
+        if scroll_area is not None and isinstance(event, QWheelEvent):
+            vp = scroll_area.viewport()
+            if vp is not None:
+                local_pos = QPointF(vp.mapFromGlobal(event.globalPosition().toPoint()))
+                forwarded = QWheelEvent(
+                    local_pos,
+                    event.globalPosition(),
+                    event.pixelDelta(),
+                    event.angleDelta(),
+                    event.buttons(),
+                    event.modifiers(),
+                    event.phase(),
+                    event.inverted(),
+                    event.source(),
+                )
+                self._forwarding = True
+                try:
+                    QApplication.sendEvent(vp, forwarded)
+                finally:
+                    self._forwarding = False
+        return True
+
+
+def install_no_wheel_guard(app: QApplication | None = None) -> QObject | None:
+    """在 QApplication 上幂等安装滚轮防误改过滤器，防止滚动页面时误改下拉框/数字框。"""
+    target_app = app if app is not None else QApplication.instance()
+    if not isinstance(target_app, QApplication):
+        return None
+    existing = getattr(target_app, "_svhp_no_wheel_filter", None)
+    if existing is not None:
+        return existing
+    filt = _NoWheelControlFilter(target_app)
+    target_app.installEventFilter(filt)
+    setattr(target_app, "_svhp_no_wheel_filter", filt)
+    return filt

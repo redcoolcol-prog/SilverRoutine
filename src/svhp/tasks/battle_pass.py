@@ -34,7 +34,7 @@ TAB_PASS_NORM: tuple[float, float] = (0.415, 0.068)
 TAB_CHRONICLE_NORM: tuple[float, float] = (0.460, 0.068)
 
 _CLAIM_KEYWORDS = ("一键收取", "一键领取", "全部领取")
-_FORBIDDEN_WORDS = ("购买", "解锁", "信标", "充值", "支付")
+_FORBIDDEN_WORDS = ("购买", "解锁", "信标", "蓝图", "充值", "支付")
 _MAX_SAFE_CLAIM_X = int(0.80 * REF_WIDTH)
 _CAP_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
 
@@ -72,7 +72,11 @@ def inspect_pass_page(image: np.ndarray, ocr: OcrEngine) -> PassCheckResult:
     cap_lines = ocr.read(image, roi=ROI_WEEKLY_CAP)
     track_lines = ocr.read(image, roi=ROI_TRACKS)
     has_cap = find_text(cap_lines, ["本周经验", "上限"], min_confidence=0.75) is not None
-    has_free_track = find_text(track_lines, ["真相的行迹"], min_confidence=0.75) is not None
+    has_free_track = find_text(
+        track_lines,
+        ["真相的行迹", "莫相的行迹", "直相的行迹", "的行迹", "真理的通途", "直理的通途"],
+        min_confidence=0.75,
+    ) is not None
     if not (has_cap and has_free_track):
         missing = []
         if not has_cap:

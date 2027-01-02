@@ -12,7 +12,7 @@ from typing import TypeVar
 from svhp.capture import BlackFrameError, CapturedFrame, FrameSource
 from svhp.config import DEFAULT_CLICK_COOLDOWN_S, DEFAULT_POLL_INTERVAL_S, DEFAULT_WAIT_TIMEOUT_S, TEMPLATES_DIR
 from svhp.coords import NormBox
-from svhp.input import DryRunInput, InputBackend, is_stop_hotkey_pressed
+from svhp.input import DryRunInput, InputBackend, Win32Input, is_stop_hotkey_pressed
 from svhp.vision import MatchResult, OcrBox, OcrEngine, find_text, get_default_ocr_engine, match_template
 
 log = logging.getLogger("svhp")
@@ -265,13 +265,30 @@ class BotContext:
             self.sleep(cooldown_s)
         return sx, sy
 
-    def click_norm(self, nx: float, ny: float, *, button: str = "left", cooldown_s: float = DEFAULT_CLICK_COOLDOWN_S) -> tuple[int, int]:
+    def click_norm(
+        self,
+        nx: float,
+        ny: float,
+        *,
+        button: str = "left",
+        cooldown_s: float = DEFAULT_CLICK_COOLDOWN_S,
+        instant: bool = False,
+        hold_s: float | None = None,
+    ) -> tuple[int, int]:
         self._guard_live_input()
         f = self.last_frame or self.grab()
         sx, sy = f.transform.norm_to_screen(nx, ny)
         mode = "演练" if self.dry_run else "实机"
         log.info("[%s] 点击比例坐标 (%.3f, %.3f) button=%s -> screen=(%d, %d)", mode, nx, ny, button, sx, sy)
-        self.input.click(sx, sy, button=button)
+        if isinstance(self.input, Win32Input):
+            if hold_s is not None:
+                self.input.click(sx, sy, button=button, hold_s=hold_s, instant=instant)
+            else:
+                self.input.click(sx, sy, button=button, instant=instant)
+        elif hold_s is not None:
+            self.input.click(sx, sy, button=button, hold_s=hold_s)
+        else:
+            self.input.click(sx, sy, button=button)
         if cooldown_s > 0 and not self.dry_run:
             self.sleep(cooldown_s)
         return sx, sy

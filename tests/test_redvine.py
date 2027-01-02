@@ -1976,8 +1976,10 @@ def test_face_card_gray_silhouette_crack_in_shingled_hand_does_not_split_card_or
     suits12 = (["feather", "star", "moon", "rose"] * 3)[:12]
     c12 = _synth_shingled_hand(suits12, total_w=900, card_w=111)
     s12_x0 = (1920 - 900) // 2
-    # 模拟第 0 张完整牌（宽 111px）向上弹出 65px，覆盖到第 1 张槽位左侧顶部区域
+    # 模拟第 0 张完整牌（宽 111px）向上弹出 65px，顶边覆盖第 1 张槽位左侧顶部，底部露出自身 pitch 宽度暗桌面
+    pitch12 = int(round((900 - 111) / 11))
     cv2.rectangle(c12, (s12_x0, 739), (s12_x0 + 111, 804), (248, 248, 246), -1)
+    cv2.rectangle(c12, (s12_x0, 913), (s12_x0 + pitch12, 979), (38, 28, 24), -1)
     slots12 = detect_card_slots(c12, expected_count=12)
     assert len(slots12) == 12
     selected12 = {i for i, s in enumerate(slots12) if s[3]}
@@ -2675,13 +2677,14 @@ def test_plan_shop_with_ai_validation_fated_guard_and_self_test(tmp_path):
     assert plan1.directive.target_suit == "moon"
     assert plan1.directive.prefer_ranks == (14, 13)
 
-    # 2) allow_auto_sell=True：仅允许出售普通卡槽位 1，宿命卡槽位 0 仍被硬拦截！
+    # 2) allow_auto_sell=True 且满槽腾位：仅允许出售普通卡槽位 1，宿命卡槽位 0 仍被硬拦截！
+    st_full = TableState(round_index=5, total_rounds=8, clues=12, informants_used=5, informants_cap=5, character_index=6)
     cfg_sell = AISettings(enabled=True, base_url="http://127.0.0.1:11434/v1", model="qwen2.5", allow_auto_sell=True)
     plan2 = plan_shop_with_ai(
         cfg_sell,
         offers=offers,
         clues=12,
-        state=st,
+        state=st_full,
         owned_informants=owned,
         client=OpenAICompatClient(cfg_sell, transport=transport),
     )
@@ -5336,3 +5339,838 @@ def test_result_skip_and_exit_same_button_clicked_once_and_hold_keep_avoids_play
 
 
 
+
+
+def test_normalize_card_rect_distinguishes_fake_tall_stretch_from_real_lift():
+    from svhp.activities.redvine.vision import (
+        _normalize_card_rect_and_selection,
+        _unselected_baseline_bottom,
+        _unselected_baseline_top,
+    )
+
+    # 模拟 8 张手牌：slot 1 顶边被上方亮边拉高 72px、底边未动（假弹起），slot 4 顶底同步上移 65px（真弹起）
+    rects = [
+        (0, 100, 100, 300),
+        (110, 28, 210, 300),   # 假弹起：h=272, bot=300
+        (220, 100, 320, 300),
+        (330, 100, 430, 300),
+        (440, 35, 540, 235),   # 真弹起：h=200, bot=235
+        (550, 100, 650, 300),
+        (660, 100, 760, 300),
+        (770, 100, 870, 300),
+    ]
+    b_top = _unselected_baseline_top(rects)
+    b_bot = _unselected_baseline_bottom(rects)
+    med_h = float(sorted(r[3] - r[1] for r in rects)[len(rects) // 2])
+    thresh = max(26.0, med_h * 0.16)
+
+    adj1, sel1 = _normalize_card_rect_and_selection(rects[1], b_top, b_bot, med_h, thresh)
+    assert sel1 is False
+    assert adj1[1] == 100 and adj1[3] == 300
+
+    adj4, sel4 = _normalize_card_rect_and_selection(rects[4], b_top, b_bot, med_h, thresh)
+    assert sel4 is True
+    assert adj4 == rects[4]
+
+
+def test_parse_char_index_tolerates_ocr_zero_confusion():
+    import numpy as np
+    from svhp.activities.redvine.vision import parse_char_index
+    from svhp.vision import OcrBox
+
+    class _FakeOcr:
+        def __init__(self, txt: str) -> None:
+            self._txt = txt
+
+        def read(self, image, *, roi=None, use_cache=None):
+            return [OcrBox(text=self._txt, confidence=0.9, box=((0, 0), (20, 0), (20, 20), (0, 20)))]
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    assert parse_char_index(img, _FakeOcr("O2")) == 2
+    assert parse_char_index(img, _FakeOcr("Q3")) == 3
+
+
+def test_sanitize_informant_names_removes_ocr_description_noise():
+    from svhp.activities.redvine.memory import build_run_memory_record, sanitize_informant_names
+
+    raw = ["镜中之冠", "初始完整牌组中", "当前可信度 x1", "店5", "镜中之冠", "白银生长", "123"]
+    assert sanitize_informant_names(raw) == ("镜中之冠", "白银生长")
+
+    rec = build_run_memory_record(
+        character_index=2,
+        difficulty=3,
+        victory=True,
+        reached_round=14,
+        total_rounds=14,
+        max_single_hand=17714,
+        final_clues=26,
+        informant_names=raw,
+        upgraded_hands={"two_pair": 1},
+    )
+    assert rec.informants == ("镜中之冠", "白银生长")
+
+
+def test_validate_shop_plan_records_reroll_block_and_reason_mismatch():
+    from svhp.activities.redvine.ai_advisor import _validate_shop_plan
+    from svhp.activities.redvine.rules import ShopOffer, TableState
+
+    st = TableState(round_index=5, total_rounds=14, clues=9, informants_used=2, informants_cap=5)
+    offers = [ShopOffer(slot_index=0, name="单牌饮品", text="提升单牌", price=4, kind="drink")]
+
+    plan_blk = _validate_shop_plan(
+        {"sell_owned_slots": [], "buy_slots": [], "should_reroll": True, "reason": "刷店找核"},
+        offers=offers,
+        clues=9,
+        state=st,
+        owned_informants=(),
+        allow_auto_sell=False,
+        reroll_cost=6,
+        rerolls_used=0,
+        max_rerolls=2,
+        elapsed_ms=100.0,
+        used_memories=0,
+    )
+    assert plan_blk is not None
+    assert plan_blk.should_reroll is False
+    assert "刷被拦:" in plan_blk.diag
+
+    plan_mismatch = _validate_shop_plan(
+        {"sell_owned_slots": [], "buy_slots": [], "should_reroll": False, "reason": "无强核，留线索刷店找乘算核"},
+        offers=offers,
+        clues=15,
+        state=st,
+        owned_informants=(),
+        allow_auto_sell=False,
+        reroll_cost=6,
+        rerolls_used=0,
+        max_rerolls=2,
+        elapsed_ms=100.0,
+        used_memories=0,
+    )
+    assert plan_mismatch is not None
+    assert plan_mismatch.should_reroll is False
+    assert "理由提刷新但JSON=false" in plan_mismatch.diag
+
+
+def test_character_select_does_not_ping_pong_when_char_index_unreadable(monkeypatch):
+    import numpy as np
+    from svhp.activities.redvine import runner as rv_runner
+    from svhp.activities.redvine.runner import RedvineConfig, run_redvine
+    from svhp.activities.redvine.vision import RedvinePageResult
+    from svhp.capture import CapturedFrame
+    from svhp.coords import CanvasTransform
+    from svhp.engine import BotContext, DryRunInput
+    from svhp.vision import MatchResult
+
+    pages = [
+        RedvinePageResult("stage_select", "选关", {"back": MatchResult("返回", 1.0, (100, 100), (80, 80, 120, 120), source="dry")}),
+        RedvinePageResult(
+            "character_select",
+            "角色",
+            {"challenge": MatchResult("挑战", 1.0, (1680, 960), (1600, 920, 1760, 1000), source="dry")},
+        ),
+        RedvinePageResult(
+            "character_select",
+            "角色",
+            {"challenge": MatchResult("挑战", 1.0, (1680, 960), (1600, 920, 1760, 1000), source="dry")},
+        ),
+    ]
+    stage_ids = [3]
+    char_ids = [None, 2]
+    backend = DryRunInput()
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    tf = CanvasTransform(client_origin=(0, 0), client_size=(1920, 1080))
+
+    class _Src:
+        def grab(self):
+            return CapturedFrame(image=blank, client_image=blank, transform=tf, source="dry")
+
+    monkeypatch.setattr(rv_runner, "detect_redvine_page", lambda *a, **kw: pages.pop(0) if pages else RedvinePageResult("unknown", "end", {}))
+    monkeypatch.setattr(rv_runner, "parse_stage_char_index", lambda *a, **kw: stage_ids.pop(0) if stage_ids else None)
+    monkeypatch.setattr(rv_runner, "parse_char_index", lambda *a, **kw: char_ids.pop(0) if char_ids else None)
+    monkeypatch.setattr(rv_runner, "parse_char_progress", lambda *a, **kw: (2, 3))
+
+    import pytest
+    from svhp.engine import StopRequested
+
+    ctx = BotContext(_Src(), ocr=object(), input_backend=backend, dry_run=False)
+    cfg = RedvineConfig(entry_mode="table", character_index=2, difficulty=3, auto_advance=True, ai_enabled=False)
+    # 退回后遇到 char_id=None 时应发出 press('e')，绝不直接点击「挑战」回到 03
+    with pytest.raises(StopRequested):
+        run_redvine(ctx, cfg, max_steps=3)
+    press_keys = [str(a.get("key") or "").lower() for a in backend.actions if a.get("kind") == "press"]
+    assert "e" in press_keys
+
+
+def test_wax_hand_area_bottom_clipped_real_lift_is_not_treated_as_fake():
+    from svhp.activities.redvine.vision import (
+        _normalize_card_rect_and_selection,
+        _unselected_baseline_bottom,
+        _unselected_baseline_top,
+    )
+
+    # 模拟 wax_hand_area (crop_h=291)：未选中牌底部顶到下缘 291 被截断（高 157px）；
+    # 槽位 2 真实弹起 45px 后底边仍在 273（bot_up=18px）且高度露出完整牌体变长至 184px
+    crop_h = 291
+    rects = [
+        (0, 134, 100, 291),
+        (110, 134, 210, 291),
+        (220, 89, 320, 273),   # 真实弹起，因未选中牌被 ROI 下缘截断，h_extra=+27 且 bot_up 偏小
+        (330, 134, 430, 291),
+        (440, 134, 540, 291),
+        (550, 134, 650, 291),
+        (660, 134, 760, 291),
+        (770, 134, 870, 291),
+    ]
+    b_top = _unselected_baseline_top(rects)
+    b_bot = _unselected_baseline_bottom(rects)
+    med_h = float(sorted(r[3] - r[1] for r in rects)[len(rects) // 2])
+    thresh = max(26.0, med_h * 0.16)
+
+    adj2, sel2 = _normalize_card_rect_and_selection(
+        rects[2], b_top, b_bot, med_h, thresh, crop_h=crop_h
+    )
+    assert sel2 is True
+    assert adj2 == rects[2]
+
+
+def test_ai_table_action_upgrades_same_ranks_to_four_suits_for_boai():
+    import json
+    from svhp.activities.redvine.ai_advisor import (
+        AISettings,
+        OpenAICompatClient,
+        decide_table_action_with_ai,
+    )
+    from svhp.activities.redvine.rules import Card, TableState, parse_informant_effect, score_hand
+
+    # 复现 R14/14 实机失败局手牌：[✦8 ☾6 ✿6 ✦6 ✦5 ☾4 ✿4 ❦4] + 博爱（四花色可信度 x3）
+    hand = [
+        Card(8, "star"),
+        Card(6, "moon"),
+        Card(6, "rose"),
+        Card(6, "star"),
+        Card(5, "star"),
+        Card(4, "moon"),
+        Card(4, "rose"),
+        Card(4, "feather"),
+    ]
+    boai = parse_informant_effect("博爱", "若打出的牌包含全部4种不同花色，可信度x3")
+    st = TableState(round_index=14, total_rounds=14, my_score=14545, target_score=37500, plays_left=2, discards_left=0)
+
+    def _mock_transport(url, headers, payload, timeout_s):
+        body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"action": "play", "indices": [1, 2, 3, 5, 6], "reason": "打66644三二互补"}
+                            )
+                        }
+                    }
+                ]
+            }
+        )
+        return 200, body
+
+    cfg = AISettings(enabled=True, base_url="http://127.0.0.1:11434/v1", model="mock", table_mode="always")
+    cli = OpenAICompatClient(cfg, transport=_mock_transport)
+    ov = decide_table_action_with_ai(
+        cfg,
+        hand=hand,
+        state=st,
+        owned_informants=[boai],
+        deck_suit_counts={"star": 5, "moon": 5, "feather": 5, "rose": 5},
+        local_action="play",
+        local_indices=(1, 2, 3, 5, 7),
+        local_est_score=1548,
+        local_reason="本地四花色三二互补",
+        client=cli,
+    )
+    assert ov is not None
+    assert ov.action == "play"
+    # 必须自动把 3 花色 [1,2,3,5,6] 升级为包含 ❦4（索引 7）的 4 花色三二互补
+    assert 7 in ov.indices
+    picked_suits = {hand[i].suit for i in ov.indices}
+    assert len(picked_suits) == 4
+    sc_orig = score_hand([hand[i] for i in (1, 2, 3, 5, 6)], st, informants=[boai]).total_score
+    sc_upgraded = score_hand([hand[i] for i in ov.indices], st, informants=[boai]).total_score
+    assert sc_upgraded == sc_orig * 3
+
+
+def test_early_power_safe_blocks_interest_breaking_reroll_until_25_plus():
+    from svhp.activities.redvine.ai_advisor import _validate_shop_plan
+    from svhp.activities.redvine.rules import ShopOffer, TableState
+
+    offers = [ShopOffer(slot_index=0, name="单牌饮品", text="提升单牌", price=4, kind="drink")]
+    # R4 战力 6044 远超下关 2175，手头 15 线索未达 25 满息：严禁空刷把利息砸穿
+    st_r4 = TableState(round_index=4, total_rounds=14, clues=15, informants_used=3, informants_cap=5, character_index=3)
+    plan_save = _validate_shop_plan(
+        {"sell_owned_slots": [], "buy_slots": [], "should_reroll": True, "reason": "找乘算核"},
+        offers=offers,
+        clues=15,
+        state=st_r4,
+        owned_informants=(),
+        allow_auto_sell=True,
+        reroll_cost=5,
+        rerolls_used=0,
+        max_rerolls=2,
+        elapsed_ms=50.0,
+        used_memories=0,
+        est_round_power=6044,
+        next_est_target=2175,
+    )
+    assert plan_save is not None
+    assert plan_save.should_reroll is False
+    assert "优先攒满息" in plan_save.diag
+
+    # 一旦攒满 25+5=30 线索（超额不损满息），立刻允许刷新
+    plan_rich = _validate_shop_plan(
+        {"sell_owned_slots": [], "buy_slots": [], "should_reroll": True, "reason": "超额线索找乘算核"},
+        offers=offers,
+        clues=30,
+        state=TableState(round_index=4, total_rounds=14, clues=30, informants_used=3, informants_cap=5, character_index=3),
+        owned_informants=(),
+        allow_auto_sell=True,
+        reroll_cost=5,
+        rerolls_used=0,
+        max_rerolls=2,
+        elapsed_ms=50.0,
+        used_memories=0,
+        est_round_power=6044,
+        next_est_target=2175,
+    )
+    assert plan_rich is not None
+    assert plan_rich.should_reroll is True
+
+    # 04 边沁无利息角色不受 25 满息拦截，手头 15 线索 (>=5+6) 直接允许刷新
+    plan_bentham = _validate_shop_plan(
+        {"sell_owned_slots": [], "buy_slots": [], "should_reroll": True, "reason": "边沁无息直接刷新"},
+        offers=offers,
+        clues=15,
+        state=TableState(round_index=4, total_rounds=14, clues=15, informants_used=3, informants_cap=5, character_index=4),
+        owned_informants=(),
+        allow_auto_sell=True,
+        reroll_cost=5,
+        rerolls_used=0,
+        max_rerolls=2,
+        elapsed_ms=50.0,
+        used_memories=0,
+        est_round_power=6044,
+        next_est_target=2175,
+    )
+    assert plan_bentham is not None
+    assert plan_bentham.should_reroll is True
+
+    # 否定词「线索不足刷新」不得误报「理由提刷新但JSON=false」
+    plan_neg = _validate_shop_plan(
+        {"sell_owned_slots": [], "buy_slots": [], "should_reroll": False, "reason": "线索不足刷新，攒钱等乘算核"},
+        offers=offers,
+        clues=4,
+        state=st_r4,
+        owned_informants=(),
+        allow_auto_sell=True,
+        reroll_cost=5,
+        rerolls_used=0,
+        max_rerolls=2,
+        elapsed_ms=50.0,
+        used_memories=0,
+    )
+    assert plan_neg is not None
+    assert "理由提刷新但JSON=false" not in plan_neg.diag
+
+
+def test_parse_shop_offers_upscale_fallback_reads_single_digit_clues():
+    import numpy as np
+    from svhp.activities.redvine.vision import parse_shop_offers
+    from svhp.vision import OcrBox
+
+    calls = {"n": 0}
+
+    class _FakeOcr:
+        def read(self, image, *, roi=None, use_cache=None):
+            calls["n"] += 1
+            # 第一次常规 shop_clues 漏检个位数；第二次 2x 放大（无 roi）成功读出 "5"
+            if roi is None and calls["n"] == 2:
+                return [OcrBox(text="5", confidence=0.95, box=((10, 10), (30, 10), (30, 40), (10, 40)))]
+            return []
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    _, clues = parse_shop_offers(img, _FakeOcr())
+    assert clues == 5
+
+
+def test_normalize_card_rect_clips_subthreshold_top_contamination():
+    """亚阈值顶部亮边拉长（如 top_up=20, bot_up=0, h_extra=20）截回基线，真弹起与底边截断不受影响。"""
+    from svhp.activities.redvine.vision import _normalize_card_rect_and_selection
+
+    # 未选中基线 top=70, bottom=243, median_h=173, shift_thresh=28
+    adj, sel = _normalize_card_rect_and_selection((100, 50, 211, 243), 70.0, 243.0, 173.0, 28.0, crop_h=260)
+    assert sel is False
+    assert adj == (100, 70, 211, 243)
+
+    # 真实弹起（顶边与底边同步上移 65px、牌高不变）仍判为 True 且不截断
+    adj_lift, sel_lift = _normalize_card_rect_and_selection((100, 5, 211, 178), 70.0, 243.0, 173.0, 28.0, crop_h=260)
+    assert sel_lift is True
+    assert adj_lift == (100, 5, 211, 178)
+
+    # 底边被 ROI 截断时禁止触发亚阈值顶边截回
+    adj_clip, sel_clip = _normalize_card_rect_and_selection((100, 50, 211, 243), 70.0, 243.0, 173.0, 28.0, crop_h=245)
+    assert sel_clip is False
+    assert adj_clip == (100, 50, 211, 243)
+
+
+def test_repair_out_of_order_ranks_fixes_outliers_and_preserves_suit_sort(monkeypatch):
+    """降序手牌中 1~2 张误识为 Q 时触发多视角复核/夹逼修正；3+ 乱序（如按花色排序）绝不误改。"""
+    import numpy as np
+    from svhp.activities.redvine import vision as rv_vision
+    from svhp.activities.redvine.rules import Card, HandCard
+    from svhp.vision import OcrBox
+
+    def _mk_cards(ranks_suits: list[tuple[int, str]]) -> list[HandCard]:
+        return [
+            HandCard(
+                card=Card(rank=r, suit=s),
+                slot_index=i,
+                rect=(i * 111, 70, (i + 1) * 111, 243),
+                center=(i * 111 + 55, 156),
+                selected=False,
+                confidence=0.90,
+            )
+            for i, (r, s) in enumerate(ranks_suits)
+        ]
+
+    # 1) 复现 R5 致命手牌：[Q, 10, 10, Q, Q, 7, 3, 2]，经复核修正为 9, 8
+    cards_r5 = _mk_cards([
+        (12, "rose"), (10, "moon"), (10, "feather"),
+        (12, "moon"), (12, "star"), (7, "star"), (3, "feather"), (2, "rose"),
+    ])
+    imgs_r5 = [np.full((173, 111, 3), 240, dtype=np.uint8) for _ in cards_r5]
+    # 给槽位 4、5 打唯一亮度标记供假 rec 识别
+    imgs_r5[3] = np.full((173, 111, 3), 9, dtype=np.uint8)
+    imgs_r5[4] = np.full((173, 111, 3), 8, dtype=np.uint8)
+
+    def _fake_rec(_ocr, corner):
+        tag = int(corner[0, 0, 0]) if corner.size > 0 else 0
+        if tag == 9:
+            return 9, 0.88
+        if tag == 8:
+            return 8, 0.84
+        return None, 0.0
+
+    class _NoopOcr:
+        def read(self, image, *, roi=None, use_cache=None):
+            return []
+
+    monkeypatch.setattr(rv_vision, "_recognize_rank_rec_only", _fake_rec)
+    repaired_r5 = rv_vision._repair_out_of_order_ranks(cards_r5, imgs_r5, _NoopOcr())
+    assert [c.card.rank for c in repaired_r5] == [12, 10, 10, 9, 8, 7, 3, 2]
+
+    # 2) 精确夹逼：[Q, 10, Q, 10, 7] 无复核命中时自动锁定区间 [10, 10] -> 10
+    cards_squeeze = _mk_cards([
+        (12, "rose"), (10, "moon"), (12, "star"), (10, "feather"), (7, "star"),
+    ])
+    imgs_squeeze = [np.full((173, 111, 3), 240, dtype=np.uint8) for _ in cards_squeeze]
+    repaired_squeeze = rv_vision._repair_out_of_order_ranks(cards_squeeze, imgs_squeeze, _NoopOcr())
+    assert [c.card.rank for c in repaired_squeeze] == [12, 10, 10, 10, 7]
+
+    # 3) 3+ 张乱序（模拟玩家切到按花色排序）不触发任何修改
+    cards_suit_sort = _mk_cards([
+        (13, "star"), (5, "star"), (12, "moon"), (3, "moon"), (14, "feather"), (4, "feather"), (11, "rose"), (2, "rose"),
+    ])
+    imgs_suit_sort = [np.full((173, 111, 3), 240, dtype=np.uint8) for _ in cards_suit_sort]
+    repaired_suit = rv_vision._repair_out_of_order_ranks(cards_suit_sort, imgs_suit_sort, _NoopOcr())
+    assert [c.card.rank for c in repaired_suit] == [c.card.rank for c in cards_suit_sort]
+
+
+def test_score_calibrator_prevents_stale_superset_inversion():
+    """one_pair 升至 4.85x 后，旧样本 >=1.0 的 two_pair(2.87x) 托底至 >=3.88x，但虚高下修(<1.0)的牌型不被拉高。"""
+    from svhp.activities.redvine.rules import ScoreCalibrator, TableState
+
+    cal = ScoreCalibrator()
+    cal.hand_scales["one_pair"] = 4.85
+    cal.hand_real_samples["one_pair"] = [450]
+    cal.hand_scales["two_pair"] = 2.87
+    cal.hand_real_samples["two_pair"] = [594]
+    # three_of_a_kind 被实测虚高下修至 0.45x (<1.0)，不得被托底拉高
+    cal.hand_scales["three_of_a_kind"] = 0.45
+    cal.hand_real_samples["three_of_a_kind"] = [120]
+
+    st = TableState(round_index=7, total_rounds=14)
+    cal.apply_to_state(st)
+    assert st.score_scale_by_hand["two_pair"] >= 3.88
+    assert st.score_scale_by_hand["three_of_a_kind"] == pytest.approx(0.45)
+    # 无实测样本的 full_house 仍维持 0.90x 保底传导
+    assert st.score_scale_by_hand["full_house"] == pytest.approx(round(4.85 * 0.90, 4))
+
+
+def test_validate_shop_plan_blocks_unnecessary_sell_when_slots_and_clues_suffice():
+    """未满槽且线索充足时禁止白卖知情者；缺钱或满槽时仍允许按需卖 1 张。"""
+    from svhp.activities.redvine.ai_advisor import _validate_shop_plan
+    from svhp.activities.redvine.rules import InformantEffect, ShopOffer, TableState
+
+    owned = (
+        InformantEffect(name="路人甲", raw_text="+10传闻", add_rumor=10),
+        InformantEffect(name="路人乙", raw_text="+10传闻", add_rumor=10),
+    )
+    cheap_xmult = [ShopOffer(slot_index=0, name="火漆收藏家", text="每使用火漆×1.5可信度", price=6, kind="informant")]
+    expensive_xmult = [ShopOffer(slot_index=0, name="博爱", text="四花色×3可信度", price=17, kind="informant")]
+
+    # 1) 4/6 未满槽 + 19 线索买 6 线索卡：拦截多余卖卡
+    plan_no_sell = _validate_shop_plan(
+        {"sell_owned_slots": [0], "buy_slots": [0], "should_reroll": False, "reason": "误卖"},
+        offers=cheap_xmult,
+        clues=19,
+        state=TableState(round_index=10, total_rounds=14, clues=19, informants_used=4, informants_cap=6, character_index=4),
+        owned_informants=owned,
+        allow_auto_sell=True,
+        reroll_cost=5,
+        rerolls_used=0,
+        max_rerolls=2,
+        elapsed_ms=20.0,
+        used_memories=0,
+    )
+    assert plan_no_sell is not None
+    assert plan_no_sell.sell_owned_slots == ()
+    assert plan_no_sell.buy_slots == (0,)
+
+    # 2) 4/6 未满槽 + 15 线索买 17 线索卡：允许卖 1 张凑钱
+    plan_for_cash = _validate_shop_plan(
+        {"sell_owned_slots": [0], "buy_slots": [0], "should_reroll": False, "reason": "凑钱买博爱"},
+        offers=expensive_xmult,
+        clues=15,
+        state=TableState(round_index=10, total_rounds=14, clues=15, informants_used=4, informants_cap=6, character_index=4),
+        owned_informants=owned,
+        allow_auto_sell=True,
+        reroll_cost=5,
+        rerolls_used=0,
+        max_rerolls=2,
+        elapsed_ms=20.0,
+        used_memories=0,
+    )
+    assert plan_for_cash is not None
+    assert plan_for_cash.sell_owned_slots == (0,)
+    assert plan_for_cash.buy_slots == (0,)
+
+    # 3) 5/5 满槽 + 19 线索买 6 线索卡：允许卖 1 张腾槽
+    plan_for_slot = _validate_shop_plan(
+        {"sell_owned_slots": [0], "buy_slots": [0], "should_reroll": False, "reason": "满槽腾位"},
+        offers=cheap_xmult,
+        clues=19,
+        state=TableState(round_index=10, total_rounds=14, clues=19, informants_used=5, informants_cap=5, character_index=4),
+        owned_informants=owned,
+        allow_auto_sell=True,
+        reroll_cost=5,
+        rerolls_used=0,
+        max_rerolls=2,
+        elapsed_ms=20.0,
+        used_memories=0,
+    )
+    assert plan_for_slot is not None
+    assert plan_for_slot.sell_owned_slots == (0,)
+    assert plan_for_slot.buy_slots == (0,)
+
+
+def test_compile_informant_effect_local_unlocks_structured_conditions_without_llm():
+    """纯本地词条编译无需 LLM：解锁零弃牌、末手、留手触发与成长卡当前值，概率卡仍保持保守。"""
+    from svhp.activities.redvine.rules import compile_informant_effect_local, parse_informant_effect
+
+    raw_zero = parse_informant_effect("绝境孤注", "当剩余弃牌次数为0时，×3可信度")
+    assert raw_zero.conditional_uncertain is True
+    comp_zero = compile_informant_effect_local(raw_zero)
+    assert comp_zero.conditional_uncertain is False
+    assert comp_zero.condition_tag == "zero_discards"
+    assert comp_zero.mult_cred == pytest.approx(3.0)
+
+    raw_last = parse_informant_effect("最后一战", "最后一次出牌时×3可信度")
+    comp_last = compile_informant_effect_local(raw_last)
+    assert comp_last.conditional_uncertain is False
+    assert comp_last.condition_tag == "last_play"
+    assert comp_last.mult_cred == pytest.approx(3.0)
+
+    raw_hold = parse_informant_effect("静默君王", "留在手牌中的每张K触发×1.5可信度")
+    comp_hold = compile_informant_effect_local(raw_hold)
+    assert comp_hold.conditional_uncertain is False
+    assert comp_hold.condition_tag == "held_rank"
+    assert comp_hold.hold_trigger_ranks == (13,)
+    assert comp_hold.hold_trigger_mult == pytest.approx(1.5)
+
+    raw_scale = parse_informant_effect("火漆收藏家", "每使用一次火漆获得×0.1可信度（当前×1.8可信度）")
+    comp_scale = compile_informant_effect_local(raw_scale)
+    assert comp_scale.conditional_uncertain is False
+    assert comp_scale.condition_tag == "scaling"
+    assert comp_scale.mult_cred == pytest.approx(1.8)
+
+    raw_rng = parse_informant_effect("赌徒", "1/4概率触发×4可信度")
+    comp_rng = compile_informant_effect_local(raw_rng)
+    assert comp_rng.conditional_uncertain is True
+
+
+def test_deterministic_directive_and_table_pace_vs_off_archetype_discard():
+    """固定算法流派推演与牌桌决策：达标两对直接出牌省弃牌，偏离主攻的弱顺子主动弃牌冲两对。"""
+    from svhp.activities.redvine.rules import Card, DeckTracker, InformantEffect, TableState
+    from svhp.activities.redvine.solver import recommend_action, synthesize_strategy_directive
+
+    # 1) 博爱四花色核心 -> 自动禁同花并主攻顺子/三二互补/两对
+    boai = InformantEffect(name="博爱", raw_text="计分牌含四花色×3可信度", mult_cred=3.0, condition_tag="all_four_suits")
+    dir_boai = synthesize_strategy_directive(TableState(round_index=6, total_rounds=14), [boai])
+    assert "flush" not in dir_boai.target_hands
+    assert "straight" in dir_boai.target_hands
+
+    # 2) 两对主攻流（实测两对≈3900，均需 1500）：手牌有两对时，非 04 角色也能稳健直出省弃牌
+    st_tp = TableState(
+        round_index=8,
+        total_rounds=14,
+        my_score=0,
+        target_score=6000,
+        plays_left=4,
+        discards_left=3,
+        character_index=1,
+        hand_levels={"two_pair": 6},
+        score_scale_by_hand={"two_pair": 10.0, "straight": 1.0},
+    )
+    obs = {"two_pair": 3900, "straight": 260}
+    dir_tp = synthesize_strategy_directive(st_tp, [], observed_hand_avgs=obs)
+    assert "two_pair" in dir_tp.target_hands
+
+    hand_tp = [
+        Card(14, "rose"), Card(14, "star"), Card(9, "rose"), Card(9, "feather"),
+        Card(8, "moon"), Card(7, "star"), Card(4, "moon"), Card(3, "moon"),
+    ]
+    rec_tp = recommend_action(hand_tp, DeckTracker(), st_tp, directive=dir_tp, observed_hand_avgs=obs)
+    assert rec_tp.action == "play"
+    assert rec_tp.hand_type == "two_pair"
+
+    # 3) 同配置下摸到仅 260 分的小顺子（远低于均需 1500 且手里有 AA 对子）：绝不盲打弱顺子，改弃杂牌冲两对！
+    hand_weak_str = [
+        Card(14, "rose"), Card(14, "star"), Card(8, "moon"), Card(7, "rose"),
+        Card(5, "star"), Card(4, "rose"), Card(3, "star"), Card(2, "moon"),
+    ]
+    rec_disc = recommend_action(hand_weak_str, DeckTracker(), st_tp, directive=dir_tp, observed_hand_avgs=obs)
+    assert rec_disc.action == "discard"
+
+
+def test_plan_shop_deterministic_rules_swap_interest_and_empirical_filters():
+    """一体化固定商店算法：硬禁冷门饮品、过滤低效火漆、守 25 息与超额/满槽刷新、安全换购与未满槽防误卖。"""
+    from svhp.activities.redvine.rules import InformantEffect, ShopOffer, TableState
+    from svhp.activities.redvine.solver import plan_shop_deterministic
+
+    # 1) 硬禁孤独/四彩/完美拉格 & 跳过衰变火漆；满槽时卖低分非宿命强加算换乘算核
+    owned_full = [
+        InformantEffect(name="宿命核", raw_text="宿命：无法卖出 +6可信度", add_cred=6.0),
+        InformantEffect(name="同乐之冠", raw_text="+4可信度", add_cred=4.0),
+        InformantEffect(name="顺与从", raw_text="顺子×2.5可信度", mult_cred=2.5, required_hand="straight"),
+        InformantEffect(name="白银生长", raw_text="+20传闻", add_rumor=20),
+        InformantEffect(name="众者之冠", raw_text="+4可信度", add_cred=4.0),
+    ]
+    offers_swap = [
+        ShopOffer(0, "亲与爱", "打出时×2.5可信度", price=6, kind="informant"),
+        ShopOffer(1, "孤独拉格", "提升单牌等级", price=3, kind="drink"),
+        ShopOffer(2, "四彩拉格", "提升四条等级", price=3, kind="drink"),
+        ShopOffer(3, "衰变", "摧毁 2 张手牌", price=3, kind="wax"),
+    ]
+    st_full = TableState(round_index=8, total_rounds=14, clues=15, informants_used=5, informants_cap=5, character_index=4)
+    plan_swap = plan_shop_deterministic(
+        offers_swap,
+        15,
+        st_full,
+        owned_informants=owned_full,
+        reroll_cost=5,
+        rerolls_used=0,
+        max_rerolls=2,
+        allow_auto_sell=True,
+    )
+    # 必须卖 1 张非宿命弱卡（槽位 3 白银生长，绝不卖槽位 0 宿命或槽位 2 乘算）换购槽位 0 亲与爱，且跳过孤独/四彩/衰变
+    assert len(plan_swap.sell_owned_slots) == 1
+    assert plan_swap.sell_owned_slots[0] not in (0, 2)
+    assert plan_swap.buy_slots == (0,)
+
+    # 2) 未满槽且线索充足时绝不卖卡
+    st_open = TableState(round_index=8, total_rounds=14, clues=19, informants_used=4, informants_cap=6, character_index=4)
+    plan_open = plan_shop_deterministic(
+        [ShopOffer(0, "火漆收藏家", "每使用火漆×1.5可信度", price=6, kind="informant")],
+        19,
+        st_open,
+        owned_informants=owned_full[:4],
+        allow_auto_sell=True,
+    )
+    assert plan_open.sell_owned_slots == ()
+    assert plan_open.buy_slots == (0,)
+
+    # 3) 早中期战力稳过下关且未满 25 息（非 04 边沁）严禁空刷；满 25+刷费后即使满槽也可刷找乘算核
+    offers_blank = [
+        ShopOffer(0, "孤独拉格", "提升单牌等级", price=3, kind="drink"),
+        ShopOffer(1, "机遇", "+4可信度", price=3, kind="wax"),
+    ]
+    st_early = TableState(round_index=4, total_rounds=14, clues=18, informants_used=3, informants_cap=5, character_index=1)
+    plan_save = plan_shop_deterministic(
+        offers_blank,
+        18,
+        st_early,
+        owned_informants=owned_full[:3],
+        est_round_power=4000,
+        next_est_target=1500,
+        reroll_cost=5,
+        rerolls_used=0,
+        max_rerolls=2,
+        keep_interest=True,
+    )
+    assert plan_save.buy_slots == ()
+    assert plan_save.should_reroll is False
+
+    st_rich_full = TableState(round_index=8, total_rounds=14, clues=32, informants_used=5, informants_cap=5, character_index=1)
+    plan_rich_rr = plan_shop_deterministic(
+        offers_blank,
+        32,
+        st_rich_full,
+        owned_informants=owned_full,
+        est_round_power=4000,
+        next_est_target=4000,
+        reroll_cost=5,
+        rerolls_used=0,
+        max_rerolls=2,
+        keep_interest=True,
+        allow_auto_sell=True,
+    )
+    assert plan_rich_rr.should_reroll is True
+
+    # 4) 持有火漆收藏家时，低价(<=3)消耗火漆主动购入喂成长乘算
+    owned_wax_col = [InformantEffect(name="火漆收藏家", raw_text="每使用火漆获得×0.1可信度", mult_cred=1.5)]
+    st_wc = TableState(round_index=8, total_rounds=14, clues=12, informants_used=4, informants_cap=5, wax_used=0, wax_cap=2, character_index=4)
+    plan_wc = plan_shop_deterministic(
+        [ShopOffer(0, "衰变", "摧毁 2 张手牌", price=3, kind="wax")],
+        12,
+        st_wc,
+        owned_informants=owned_wax_col,
+    )
+    assert plan_wc.buy_slots == (0,)
+
+
+def test_run_redvine_pure_deterministic_mode_zero_llm_calls(monkeypatch):
+    """ai_enabled=False 时端到端跑完商店决策：完全走本地固定算法，零 LLM 网络调用且自动跳过冷门饮品/低效火漆。"""
+    import svhp.activities.redvine.runner as rv_runner
+
+    def _forbid_llm(*_args, **_kwargs):
+        raise AssertionError("本地固定算法模式严禁调用 LLM 接口！")
+
+    monkeypatch.setattr(rv_runner, "plan_shop_with_ai", _forbid_llm)
+    monkeypatch.setattr(rv_runner, "decide_table_action_with_ai", _forbid_llm)
+    monkeypatch.setattr(rv_runner, "enhance_informant_effect_with_ai", _forbid_llm)
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    shop_ocr = _FakeOcr({
+        _roi_key("shop_title"): [_ocr_box("桌边服务", 510, 250)],
+        _roi_key("shop_footer"): [_ocr_box("更换 5", 748, 968), _ocr_box("下一回合", 1205, 967)],
+        _roi_key("shop_clues"): [_ocr_box("15", 360, 80)],
+        _roi_key("shop_informants"): [_ocr_box("1/5", 280, 220)],
+        _roi_key("shop_wax"): [_ocr_box("0/2", 1620, 410)],
+        tuple(round(float(v), 4) for v in SHOP_CARD_ROIS[0]): [
+            _ocr_box("孤独拉格", 480, 420),
+            _ocr_box("提升单牌等级", 480, 500),
+            _ocr_box("购买 3", 480, 620),
+        ],
+        tuple(round(float(v), 4) for v in SHOP_CARD_ROIS[1]): [
+            _ocr_box("顺与从", 1020, 420),
+            _ocr_box("打出顺子时×3可信度", 1020, 500),
+            _ocr_box("购买 8", 1020, 620),
+        ],
+    })
+    backend = DryRunInput()
+    ctx = BotContext(
+        _StaticSource(img),
+        ocr=shop_ocr,
+        input_backend=backend,
+        dry_run=False,
+        **_fast_time_kwargs(),
+    )
+    msg = run_redvine(
+        ctx,
+        RedvineConfig(entry_mode="table", ai_enabled=False, auto_speed_up=False),
+        max_steps=1,
+        single_step=True,
+    )
+    assert "[算法]" in msg
+    assert "顺与从" in msg
+    assert "孤独拉格" not in msg
+
+
+def test_1080p_slot5_partial_glow_and_full_height_bottom_edge_not_false_selected():
+    """回归 16:9 多分辨率（1080p / 2K / 4K）槽位 5 假弹起与底边贴缘完整牌高判别，验证比例无关性。"""
+    from svhp.activities.redvine.vision import (
+        _normalize_card_rect_and_selection,
+        _suppress_partial_glow_selections,
+        _unselected_baseline_bottom,
+        _unselected_baseline_top,
+    )
+
+    # 1) 分别按 1.0x (1080p)、1.33x (2K)、2.0x (4K) 等比缩放验证：完整牌高底边贴缘 + 顶边亮边拉高仍判假弹起
+    for scale in (1.0, 4.0 / 3.0, 2.0):
+        s = lambda v: int(round(v * scale))
+        b_top_v = float(s(74))
+        b_bot_v = float(s(248))
+        med_h_v = b_bot_v - b_top_v
+        thresh_v = max(26.0, med_h_v * 0.16)
+        adj, sel = _normalize_card_rect_and_selection(
+            (s(500), s(30), s(611), s(248)), b_top_v, b_bot_v, med_h_v, thresh_v, crop_h=s(250)
+        )
+        assert sel is False, f"scale={scale} failed"
+        assert adj == (s(500), s(74), s(611), s(248))
+
+        # 2) 同帧相对高度抑制在 1080p / 2K / 4K 下同样精准抑制半截亮边槽位 5
+        rects = [
+            (s(0), s(74), s(111), s(248)),
+            (s(111), s(12), s(222), s(186)),    # 真弹起
+            (s(222), s(12), s(333), s(186)),    # 真弹起
+            (s(333), s(74), s(444), s(248)),
+            (s(444), s(38), s(555), s(240)),    # 槽位 5 浅上移
+            (s(555), s(74), s(666), s(248)),
+            (s(666), s(74), s(777), s(248)),
+            (s(777), s(74), s(888), s(248)),
+        ]
+        b_top = _unselected_baseline_top(rects)
+        b_bot = _unselected_baseline_bottom(rects)
+        norm_rects = list(rects)
+        flags = [False, True, True, False, True, False, False, False]
+        _suppress_partial_glow_selections(norm_rects, flags, b_top, b_bot, b_bot - b_top)
+        assert flags == [False, True, True, False, False, False, False, False], f"scale={scale} failed"
+        assert norm_rects[4][1] >= s(66)
+
+
+def test_select_and_verify_cards_ignores_low_glow_extra_and_undoes_accidental_lift(monkeypatch):
+    """核验器防反选守卫：目标牌均已弹起时忽略明显偏低的槽位 5 亮边误检，绝不点击「纠偏取消」反手误选。"""
+    import svhp.activities.redvine.runner as rv_runner
+    from svhp.activities.redvine.rules import Card, HandCard
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    frame = CapturedFrame(image=img, client_image=img, transform=CanvasTransform.identity(1920, 1080), source="test")
+    hand_cards = [
+        HandCard(card=Card(14 - i, "star"), slot_index=i, rect=(526 + i * 111, 804, 637 + i * 111, 976), center=(581 + i * 111, 890))
+        for i in range(8)
+    ]
+    # 模拟点击槽位 1、2 后：槽位 1、2 真实弹起在 y=738..912 (cy=825)，槽位 5 被亮边误检为选中但 cy=868 (比目标低 43px!)
+    fake_slots = [
+        ((526, 804, 637, 976), "star", 0.9, False),
+        ((637, 738, 748, 912), "star", 0.9, True),
+        ((748, 738, 859, 912), "star", 0.9, True),
+        ((859, 804, 970, 976), "star", 0.9, False),
+        ((970, 760, 1081, 976), "star", 0.9, True),   # 槽位 5 cy=868 >= 825+20
+        ((1081, 804, 1192, 976), "star", 0.9, False),
+        ((1192, 804, 1303, 976), "star", 0.9, False),
+        ((1303, 804, 1414, 976), "star", 0.9, False),
+    ]
+    monkeypatch.setattr(rv_runner, "detect_card_slots", lambda *_a, **_kw: fake_slots)
+
+    backend = DryRunInput()
+    ctx = BotContext(_StaticSource(img), ocr=_FakeOcr({}), input_backend=backend, dry_run=False, **_fast_time_kwargs())
+    ok = rv_runner._select_and_verify_cards(
+        ctx,
+        frame,
+        hand_cards,
+        (1, 2),
+        {},
+        hand_roi=REDVINE_ROIS["hand_area"],
+        expected_count=8,
+    )
+    assert ok is True
+    # 仅应点击选中槽位 2、3 共 2 次，绝不得触发第 3 次点击（纠偏取消槽位 5）！
+    assert len(backend.actions) == 2

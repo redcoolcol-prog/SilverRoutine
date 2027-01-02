@@ -342,12 +342,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_samples = sub.add_parser("check-samples", help="离线批量校验 .tmp/samples/ 中的脱敏样本清单")
     p_samples.add_argument("--dir", default=None, help="样本目录（默认 .tmp/samples）")
+
+    from svhp.headless import add_headless_parser
+
+    add_headless_parser(sub)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     args = build_parser().parse_args(argv)
+    if args.cmd == "headless":
+        from svhp.headless import handle_headless
+
+        return handle_headless(args)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     handlers = {
         "doctor": _cmd_doctor,
         "windows": _cmd_windows,

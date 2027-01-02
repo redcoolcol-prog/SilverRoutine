@@ -6,8 +6,9 @@ import itertools
 import math
 import random
 import re
+import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from svhp.activities.redvine.rules import (
@@ -25,6 +26,8 @@ from svhp.activities.redvine.rules import (
     classify_shop_offer_kind,
     effective_xmult_score,
     informant_order_priority,
+    informant_role_tag,
+    parse_drink_upgrade,
     parse_informant_effect,
     rank_label,
     score_hand,
@@ -124,6 +127,170 @@ class ShopRecommendation:
     expected_interest: int
     should_reroll: bool
     reason: str
+
+
+@dataclass(frozen=True)
+class DeterministicShopPlan:
+    """一体化本地确定性商店决策结果（零 LLM 依赖，直接覆盖卖卡腾位/凑钱、买卡、刷新与流派指令）。"""
+
+    sell_owned_slots: tuple[int, ...] = ()  # 0-based 在场知情者槽位
+    buy_slots: tuple[int, ...] = ()  # 0-based 商店槽位，按推荐购买顺位
+    should_reroll: bool = False
+    directive: StrategyDirective = field(default_factory=StrategyDirective)
+    reason: str = ""
+    diag: str = ""
+    elapsed_ms: float = 0.0
+
+
+def synthesize_strategy_directive(
+    state: TableState,
+    owned_informants: Sequence[InformantEffect] = (),
+    *,
+    observed_hand_avgs: Mapping[str, int] | None = None,
+    deck_suit_counts: Mapping[str, int] | None = None,
+) -> StrategyDirective:
+    """基于在场知情者、饮品升级、实测牌型均分与角色机制，确定性推导本局流派指令（零 LLM 依赖）。"""
+    infs = list(owned_informants) if owned_informants else list(state.informants)
+    active = [e for e in infs if not e.conditional_uncertain]
+
+    has_four_suits = any(
+        e.condition_tag == "all_four_suits" and (e.mult_cred > 1.0 or e.add_cred > 0.0 or e.add_rumor > 0)
+        for e in active
+    )
+    has_flush_core = any(e.required_hand == "flush" and e.mult_cred > 1.0 for e in active)
+    has_suit_merge = any("视作同花色" in e.raw_text or "同盟" in e.name for e in infs)
+    has_wax_collector = any("火漆收藏家" in e.name or ("每使用" in e.raw_text and "火漆" in e.raw_text) for e in infs)
+    forbid_flush = has_four_suits and not has_flush_core
+
+    hand_weights: dict[str, float] = {}
+
+    def _add_hw(ht: str, w: float) -> None:
+        if ht in HARD_UNRELIABLE_HANDS and not any(e.required_hand == ht for e in active):
+            return
+        if forbid_flush and ht in ("flush", "straight_flush", "flush_house", "flush_five"):
+            return
+        hand_weights[ht] = hand_weights.get(ht, 0.0) + w
+
+    # 1) 在场知情者显式牌型要求权重最高
+    for e in active:
+        if e.required_hand:
+            tier_w = 5.0 if e.mult_cred > 1.0 else (2.5 if e.add_cred > 0 or e.add_rumor > 0 else 1.0)
+            _add_hw(e.required_hand, tier_w)
+            if e.required_hand == "three_of_a_kind":
+                _add_hw("full_house", tier_w * 0.65)
+            elif e.required_hand == "two_pair":
+                _add_hw("full_house", tier_w * 0.55)
+    if forbid_flush:
+        _add_hw("straight", 3.2)
+        _add_hw("full_house", 3.0)
+        _add_hw("two_pair", 2.4)
+
+    # 2) 饮品已升等级强化方向
+    for ht, lvl in state.hand_levels.items():
+        if lvl > 1:
+            _add_hw(ht, 1.4 * float(lvl - 1))
+    for ht, br in state.hand_bonus_rumor.items():
+        if br > 0:
+            _add_hw(ht, 1.2)
+    for ht, bc in state.hand_bonus_cred.items():
+        if bc > 0:
+            _add_hw(ht, 1.2)
+
+    # 3) 实机已实测高分牌型（自动锁定实测核弹牌型，例如两对≈3900）
+    if observed_hand_avgs:
+        ranked_obs = sorted(
+            ((ht, int(v)) for ht, v in observed_hand_avgs.items() if int(v) > 0),
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        if ranked_obs:
+            top_ht, top_val = ranked_obs[0]
+            _add_hw(top_ht, 3.8)
+            for ht, val in ranked_obs[1:3]:
+                if val >= top_val * 0.55:
+                    _add_hw(ht, 2.0)
+
+    # 4) 角色与规则破壁特性（06 库拉蒂月羽双花色 / 同盟合并花色）
+    if (state.character_index == 6 or has_suit_merge) and not forbid_flush:
+        _add_hw("flush", 3.8)
+        _add_hw("full_house", 2.2)
+
+    # 兜底常用高上限牌型
+    if not hand_weights:
+        if state.character_index == 6:
+            hand_weights = {"flush": 3.0, "full_house": 2.0}
+        else:
+            hand_weights = {"full_house": 2.5, "straight": 2.2, "flush": 2.0, "two_pair": 1.6}
+
+    target_hands = tuple(
+        ht for ht, _ in sorted(hand_weights.items(), key=lambda x: x[1], reverse=True)[:3]
+    )
+
+    # 目标花色
+    target_suit: str | None = None
+    if not forbid_flush:
+        suit_votes = [
+            e.required_suit
+            for e in active
+            if e.required_suit and (e.mult_cred > 1.0 or e.add_cred > 0.0 or e.add_rumor > 0)
+        ]
+        if len(set(suit_votes)) == 1:
+            target_suit = suit_votes[0]
+        elif deck_suit_counts and "flush" in target_hands and state.character_index != 6:
+            ranked_s = sorted(deck_suit_counts.items(), key=lambda x: x[1], reverse=True)
+            if len(ranked_s) >= 2 and ranked_s[0][1] >= ranked_s[1][1] + 4:
+                target_suit = ranked_s[0][0]
+
+    # 仅由真实知情者驱动 prefer_ranks / hold_ranks（绝不凭空乱填干扰弃牌）
+    pref_ranks: set[int] = set()
+    hold_ranks: set[int] = set()
+    for e in active:
+        if e.required_ranks:
+            pref_ranks.update(e.required_ranks)
+        if e.face_only:
+            pref_ranks.update((11, 12, 13))
+        if e.condition_tag == "held_rank" and e.hold_trigger_ranks:
+            hold_ranks.update(e.hold_trigger_ranks)
+        elif e.condition_tag == "held_face":
+            hold_ranks.update((11, 12, 13))
+    if state.character_index == 3:
+        pref_ranks.difference_update({11, 12, 13})
+        hold_ranks.difference_update({11, 12, 13})
+
+    prefer_zero_discard = any(
+        e.condition_tag == "zero_discards" and (e.mult_cred > 1.0 or e.add_cred > 0.0)
+        for e in active
+    )
+
+    if has_wax_collector:
+        wax_priority = "wax_collector"
+    elif "flush" in target_hands and not forbid_flush:
+        wax_priority = "suit_convert"
+    else:
+        wax_priority = "play_buff"
+
+    # 生成简洁可读流派名
+    xmult_eff = effective_xmult_score(infs)
+    tag_suffix = "乘算" if xmult_eff >= 1.0 else "加算"
+    if forbid_flush:
+        archetype = f"四花色{HAND_TYPE_NAMES_ZH.get(target_hands[0], '顺子')}{tag_suffix}"
+    elif state.character_index == 6 and "flush" in target_hands:
+        archetype = f"月羽同花{tag_suffix}"
+    elif target_hands:
+        head_zh = "/".join(HAND_TYPE_NAMES_ZH.get(h, h) for h in target_hands[:2])
+        archetype = f"{head_zh}{tag_suffix}"
+    else:
+        archetype = f"均衡{tag_suffix}"
+
+    return StrategyDirective(
+        archetype=archetype,
+        target_hands=target_hands,
+        target_suit=target_suit,
+        prefer_ranks=tuple(sorted(pref_ranks)),
+        hold_ranks=tuple(sorted(hold_ranks)),
+        prefer_zero_discard=prefer_zero_discard,
+        wax_priority=wax_priority,
+    )
 
 
 _EVEN_RANKS: frozenset[int] = frozenset({2, 4, 6, 8, 10})
@@ -625,6 +792,26 @@ def _evaluate_discard_options(
                 prob = _hypergeom_at_least(pop, outs, len(disc_candidates), 1)
                 label = "冲四条/三二互补" if max_len >= 3 else "冲三二互补/三条"
                 plans.append((disc_candidates, label, prob))
+                # 两对/三条主攻流派且手里仅 1 对时：额外评估「保对子 + 最高散牌（或仅保对子），弃最多 5 张杂牌」冲两对/三条
+                if (
+                    max_len == 2
+                    and len(top_two) == 1
+                    and ({"two_pair", "three_of_a_kind"} & dir_hands or state.hand_levels.get("two_pair", 1) >= 2)
+                ):
+                    unpaired = sorted(
+                        (i for i in range(n) if i not in keep_set and not hand[i].is_stone),
+                        key=_discard_priority_key,
+                        reverse=True,
+                    )
+                    if len(unpaired) >= 2:
+                        keep_pair_plus_hi = set(keep_set) | {unpaired[0]}
+                        disc_tp = _filter_disc(
+                            sorted((i for i in range(n) if i not in keep_pair_plus_hi), key=_discard_priority_key)
+                        )
+                        if disc_tp:
+                            outs_tp = rank_rem.get(main_rank, 0) + rank_rem.get(hand[unpaired[0]].rank, 0)
+                            prob_tp = _hypergeom_at_least(pop, outs_tp, len(disc_tp), 1)
+                            plans.append((disc_tp, "冲两对/三条", prob_tp))
 
     # 3.5) 四花色核心专属候选：保留覆盖不同花色的核心高牌/对子，弃掉重复花色的低散牌去追四花色三二互补/顺子
     if synergy.forbid_flush:
@@ -690,6 +877,8 @@ def _evaluate_discard_options(
         elif "顺子" in label and ("straight" in dir_hands or "straight_flush" in dir_hands):
             strat_mult *= 1.15
         elif "三二互补" in label and ({"full_house", "four_of_a_kind", "three_of_a_kind"} & dir_hands):
+            strat_mult *= 1.15
+        elif "两对" in label and ({"two_pair", "three_of_a_kind", "full_house"} & dir_hands):
             strat_mult *= 1.15
         elif "四花色" in label and synergy.forbid_flush:
             strat_mult *= 1.12
@@ -804,6 +993,7 @@ def recommend_action(
     protected_discard_keys: set[tuple[int, str]] | None = None,
     hold_keys: set[tuple[int, str]] | None = None,
     directive: StrategyDirective | None = None,
+    observed_hand_avgs: Mapping[str, int] | None = None,
 ) -> ActionRecommendation:
     """结合精算得分、火漆强化/留手保护、AI 战略指令与 52 张记牌器剩余牌库分布，给出最优出牌或弃牌建议。"""
     st = state or TableState()
@@ -915,6 +1105,8 @@ def recommend_action(
     #     禁止短路直出，继续评估弃牌去追能触发乘算核的牌型！
     needed_per_play = gap / max(1, st.plays_left) if gap > 0 else 0.0
     missed_xmult = _missed_core_xmult(best_play.cards, bd, st, inf_list)
+    top_obs_avg = max((int(v) for v in (observed_hand_avgs or {}).values()), default=0)
+    cur_ht_obs = int((observed_hand_avgs or {}).get(bd.hand_type, 0))
     if bd.hand_type in ("flush_five", "flush_house", "five_of_a_kind", "straight_flush", "four_of_a_kind"):
         return ActionRecommendation(
             action="play",
@@ -926,9 +1118,19 @@ def recommend_action(
             reason=f"已成{bd.hand_name}（预计 {eff_best_score} 分），直接出牌拿高分并省弃牌",
             alternatives=alts,
         )
+    # 若该成型顺子/同花明显弱于实测主攻核弹牌型且低于均需，不盲目短路直出，交由弃牌期望评估冲主攻牌型
+    off_archetype_weak_formed = (
+        gap > 0
+        and top_obs_avg > 0
+        and eff_best_score < needed_per_play
+        and eff_best_score < int(round(top_obs_avg * 0.45))
+    )
     can_fast_play_formed = (
         gap <= 0
-        or (eff_best_score >= needed_per_play if missed_xmult else eff_best_score >= needed_per_play * 0.75)
+        or (
+            not off_archetype_weak_formed
+            and (eff_best_score >= needed_per_play if missed_xmult else eff_best_score >= needed_per_play * 0.75)
+        )
     )
     if bd.hand_type in ("full_house", "flush", "straight") and can_fast_play_formed:
         return ActionRecommendation(
@@ -942,9 +1144,11 @@ def recommend_action(
             alternatives=alts,
         )
 
-    # 04 边沁专属机制：回合结束剩余出牌/弃牌直接换秘密线索且无利息；
-    # 若当前任意牌型已足额达到本关均需分（>= 1.05×均需）且至少还能稳出 2 手，优先直接出牌省弃牌赚线索！
-    if st.character_index == 4 and gap > 0 and eff_best_score >= needed_per_play * 1.05:
+    # 通用达标直出（从 599 次历史 DeepSeek 胜局牌桌决策提炼）：
+    # 1) 04 边沁：剩余出牌/弃牌直接换线索，任意牌型 >= 1.05×均需 立刻直出省弃牌；
+    # 2) 其他角色：在无零弃牌强制要求且未漏触发条件乘算核时，若当前牌型（如两对/三条/高分成对）
+    #    本身已 >= 1.05×均需（或两对/三条 >= 0.92×均需且接近本局最高实测主攻牌型），稳健直出省弃牌！
+    if st.character_index == 4 and gap > 0 and not want_zero_discard and eff_best_score >= needed_per_play * 1.05:
         return ActionRecommendation(
             action="play",
             indices=best_play.indices,
@@ -953,6 +1157,46 @@ def recommend_action(
             hand_name=bd.hand_name,
             estimated_score=eff_best_score,
             reason=f"边沁机制省弃牌赚线索：当前{bd.hand_name}预计 {eff_best_score} 分 ≥ 均需 {int(needed_per_play)}，直接出牌",
+            alternatives=alts,
+        )
+    pace_met_direct = (
+        gap > 0
+        and not want_zero_discard
+        and not missed_xmult
+        and (
+            int(st.round_index) >= 3
+            or top_obs_avg > 0
+            or int(st.hand_levels.get(bd.hand_type, 1)) >= 2
+            or int(st.discards_left) <= 1
+        )
+        and (
+            (
+                bd.hand_type in ("two_pair", "three_of_a_kind")
+                and (
+                    eff_best_score >= needed_per_play * 1.05
+                    or (
+                        top_obs_avg > 0
+                        and cur_ht_obs >= int(round(top_obs_avg * 0.80))
+                        and eff_best_score >= needed_per_play * 0.92
+                    )
+                )
+            )
+            or (
+                bd.hand_type == "one_pair"
+                and eff_best_score >= needed_per_play * 1.15
+                and (top_obs_avg <= 0 or eff_best_score >= int(round(top_obs_avg * 0.55)))
+            )
+        )
+    )
+    if pace_met_direct:
+        return ActionRecommendation(
+            action="play",
+            indices=best_play.indices,
+            cards=best_play.cards,
+            hand_type=bd.hand_type,
+            hand_name=bd.hand_name,
+            estimated_score=eff_best_score,
+            reason=f"当前{bd.hand_name}预计 {eff_best_score} 分已达本关均需 {int(needed_per_play)}，直接出牌省弃牌",
             alternatives=alts,
         )
 
@@ -974,8 +1218,8 @@ def recommend_action(
         if bd.hand_type in ("full_house", "flush", "straight"):
             if is_last_play_lethal_miss:
                 allow_break_formed = exp_after > eff_best_score or (missed_xmult and prob >= 0.12)
-            elif missed_xmult and gap > 0 and eff_best_score < needed_per_play:
-                allow_break_formed = exp_after >= eff_best_score * 1.15 and prob >= 0.20
+            elif (missed_xmult or off_archetype_weak_formed) and gap > 0 and eff_best_score < needed_per_play:
+                allow_break_formed = exp_after >= eff_best_score * 1.15 and prob >= 0.18
             else:
                 allow_break_formed = exp_after >= eff_best_score * 1.45 and prob >= 0.30
             if not allow_break_formed:
@@ -1190,7 +1434,7 @@ def _score_single_offer(
 
     elif kind == "drink":
         score = 7.5
-        matched_htype = _match_hand_keyword(combo)
+        matched_htype = parse_drink_upgrade(offer.name, offer.text)[0] or _match_hand_keyword(combo)
         if matched_htype is not None:
             w = HAND_FREQUENCY_WEIGHT.get(matched_htype, 1.0)
             score *= w
@@ -1557,3 +1801,557 @@ def should_sell_for_shop_upgrade(
     owned_val = score_owned_informant(owned_effect, rarity_text=owned_rarity)
     # 明确上位替代（新卡权重至少高出旧卡 min_gain 分），即可果断卖弱换强！
     return (float(new_offer_score) >= owned_val + float(min_gain)), owned_val
+
+
+def _is_fated_informant(eff: InformantEffect) -> bool:
+    return "宿命" in eff.raw_text or "无法卖出" in eff.raw_text
+
+
+def _score_offer_for_deterministic_plan(
+    offer: ShopOffer,
+    state: TableState,
+    owned_informants: Sequence[InformantEffect],
+    synergy: _SynergyProfile,
+    directive: StrategyDirective,
+    *,
+    keep_interest: bool,
+    budget: int,
+    urgent_power_gap: bool,
+    allow_auto_sell: bool,
+    observed_hand_avgs: Mapping[str, int] | None = None,
+    ignore_full_slot: bool = False,
+) -> tuple[float, str, int]:
+    """按 311 次历史胜局商店数据精炼的确定性商品打分器，返回 ``(分值, 理由, 知情者层级 0..3/-1)``。"""
+    if offer.sold_out or offer.price < 0:
+        return 0.0, "已售罄", -1
+    kind = offer.kind if offer.kind != "unknown" else classify_shop_offer_kind(offer.name, offer.text)
+    combo = f"{offer.name} {offer.text}"
+    norm = combo.replace("×", "x").replace("✕", "x").replace("X", "x").replace("*", "x").replace(" ", "")
+    has_wax_collector = any(
+        "火漆收藏家" in e.name or ("每使用" in e.raw_text and "火漆" in e.raw_text)
+        for e in owned_informants
+    )
+    xmult_eff = effective_xmult_score(owned_informants)
+    target_xmult = 2.5 if (int(state.character_index) == 2 and int(state.informants_cap) >= 6) else 2.0
+
+    if kind == "informant":
+        eff = parse_informant_effect(offer.name, offer.text)
+        tier = informant_order_priority(eff)[0]
+        role = informant_role_tag(eff)
+        # 角色与流派硬互斥过滤
+        if state.character_index == 3 and (
+            eff.face_only or (eff.required_ranks and all(r in (11, 12, 13) for r in eff.required_ranks))
+        ):
+            return 1.5, "03劳伦无人物牌避坑", tier
+        if state.character_index == 6 and eff.required_suit in ("star", "rose"):
+            return 1.5, "06库拉蒂禁星/玫卡避坑", tier
+        if synergy.forbid_flush and eff.required_hand == "flush" and tier < 2:
+            return 2.0, "与四花色核互斥", tier
+
+        probe_st = state
+        if ignore_full_slot and state.informants_used >= state.informants_cap:
+            probe_st = TableState(
+                my_score=state.my_score,
+                target_score=state.target_score,
+                round_index=state.round_index,
+                total_rounds=state.total_rounds,
+                clues=budget,
+                informants_used=max(0, state.informants_cap - 1),
+                informants_cap=state.informants_cap,
+                wax_used=state.wax_used,
+                wax_cap=state.wax_cap,
+                character_index=state.character_index,
+                hand_levels=dict(state.hand_levels),
+                hand_bonus_rumor=dict(state.hand_bonus_rumor),
+                hand_bonus_cred=dict(state.hand_bonus_cred),
+                informants=list(owned_informants),
+            )
+        base_sc, base_reason = _score_single_offer(
+            offer,
+            probe_st,
+            keep_interest=keep_interest and not urgent_power_gap,
+            budget=budget,
+        )
+        # 结合实机高胜率核心与流派协同做精调
+        if tier >= 2:
+            base_sc = max(base_sc, 28.0 if tier >= 3 else 22.0)
+        if eff.required_hand and eff.required_hand in directive.target_hands:
+            base_sc += 4.5
+        if eff.required_suit and directive.target_suit and eff.required_suit == directive.target_suit:
+            base_sc += 3.5
+        if state.character_index == 6 and ("同盟" in offer.name or "视作同花色" in norm):
+            base_sc = max(base_sc, 32.0)
+        if state.character_index == 5 and state.informants_cap <= 4 and tier < 2 and state.informants_used >= 2:
+            # 05 尔阁仅 4 槽，已有 2 张起步卡后严格留槽给乘算核
+            base_sc = min(base_sc, 4.2)
+
+        # 禁卖模式（allow_auto_sell=False）中后期最后 1~2 空槽严禁普通白板/经济占死
+        rem_slots = max(0, int(state.informants_cap) - int(state.informants_used))
+        if (
+            not allow_auto_sell
+            and int(state.round_index) >= 4
+            and rem_slots <= 2
+            and xmult_eff < target_xmult
+            and tier < 2
+            and role in ("白板", "经济")
+        ):
+            return 2.5, "禁卖留最后空槽给乘算核", tier
+        return base_sc, base_reason, tier
+
+    if kind == "drink":
+        matched_ht = parse_drink_upgrade(offer.name, offer.text)[0] or _match_hand_keyword(combo)
+        inf_hands = {e.required_hand for e in owned_informants if e.required_hand}
+        # 硬规则：冷门难抽牌型（单牌/四条/同花顺等，历史 0/128 买入）无专属知情者时坚决拒买
+        if matched_ht in HARD_UNRELIABLE_HANDS and matched_ht not in inf_hands:
+            return 1.5, f"冷门难抽饮品({HAND_TYPE_NAMES_ZH.get(matched_ht, matched_ht)})跳过", -1
+        # 与四花色核互斥时禁买同花饮品
+        if matched_ht == "flush" and synergy.forbid_flush:
+            return 1.5, "与四花色核互斥跳过同花饮品", -1
+
+        top_obs = sorted(
+            ((ht, int(v)) for ht, v in (observed_hand_avgs or {}).items() if int(v) > 0),
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        top_obs_hands = {ht for ht, _ in top_obs[:2]}
+        upgraded_hands = {
+            ht
+            for ht, lvl in state.hand_levels.items()
+            if lvl > 1 or state.hand_bonus_rumor.get(ht, 0) > 0 or state.hand_bonus_cred.get(ht, 0.0) > 0
+        }
+
+        if matched_ht == "one_pair":
+            # 历史买入率仅 15%：仅当成对为主攻牌型/已升级/顶流实测时买入
+            if matched_ht in directive.target_hands or matched_ht in inf_hands or matched_ht in upgraded_hands:
+                sc = 11.0
+                reason = "强化主攻成对饮品"
+            else:
+                sc = 3.8
+                reason = "非主攻成对饮品跳过"
+        elif matched_ht in ("full_house", "flush", "straight", "two_pair", "three_of_a_kind"):
+            sc = 8.5 * HAND_FREQUENCY_WEIGHT.get(matched_ht, 1.0)
+            if matched_ht in inf_hands:
+                sc += 6.5
+                reason = f"契合知情者强化{HAND_TYPE_NAMES_ZH[matched_ht]}"
+            elif matched_ht in directive.target_hands or matched_ht in top_obs_hands:
+                sc += 5.0
+                reason = f"强化主攻{HAND_TYPE_NAMES_ZH[matched_ht]}"
+            elif matched_ht in upgraded_hands:
+                sc += 3.5
+                reason = f"连升{HAND_TYPE_NAMES_ZH[matched_ht]}"
+            else:
+                reason = f"常用高上限{HAND_TYPE_NAMES_ZH[matched_ht]}饮品"
+            if state.character_index == 6 and matched_ht == "flush":
+                sc += 5.5
+        else:
+            sc = 6.0
+            reason = "常规拉格饮品"
+
+        # R1~R3 非 04 边沁资金紧张且知情者未满槽：非直接匹配知情者的付费饮品不破 5 线索利息线
+        if (
+            int(state.round_index) <= 3
+            and state.character_index != 4
+            and keep_interest
+            and not urgent_power_gap
+            and offer.price > 0
+            and state.informants_used < state.informants_cap
+            and matched_ht not in inf_hands
+            and budget < 15
+            and (budget - offer.price) < (budget // 5) * 5
+        ):
+            sc = min(sc, 3.8)
+            reason = "R1-R3保息跳过非核心饮品"
+        return sc, reason, -1
+
+    if kind == "wax":
+        if state.wax_used >= state.wax_cap:
+            return 1.0, f"火漆槽位已满({state.wax_used}/{state.wax_cap})", -1
+        # 角色/流派互斥花色染色避坑
+        is_star_or_rose_dye = any(kw in norm for kw in ("雪花", "星辰", "八芒星", "蔷薇", "玫瑰", "红藤")) and any(
+            kw in norm for kw in ("转换为", "变为", "转化", "结晶", "生息")
+        )
+        is_any_dye = any(kw in norm for kw in ("转换为", "变为", "转化")) and any(
+            kw in norm for kw in ("雪花", "羽毛", "蔷薇", "月牙", "花色", "玫瑰")
+        )
+        if state.character_index == 6 and (is_star_or_rose_dye or "结晶" in offer.name or "生息" in offer.name):
+            return 1.5, "06库拉蒂禁买星/玫染色火漆", -1
+        if synergy.forbid_flush and (is_any_dye or "振翅" in offer.name or "结晶" in offer.name or "生息" in offer.name):
+            return 1.5, "与四花色核互斥跳过单色染色火漆", -1
+
+        is_clue_double = any(kw in norm for kw in ("线索数量加倍", "线索加倍", "线索翻倍", "溢流"))
+        # 按 311 次历史商店实测买入率分层：
+        # Tier S（50% 买入）：献礼(×2) / 取悦(×1.5)
+        if any(kw in norm for kw in ("献礼", "献身", "x2可信度", "取悦", "愉悦", "x1.5可信度")):
+            sc = 14.8
+            reason = "Tier-S倍率强化火漆"
+        elif is_clue_double:
+            sc = 14.2 if budget >= 12 else 4.2
+            reason = "Tier-A线索翻倍火漆" if budget >= 12 else "存款过低暂不买翻倍火漆"
+        elif any(kw in norm for kw in ("熄迹", "蛰伏")):
+            sc = 11.8
+            reason = "Tier-A留手倍率火漆"
+        elif any(kw in norm for kw in ("炼金", "形变", "任意花色")):
+            sc = 10.8 if (synergy.forbid_flush or "flush" in directive.target_hands) else 8.0
+            reason = "Tier-A万能花色火漆"
+        elif is_any_dye or "振翅" in offer.name:
+            sc = 12.2 if ("flush" in directive.target_hands or state.character_index == 6) else 4.5
+            reason = "Tier-A同花染色火漆" if sc >= 10.0 else "非同花流跳过染色火漆"
+        elif has_wax_collector and offer.price <= 3:
+            sc = 11.5
+            reason = "低价火漆喂火漆收藏家成长乘算"
+        elif offer.price == 0:
+            sc = 8.0
+            reason = "免费火漆白拿"
+        else:
+            # 历史 0~4% 买入率的低效消耗火漆（衰变/生息/机遇/枷锁/威慑/升格/嬗变）默认跳过省钱
+            sc = 3.6
+            reason = "低效消耗火漆跳过省钱"
+
+        low_clue_wax_floor = 15 if (keep_interest and state.character_index != 4) else 8
+        if (
+            offer.price > 0
+            and not is_clue_double
+            and not has_wax_collector
+            and budget < low_clue_wax_floor
+            and state.informants_used < state.informants_cap
+        ):
+            sc = min(sc, 3.8)
+            reason = "低存款省钱留给知情者"
+        return sc, reason, -1
+
+    return 2.0, "未识别品类谨慎跳过", -1
+
+
+def plan_shop_deterministic(
+    offers: Sequence[ShopOffer],
+    clues: int,
+    state: TableState,
+    *,
+    owned_informants: Sequence[InformantEffect] = (),
+    deck_suit_counts: Mapping[str, int] | None = None,
+    est_round_power: int = 0,
+    next_est_target: int = 0,
+    urgent_power_gap: bool = False,
+    observed_hand_avgs: Mapping[str, int] | None = None,
+    reroll_cost: int = 5,
+    rerolls_used: int = 0,
+    max_rerolls: int = 2,
+    keep_interest: bool = True,
+    allow_auto_sell: bool = True,
+) -> DeterministicShopPlan:
+    """一体化本地确定性商店战略大脑（零 LLM 依赖，<2ms）。
+
+    严格融合 311 次历史胜局商店规律与实机护栏：
+    - 统一产出卖卡腾位/凑钱 + 购卡顺位 + 刷新决策 + 流派指令；
+    - 严禁未满槽且预算充足时白卖知情者；严禁卖宿命或卖乘算核换普通卡；
+    - 早中期战力稳过下关且未满 25 息前严禁空刷；超额(>25)/04 无息/后期缺乘算/危急期积极刷新（含满槽换代刷新）。
+    """
+    t0 = time.perf_counter()
+    budget = max(0, int(clues))
+    infs = list(owned_informants) if owned_informants else list(state.informants)
+    directive = synthesize_strategy_directive(
+        state,
+        infs,
+        observed_hand_avgs=observed_hand_avgs,
+        deck_suit_counts=deck_suit_counts,
+    )
+    synergy = _build_synergy_profile(infs, directive)
+
+    no_interest = int(state.character_index) == 4
+    effective_keep_interest = bool(keep_interest) and not no_interest
+    target_xmult = 2.5 if (int(state.character_index) == 2 and int(state.informants_cap) >= 6) else 2.0
+    owned_xmult_eff = effective_xmult_score(infs)
+    late_lack_xmult = int(state.round_index) >= 7 and owned_xmult_eff < target_xmult
+    early_power_safe = (
+        not no_interest
+        and effective_keep_interest
+        and not urgent_power_gap
+        and int(state.round_index) <= 6
+        and int(next_est_target) > 0
+        and int(est_round_power) >= int(round(next_est_target * 1.25))
+    )
+
+    # 1) 评估全部商品（允许探测满槽换购时的知情者真实权重）
+    evaluated: list[tuple[ShopOffer, str, float, str, int]] = []
+    for off in offers:
+        if off.sold_out or off.price < 0:
+            continue
+        kind = off.kind if off.kind != "unknown" else classify_shop_offer_kind(off.name, off.text)
+        sc, reason, tier = _score_offer_for_deterministic_plan(
+            off,
+            state,
+            infs,
+            synergy,
+            directive,
+            keep_interest=effective_keep_interest,
+            budget=budget,
+            urgent_power_gap=urgent_power_gap,
+            allow_auto_sell=allow_auto_sell,
+            observed_hand_avgs=observed_hand_avgs,
+            ignore_full_slot=allow_auto_sell,
+        )
+        evaluated.append((off, kind, sc, reason, tier))
+
+    # 按品类顺位（知情者优先 -> 饮品 -> 火漆）+ 核心层级 + 得分 + 性价比降序
+    evaluated.sort(
+        key=lambda x: (
+            _shop_kind_priority(x[1]),
+            x[4] >= 2,
+            x[2],
+            x[2] / max(1, int(x[0].price)),
+        ),
+        reverse=True,
+    )
+
+    # 预先列出所有可出售的非宿命旧卡（按保留价值从低到高排序）
+    sellable_owned: list[tuple[int, InformantEffect, int, float, str]] = []
+    if allow_auto_sell and infs:
+        for idx, eff in enumerate(infs):
+            if _is_fated_informant(eff):
+                continue
+            otier = informant_order_priority(eff)[0]
+            oval = score_owned_informant(eff)
+            orole = informant_role_tag(eff)
+            sellable_owned.append((idx, eff, otier, oval, orole))
+        sellable_owned.sort(key=lambda x: (x[2], x[3]))
+
+    def _pick_sell_candidate(
+        new_tier: int,
+        new_score: float,
+        used_sell_idxs: set[int],
+        *,
+        for_cash_only: bool = False,
+    ) -> int | None:
+        """挑选一张最弱且符合安全红线的可售旧卡。"""
+        for idx, _eff, otier, oval, orole in sellable_owned:
+            if idx in used_sell_idxs:
+                continue
+            # 严禁卖乘算核去换非乘算卡
+            if otier >= 2 and new_tier < 2:
+                continue
+            if new_tier >= 2:
+                # 买乘算核/规则破壁：允许卖非宿命白板/经济/低分强加算(Tier<2)，或极高收益替换同级弱卡
+                if otier < 2:
+                    if not for_cash_only or oval < 25.0 or new_score >= oval + 8.0:
+                        return idx
+                elif otier == 2 and new_tier >= 3 and new_score >= oval + 14.0:
+                    return idx
+            else:
+                # 买非乘算卡：仅满槽换代时允许卖明显更弱的白板或后期经济卡
+                if for_cash_only:
+                    continue
+                if otier < 2 and (orole == "经济" and int(state.round_index) >= 8 or new_score >= oval + 8.0):
+                    return idx
+        return None
+
+    rem_clues = budget
+    inf_used = max(0, int(state.informants_used))
+    inf_cap = max(1, int(state.informants_cap))
+    wax_used = max(0, int(state.wax_used))
+    wax_cap = max(0, int(state.wax_cap))
+
+    sell_slots: list[int] = []
+    sell_set: set[int] = set()
+    buy_slots: list[int] = []
+    buy_reasons: list[str] = []
+    bought_xmult = False
+    bought_inf_cnt = 0
+    sim_owned: list[InformantEffect] = list(infs)
+
+    for off, kind, sc, reason, tier in evaluated:
+        min_buy_score = 4.5 if off.price == 0 else (10.0 if urgent_power_gap else 5.0)
+        if sc < min_buy_score:
+            continue
+        if kind == "wax" and wax_used >= wax_cap:
+            continue
+        if urgent_power_gap and off.price > 0 and kind == "wax" and sc < 13.5:
+            continue
+
+        # 计算当前动态利息守线
+        if effective_keep_interest and not urgent_power_gap:
+            if rem_clues >= 25:
+                step_reserve = 25
+            elif rem_clues >= 10 or (rem_clues >= 5 and inf_used >= 1):
+                step_reserve = (rem_clues // 5) * 5
+            else:
+                step_reserve = 0
+        elif urgent_power_gap and not no_interest:
+            step_reserve = 10 if rem_clues >= 15 else 0
+        else:
+            step_reserve = 0
+
+        if kind == "informant":
+            need_slot = inf_used >= inf_cap
+            need_cash = off.price > rem_clues
+            planned_sells: list[int] = []
+
+            if need_slot or need_cash:
+                if not allow_auto_sell:
+                    continue
+                # 严禁为普通低分卡卖卡腾位
+                if need_slot and tier < 2 and sc < 13.5:
+                    continue
+                if need_cash and not need_slot and (tier < 2 or off.price > rem_clues + 4):
+                    continue
+                # 先腾 1 槽（若满槽），再按需补足 1~2 线索差额（绝不多卖）
+                trial_used = set(sell_set)
+                trial_clues = rem_clues
+                if need_slot:
+                    cand_s = _pick_sell_candidate(tier, sc, trial_used, for_cash_only=False)
+                    if cand_s is None:
+                        continue
+                    planned_sells.append(cand_s)
+                    trial_used.add(cand_s)
+                    trial_clues += 2
+                while trial_clues < off.price and len(planned_sells) < 2 and tier >= 2:
+                    cand_s = _pick_sell_candidate(tier, sc, trial_used, for_cash_only=True)
+                    if cand_s is None:
+                        break
+                    planned_sells.append(cand_s)
+                    trial_used.add(cand_s)
+                    trial_clues += 2
+                if trial_clues < off.price:
+                    continue
+                # 再次核验：非必要不卖卡（买 1 卖多仅允许为了凑钱买乘算核）
+                after_clues = trial_clues - off.price
+            else:
+                after_clues = rem_clues - off.price
+
+            # 保息检查（破息仅允许 T0/T1 核心、前 2 张起步卡或免费卡）
+            if (
+                off.price > 0
+                and step_reserve > 0
+                and rem_clues >= step_reserve
+                and after_clues < step_reserve
+            ):
+                inf_thresh = 10.0 if urgent_power_gap else 13.5
+                is_exceptional = (
+                    tier >= 2
+                    or sc >= inf_thresh
+                    or (inf_used == 0 and sc >= 5.5)
+                    or (inf_used < 2 and sc >= 7.0)
+                )
+                if not is_exceptional:
+                    continue
+
+            # 确认执行卖卡与购入
+            for s_idx in planned_sells:
+                sell_slots.append(s_idx)
+                sell_set.add(s_idx)
+                rem_clues += 2
+                inf_used = max(0, inf_used - 1)
+            rem_clues -= off.price
+            inf_used = min(inf_cap, inf_used + 1)
+            buy_slots.append(int(off.slot_index))
+            buy_reasons.append(f"买{off.name}({reason})")
+            bought_inf_cnt += 1
+            if tier >= 2:
+                bought_xmult = True
+            sim_owned = [eff for ix, eff in enumerate(infs) if ix not in sell_set]
+            sim_owned.append(parse_informant_effect(off.name, off.text))
+            continue
+
+        # 饮品 / 火漆：绝不卖知情者去买
+        if off.price > rem_clues:
+            continue
+        after_clues = rem_clues - off.price
+        is_wax_clue_double = kind == "wax" and any(kw in off.text for kw in ("线索数量加倍", "线索加倍", "线索翻倍", "溢流"))
+        if (
+            off.price > 0
+            and step_reserve > 0
+            and rem_clues >= step_reserve
+            and after_clues < step_reserve
+        ):
+            drink_thresh = 9.0 if urgent_power_gap else 11.5
+            is_exceptional = (
+                (kind == "drink" and sc >= drink_thresh and off.price <= 4)
+                or (is_wax_clue_double and rem_clues >= 12)
+                or (kind == "wax" and sc >= 14.5 and rem_clues >= 18)
+            )
+            if not is_exceptional:
+                continue
+
+        rem_clues = after_clues
+        if kind == "wax":
+            wax_used += 1
+        buy_slots.append(int(off.slot_index))
+        buy_reasons.append(f"买{off.name}({reason})")
+
+    # 2) 硬护栏复核：若空槽和预算均已足够（理论上上面已保证，此处兜底绝不出现未满槽白卖）
+    if sell_slots:
+        free_init = max(0, inf_cap - max(0, int(state.informants_used)))
+        total_buy_cost = sum(
+            max(0, int(o.price)) for o in offers if int(o.slot_index) in buy_slots
+        )
+        cash_short = max(0, total_buy_cost - budget)
+        need_cash_cnt = (cash_short + 1) // 2 if cash_short > 0 else 0
+        need_slot_cnt = max(0, bought_inf_cnt - free_init)
+        max_sells = max(need_slot_cnt, need_cash_cnt) if bought_inf_cnt > 0 else 0
+        if len(sell_slots) > max_sells:
+            sell_slots = sell_slots[:max_sells]
+            sell_set = set(sell_slots)
+            rem_clues = budget + len(sell_slots) * 2 - total_buy_cost
+            inf_used = max(0, int(state.informants_used) - len(sell_slots)) + bought_inf_cnt
+
+    # 3) 刷新决策（对齐实机 146/311 高胜率刷新规律：支持买饮品后再刷与满槽换代刷新）
+    sim_xmult_eff = effective_xmult_score(sim_owned)
+    has_sellable_weak_for_xmult = bool(
+        allow_auto_sell
+        and any(idx not in sell_set and otier < 2 for idx, _e, otier, _ov, _or in sellable_owned)
+    )
+    can_gain_xmult = (inf_used < inf_cap) or has_sellable_weak_for_xmult
+    min_after_reroll = 2 if (urgent_power_gap or late_lack_xmult) else 6
+    can_afford_reroll = (
+        int(rerolls_used) < int(max_rerolls)
+        and rem_clues >= int(reroll_cost) + min_after_reroll
+    )
+
+    should_reroll = False
+    diag_parts: list[str] = []
+    if can_afford_reroll and not bought_xmult:
+        if early_power_safe and (rem_clues - int(reroll_cost)) < 25:
+            should_reroll = False
+            diag_parts.append(f"优先攒满息({rem_clues}<25+{reroll_cost})")
+        elif urgent_power_gap:
+            should_reroll = True
+        elif late_lack_xmult and can_gain_xmult:
+            should_reroll = True
+        elif no_interest and (can_gain_xmult or sim_xmult_eff < target_xmult):
+            should_reroll = True
+        elif rem_clues >= 25 + int(reroll_cost) and (can_gain_xmult or sim_xmult_eff < target_xmult):
+            should_reroll = True
+
+    # 若买了卡后更新一次流派指令（反映刚入手的新核心）
+    if bought_inf_cnt > 0:
+        directive = synthesize_strategy_directive(
+            state,
+            sim_owned,
+            observed_hand_avgs=observed_hand_avgs,
+            deck_suit_counts=deck_suit_counts,
+        )
+
+    summary_bits: list[str] = []
+    if sell_slots:
+        sold_names = "/".join(infs[i].name for i in sell_slots if i < len(infs))
+        summary_bits.append(f"卖{sold_names}腾位")
+    if buy_reasons:
+        summary_bits.append("，".join(buy_reasons))
+    if should_reroll:
+        tag = "危急破息刷新" if urgent_power_gap else ("缺乘算刷新" if late_lack_xmult else "超额线索刷新")
+        summary_bits.append(f"{tag}找乘算核(余{rem_clues})")
+    elif not summary_bits:
+        if effective_keep_interest and rem_clues >= 5:
+            summary_bits.append(f"留{rem_clues}线索吃利息+{_interest_for_clues(rem_clues)}")
+        else:
+            summary_bits.append(f"本页无高性价比目标(余{rem_clues}线索)")
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return DeterministicShopPlan(
+        sell_owned_slots=tuple(sell_slots),
+        buy_slots=tuple(buy_slots),
+        should_reroll=should_reroll,
+        directive=directive,
+        reason="；".join(summary_bits),
+        diag="; ".join(diag_parts),
+        elapsed_ms=elapsed_ms,
+    )

@@ -12,6 +12,7 @@ PlayMode = Literal["full_run", "floor1_farm"]
 DoorPreset = Literal["combat_steady", "combat_high", "supply_fast"]
 CardStrategy = Literal["smart_damage", "smart", "smart_survival", "first"]
 IncentiveMode = Literal["skip", "single", "double"]
+CombatPreset = Literal["general", "cinderella", "heavy_loop"]
 
 VALID_START_MODES: tuple[str, ...] = ("navigate", "in_game")
 VALID_PLAY_MODES: tuple[str, ...] = ("full_run", "floor1_farm")
@@ -19,6 +20,13 @@ VALID_TIERS: tuple[str, ...] = ("辉煌岁月层级", "窃语与秘辛层级", "
 VALID_DOOR_PRESETS: tuple[str, ...] = ("combat_steady", "combat_high", "supply_fast")
 VALID_CARD_STRATEGIES: tuple[str, ...] = ("smart_damage", "smart", "smart_survival", "first")
 VALID_INCENTIVE_MODES: tuple[str, ...] = ("skip", "single", "double")
+VALID_COMBAT_PRESETS: tuple[str, ...] = ("general", "cinderella", "heavy_loop")
+
+COMBAT_PRESET_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("general", "通用主控（普攻 + E/Q 常规循环）"),
+    ("cinderella", "灰姑娘（高覆盖平A+重击；开Q 22s 锁防提前退出，不乱按E）"),
+    ("heavy_loop", "重击型主控（3A + 长按重击 + E/Q 循环）"),
+)
 
 PLAY_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("full_run", "完整爬塔通关（1/12 → 12/12 退房离店连刷）"),
@@ -38,9 +46,9 @@ DOOR_PRIORITY_TABLE: dict[str, tuple[str, ...]] = {
 }
 
 CARD_STRATEGY_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("smart_damage", "输出优先（主控适配 + 伤害/暴击/攻击/易伤/破盾 + 高稀有度）"),
-    ("smart", "均衡智能（默认，主控适配 + 综合输出/生存权重 + 高稀有度）"),
-    ("smart_survival", "稳健生存（主控适配 + 护盾/生命/回复/减伤/化解 + 高稀有度）"),
+    ("smart_damage", "输出优先（金 > 紫 > 蓝，同品质优先输出）"),
+    ("smart", "均衡智能（金 > 紫 > 蓝，同品质兼顾输出和生存）"),
+    ("smart_survival", "稳健生存（金 > 紫 > 蓝，同品质优先生存）"),
     ("first", "极速固定选第 1 张"),
 )
 
@@ -77,7 +85,9 @@ class HilbertConfig:
     auto_claim_rewards: bool = True
     auto_defend: bool = True
     ensure_simplified_combat: bool = True
-    helper_skill_interval_s: float = 5.0
+    combat_preset: str = "general"
+    build_profile: str = "auto"
+    helper_skill_interval_s: float = 3.0
     round_timeout_s: float = 900.0
     nav_timeout_s: float = 40.0
 
@@ -98,6 +108,10 @@ class HilbertConfig:
             raise ValueError(f"无效的选卡策略 {self.card_strategy!r}")
         if self.incentive_mode not in VALID_INCENTIVE_MODES:
             raise ValueError(f"无效的住宿激励策略 {self.incentive_mode!r}")
+        if self.combat_preset not in VALID_COMBAT_PRESETS:
+            raise ValueError(f"无效的主控角色战斗预设 {self.combat_preset!r}")
+        if not str(self.build_profile or "").strip():
+            raise ValueError("构筑策略配置不能为空（可使用 'auto'）")
 
     @property
     def door_priority(self) -> tuple[str, ...]:
@@ -148,10 +162,14 @@ class HilbertConfig:
         incentive_mode = str(raw.get("incentive_mode", "skip"))
         if incentive_mode not in VALID_INCENTIVE_MODES:
             incentive_mode = "skip"
+        combat_preset = str(raw.get("combat_preset", "general"))
+        if combat_preset not in VALID_COMBAT_PRESETS:
+            combat_preset = "general"
+        build_profile = str(raw.get("build_profile", "auto") or "auto").strip() or "auto"
         try:
-            helper_interval = max(0.0, min(60.0, float(raw.get("helper_skill_interval_s", 5.0))))  # type: ignore[arg-type]
+            helper_interval = max(0.0, min(60.0, float(raw.get("helper_skill_interval_s", 3.0))))  # type: ignore[arg-type]
         except (TypeError, ValueError):
-            helper_interval = 5.0
+            helper_interval = 3.0
         try:
             round_timeout = max(60.0, min(3600.0, float(raw.get("round_timeout_s", 900.0))))  # type: ignore[arg-type]
         except (TypeError, ValueError):
@@ -175,6 +193,8 @@ class HilbertConfig:
             auto_claim_rewards=bool(raw.get("auto_claim_rewards", True)),
             auto_defend=bool(raw.get("auto_defend", True)),
             ensure_simplified_combat=bool(raw.get("ensure_simplified_combat", True)),
+            combat_preset=combat_preset,
+            build_profile=build_profile,
             helper_skill_interval_s=helper_interval,
             round_timeout_s=round_timeout,
             nav_timeout_s=nav_timeout,
