@@ -18,7 +18,7 @@ import time
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -734,8 +734,14 @@ class SessionLogWriter:
     def _init_file(self) -> None:
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            self._path = self._dir / f"session_{stamp}.log"
+            now = datetime.now()
+            candidate = self._dir / f"session_{now.strftime('%Y%m%d_%H%M%S_%f')}.log"
+            offset = 0
+            while candidate.exists() and offset < 1000:
+                offset += 1
+                cand_dt = now + timedelta(microseconds=offset)
+                candidate = self._dir / f"session_{cand_dt.strftime('%Y%m%d_%H%M%S_%f')}.log"
+            self._path = candidate
             self._fh = self._path.open("a", encoding="utf-8")
             self._prune()
         except OSError:
