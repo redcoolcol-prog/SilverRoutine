@@ -27,6 +27,7 @@ from svhp.tasks.nav import (
 )
 from svhp.vision import find_text
 
+from .combat import CombatActions, create_rotation
 from .config import HilbertConfig, load_hilbert_config
 from .door_nav import (
     DoorNavigator,
@@ -54,7 +55,6 @@ from .vision import (
     choose_best_recommend_row,
     choose_best_unlocked_difficulty,
     detect_card_rarities,
-    detect_hilbert_defend_prompt,
     detect_hilbert_page,
     detect_lobby_reward_red_dots,
     find_blue_checkout_portal,
@@ -668,194 +668,6 @@ _HILBERT_COMBAT_EXIT_PAGES = frozenset({
 })
 
 
-def _try_hilbert_defend(ctx: BotContext, frame, cfg: HilbertConfig) -> bool:
-    """希尔伯特旅馆子弹时间即时应对（红光 Shift 闪避 / 黄光右键化解）；命中返回 True。"""
-    if not cfg.auto_defend:
-        return False
-    defend = detect_hilbert_defend_prompt(frame.image, ctx.ocr)
-    if defend == "dodge":
-        log.info("希尔伯特旅馆：子弹时间红光 -> Shift 闪避")
-        ctx.press("SHIFT", hold_s=0.035, cooldown_s=0.06 if not ctx.dry_run else 0.0)
-        ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.08 if not ctx.dry_run else 0.0, instant=True, hold_s=0.035)
-        return True
-    if defend == "parry":
-        log.info("希尔伯特旅馆：子弹时间黄光 -> 右键化解")
-        ctx.click_norm(0.50, 0.50, button="right", cooldown_s=0.06 if not ctx.dry_run else 0.0, instant=True, hold_s=0.035)
-        ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.08 if not ctx.dry_run else 0.0, instant=True, hold_s=0.035)
-        return True
-    return False
-
-
-def _hilbert_wait_or_defend(
-    ctx: BotContext,
-    cfg: HilbertConfig,
-    wait_s: float,
-    *,
-    poll_s: float = 0.016,
-) -> bool:
-    """在连招与技能间隙穿插高频子弹时间检测；命中黄/红光立即打断连招并返回 True。"""
-    if wait_s <= 0.0:
-        return False
-    if ctx.dry_run or not cfg.auto_defend:
-        if not ctx.dry_run:
-            ctx.sleep(wait_s)
-        return False
-    deadline = ctx._clock() + float(wait_s)
-    while True:
-        ctx.check_stop()
-        try:
-            fresh = ctx.grab()
-        except (BlackFrameError, CaptureError):
-            fresh = None
-        if fresh is not None and _try_hilbert_defend(ctx, fresh, cfg):
-            return True
-        remain = deadline - ctx._clock()
-        if remain <= 0.0:
-            return False
-        ctx.sleep(min(poll_s, remain))
-
-
-def _hilbert_hold_left_or_defend(
-    ctx: BotContext,
-    cfg: HilbertConfig,
-    hold_s: float = 0.55,
-    *,
-    poll_s: float = 0.016,
-) -> bool:
-    """可随时被黄/红光子弹时间打断的长按左键（重击蓄力）；异常/F8/打断均保证松开左键。"""
-    if hold_s <= 0.0:
-        return False
-    ctx._guard_live_input()
-    mouse_down = getattr(ctx.input, "mouse_down", None)
-    mouse_up = getattr(ctx.input, "mouse_up", None)
-    if mouse_down is None or mouse_up is None:
-        ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.0, instant=True, hold_s=hold_s)
-        return False
-    mouse_down(button="left")
-    interrupted = False
-    try:
-        if ctx.dry_run or not cfg.auto_defend:
-            if not ctx.dry_run:
-                ctx.sleep(hold_s)
-            return False
-        deadline = ctx._clock() + float(hold_s)
-        while True:
-            ctx.check_stop()
-            try:
-                fresh = ctx.grab()
-            except (BlackFrameError, CaptureError):
-                fresh = None
-            if fresh is not None and cfg.auto_defend:
-                defend = detect_hilbert_defend_prompt(fresh.image, ctx.ocr)
-                if defend is not None:
-                    interrupted = True
-                    mouse_up(button="left")
-                    _try_hilbert_defend(ctx, fresh, cfg)
-                    return True
-            remain = deadline - ctx._clock()
-            if remain <= 0.0:
-                return False
-            ctx.sleep(min(poll_s, remain))
-    finally:
-        if not interrupted:
-            mouse_up(button="left")
-
-
-def _hilbert_hold_key_or_defend(
-    ctx: BotContext,
-    cfg: HilbertConfig,
-    key: str,
-    hold_s: float = 0.42,
-    *,
-    poll_s: float = 0.016,
-) -> bool:
-    """可随时被黄/红光子弹时间打断的长按技能键（如灰姑娘常态长按 E 扫射攒热能）。"""
-    if hold_s <= 0.0:
-        return False
-    ctx._guard_live_input(need_foreground=True)
-    ctx.input.key_down(key)
-    interrupted = False
-    try:
-        if ctx.dry_run or not cfg.auto_defend:
-            if not ctx.dry_run:
-                ctx.sleep(hold_s)
-            return False
-        deadline = ctx._clock() + float(hold_s)
-        while True:
-            ctx.check_stop()
-            try:
-                fresh = ctx.grab()
-            except (BlackFrameError, CaptureError):
-                fresh = None
-            if fresh is not None and cfg.auto_defend:
-                defend = detect_hilbert_defend_prompt(fresh.image, ctx.ocr)
-                if defend is not None:
-                    interrupted = True
-                    ctx.input.key_up(key)
-                    _try_hilbert_defend(ctx, fresh, cfg)
-                    return True
-            remain = deadline - ctx._clock()
-            if remain <= 0.0:
-                return False
-            ctx.sleep(min(poll_s, remain))
-    finally:
-        if not interrupted:
-            ctx.input.key_up(key)
-
-
-def _hilbert_step_forward_or_defend(
-    ctx: BotContext,
-    cfg: HilbertConfig,
-    duration_s: float = 0.24,
-    *,
-    poll_s: float = 0.016,
-) -> bool:
-    """战斗中短步前压贴近远程/分散波次敌人，可被黄/红光子弹时间秒断。"""
-    return _hilbert_hold_key_or_defend(ctx, cfg, "W", duration_s, poll_s=poll_s)
-
-
-def _hilbert_dash_forward_or_defend(
-    ctx: BotContext,
-    cfg: HilbertConfig,
-    duration_s: float = 0.45,
-    *,
-    poll_s: float = 0.016,
-) -> bool:
-    """灰姑娘满炽烬 E 后跃齐射后，立刻 W + Shift 冲刺贴回近战距离（可被黄/红光秒断）。"""
-    if duration_s <= 0.0:
-        return False
-    ctx._guard_live_input(need_foreground=True)
-    ctx.input.key_down("W")
-    interrupted = False
-    try:
-        ctx.press("SHIFT", hold_s=0.035, cooldown_s=0.0)
-        if ctx.dry_run or not cfg.auto_defend:
-            if not ctx.dry_run:
-                ctx.sleep(duration_s)
-            return False
-        deadline = ctx._clock() + float(duration_s)
-        while True:
-            ctx.check_stop()
-            try:
-                fresh = ctx.grab()
-            except (BlackFrameError, CaptureError):
-                fresh = None
-            if fresh is not None and cfg.auto_defend:
-                defend = detect_hilbert_defend_prompt(fresh.image, ctx.ocr)
-                if defend is not None:
-                    interrupted = True
-                    ctx.input.key_up("W")
-                    _try_hilbert_defend(ctx, fresh, cfg)
-                    return True
-            remain = deadline - ctx._clock()
-            if remain <= 0.0:
-                return False
-            ctx.sleep(min(poll_s, remain))
-    finally:
-        if not interrupted:
-            ctx.input.key_up("W")
-
-
 def _run_hilbert_combat(
     ctx: BotContext,
     cfg: HilbertConfig,
@@ -863,6 +675,7 @@ def _run_hilbert_combat(
     *,
     max_combat_s: float = 450.0,
     q_grace_s: float = 5.0,
+    selected_cards: tuple[str, ...] = (),
     room_key: tuple[int, int] | None = None,
 ) -> str:
     """旅馆专属战斗循环（1 主控站场 + 协战位仅放技能/大招，绝不切人站场）。
@@ -870,16 +683,11 @@ def _run_hilbert_combat(
     低延迟优化：
     - 战斗热路径优先响应子弹时间（黄光化解 / 红光闪避），离战 HUD 复查按 0.55s 节流且仅扫极小战斗目标 ROI；
     - 仅在首次进房或战斗 HUD 消失时才调用完整 detect_hilbert_page，彻底消除每轮 6~8 个大 ROI OCR 带来的 1~2.5s 卡顿；
-    - 支持主控角色预设：``cinderella``（灰姑娘 12s 淬火 4A+重击循环，严防提前二段 Q 与乱打 E 机枪）、
-      ``heavy_loop``（3A+重击）及 ``general``（通用循环）。
+    - 主控连招交由 combat 包内的角色策略执行。
     """
     deadline = ctx._clock() + max(20.0, float(max_combat_s))
     last_helper_t = ctx._clock()
-    last_q_t: float | None = None
-    last_e_t: float | None = None
-    quench_until: float = -1e9
     helper_idx = 0
-    combo_rounds = 0
     non_combat_streak = 0
     non_combat_since: float | None = None
     capture_err_streak = 0
@@ -888,7 +696,9 @@ def _run_hilbert_combat(
     last_combat_check_t: float = -1e9
     cached_simplified: bool | None = None
     helper_keys = ("2", "3", "4")
-    preset = str(getattr(cfg, "combat_preset", "general") or "general")
+    preset = cfg.combat_preset
+    rotation = create_rotation(preset, selected_cards)
+    combat = CombatActions(ctx, cfg.auto_defend)
 
     log.info("希尔伯特旅馆：进入自动战斗（1主控 + 协战大招触发，预设=%s，随时可按 F8 急停）", preset)
 
@@ -918,8 +728,9 @@ def _run_hilbert_combat(
             capture_err_streak = 0
 
             now = ctx._clock()
+
             # 1) 已知处于战斗态时，首帧最高优先级秒检子弹时间（黄光化解 / 红光闪避）
-            if confirmed_in_combat and _try_hilbert_defend(ctx, frame, cfg):
+            if confirmed_in_combat and combat.defend(frame):
                 last_combat_check_t = -1e9
                 continue
 
@@ -937,7 +748,7 @@ def _run_hilbert_combat(
 
                 if not in_combat:
                     confirmed_in_combat = False
-                    if last_q_t is not None and (now - last_q_t) < q_grace_s:
+                    if combat.last_q is not None and (now - combat.last_q) < q_grace_s:
                         non_combat_streak = 0
                         non_combat_since = None
                         ctx.sleep(0.4 if not ctx.dry_run else 0.0)
@@ -953,7 +764,7 @@ def _run_hilbert_combat(
 
                 if not confirmed_in_combat:
                     confirmed_in_combat = True
-                    if _try_hilbert_defend(ctx, frame, cfg):
+                    if combat.defend(frame):
                         continue
 
             non_combat_streak = 0
@@ -963,7 +774,7 @@ def _run_hilbert_combat(
             if not locked_once:
                 ctx.click_norm(0.50, 0.50, button="middle", cooldown_s=0.0, instant=True, hold_s=0.035)
                 locked_once = True
-                if _hilbert_wait_or_defend(ctx, cfg, 0.08):
+                if combat.wait_or_defend(0.08):
                     continue
 
             # 4) 定时触发协战大招按键（2 / 3 / 4，旅馆中协战位只放技不抢占主控站场）
@@ -973,111 +784,14 @@ def _run_hilbert_combat(
                 log.info("希尔伯特旅馆：触发协战位 %s 技能/大招", hkey)
                 ctx.press(hkey, hold_s=0.04, cooldown_s=0.0)
                 last_helper_t = ctx._clock()
-                if _hilbert_wait_or_defend(ctx, cfg, 0.16):
+                if combat.wait_or_defend(0.16):
                     continue
 
             # 5) 主控输出（按角色预设执行；所有普攻/长按重击/技能微步均可被黄/红光秒断）
             if cached_simplified is None:
                 cached_simplified = is_hilbert_simplified(frame.image, ctx.ocr, layout=layout)
-            combo_rounds += 1
-            interrupted = False
-            if preset == "cinderella":
-                # 灰姑娘实机优化循环（基于 9/12 战斗截图：满炽烬条时 <E> 齐射与火海流淌充能射击均未触发）：
-                # - 淬火状态（开 Q 后 22s 锁）：严禁提前二段 Q；纯 6A + 长按重击（0.48s），且每 >=6.0s 轻点一次 E 倾泻满炽烬齐射/火海流淌；
-                # - 常态：高覆盖 6A + 长按重击 + 按时间冷却 >=6.0s 轻点一次 E（防化解打断导致整场 0 E），冷却满 24s 再开 Q。
-                cur_t = ctx._clock()
-                in_quench = cur_t < quench_until
-                if combo_rounds % 2 == 0 and _hilbert_step_forward_or_defend(ctx, cfg, 0.35):
-                    continue
-                for _ in range(6):
-                    ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.0, instant=True, hold_s=0.035)
-                    if _hilbert_wait_or_defend(ctx, cfg, 0.12):
-                        interrupted = True
-                        break
-                if interrupted:
-                    continue
-                if _hilbert_hold_left_or_defend(ctx, cfg, 0.48):
-                    continue
-                # E 冷却抬至 10.0s（避免反复后跃拉远至 12m），且每次 E 后立刻 W + Shift 冲回近战输出距离！
-                e_ready = last_e_t is None or (ctx._clock() - last_e_t) >= 10.0
-                if e_ready:
-                    ctx.press("E", hold_s=0.04, cooldown_s=0.0)
-                    last_e_t = ctx._clock()
-                    if _hilbert_dash_forward_or_defend(ctx, cfg, 0.45):
-                        continue
-                if in_quench:
-                    if _hilbert_wait_or_defend(ctx, cfg, 0.08):
-                        continue
-                else:
-                    can_cast_q = last_q_t is None or (ctx._clock() - last_q_t) >= 24.0
-                    if can_cast_q and combo_rounds >= 2:
-                        log.info("希尔伯特旅馆：灰姑娘开启大招 Q，锁定 22s 淬火「6A + 重击 + 10s E 齐射后冲回」循环（防提前二段Q）")
-                        ctx.press("Q", hold_s=0.04, cooldown_s=0.0)
-                        q_now = ctx._clock()
-                        last_q_t = q_now
-                        quench_until = q_now + 22.0
-                        if _hilbert_wait_or_defend(ctx, cfg, 0.45):
-                            continue
-            elif preset == "heavy_loop":
-                if combo_rounds % 2 == 0 and _hilbert_step_forward_or_defend(ctx, cfg, 0.24):
-                    continue
-                for _ in range(3):
-                    ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.0, instant=True, hold_s=0.035)
-                    if _hilbert_wait_or_defend(ctx, cfg, 0.12):
-                        interrupted = True
-                        break
-                if interrupted:
-                    continue
-                if _hilbert_hold_left_or_defend(ctx, cfg, 0.55):
-                    continue
-                if combo_rounds % 3 == 0:
-                    ctx.press("E", hold_s=0.04, cooldown_s=0.0)
-                    if _hilbert_wait_or_defend(ctx, cfg, 0.14):
-                        continue
-                if combo_rounds % 5 == 0:
-                    ctx.press("Q", hold_s=0.04, cooldown_s=0.0)
-                    last_q_t = ctx._clock()
-                    if _hilbert_wait_or_defend(ctx, cfg, 0.55):
-                        continue
-            elif cached_simplified:
-                for _ in range(3):
-                    ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.0, instant=True, hold_s=0.035)
-                    if _hilbert_wait_or_defend(ctx, cfg, 0.12):
-                        interrupted = True
-                        break
-                if interrupted:
-                    continue
-                if combo_rounds % 8 == 0:
-                    ctx.press("E", hold_s=0.04, cooldown_s=0.0)
-                    if _hilbert_wait_or_defend(ctx, cfg, 0.15):
-                        continue
-                if combo_rounds % 6 == 0:
-                    ctx.press("Q", hold_s=0.04, cooldown_s=0.0)
-                    last_q_t = ctx._clock()
-                    if _hilbert_wait_or_defend(ctx, cfg, 0.60):
-                        continue
-            else:
-                ctx.press("E", hold_s=0.04, cooldown_s=0.0)
-                if _hilbert_wait_or_defend(ctx, cfg, 0.16):
-                    continue
-                for _ in range(4):
-                    ctx.click_norm(0.50, 0.50, button="left", cooldown_s=0.0, instant=True, hold_s=0.035)
-                    if _hilbert_wait_or_defend(ctx, cfg, 0.12):
-                        interrupted = True
-                        break
-                if interrupted:
-                    continue
-                if combo_rounds % 2 == 0:
-                    ctx.press("SHIFT", hold_s=0.04, cooldown_s=0.0)
-                else:
-                    ctx.click_norm(0.50, 0.50, button="right", cooldown_s=0.0, instant=True, hold_s=0.035)
-                if _hilbert_wait_or_defend(ctx, cfg, 0.12):
-                    continue
-                if combo_rounds % 3 == 0:
-                    ctx.press("Q", hold_s=0.04, cooldown_s=0.0)
-                    last_q_t = ctx._clock()
-                    if _hilbert_wait_or_defend(ctx, cfg, 0.60):
-                        continue
+                combat.simplified = cached_simplified
+            combat.run_combo(rotation)
 
             if ctx.dry_run:
                 return "dry_run_combat_done"
@@ -1449,6 +1163,7 @@ def run_hilbert(
     """执行希尔伯特旅馆自动爬塔 / 速刷主循环。"""
     cfg = config or HilbertConfig()
     stats = HilbertStats()
+    active_build_profile = resolve_build_profile(cfg.build_profile, combat_preset=cfg.combat_preset)
     loop_budget = int(max_loops) if max_loops is not None else max(3000, int(cfg.max_rounds) * 2000)
 
     if not ctx.dry_run:
@@ -1485,8 +1200,8 @@ def run_hilbert(
     shop_inspected_cache: dict[tuple[int, int], ShopItemEvaluation] = {}
     shop_pending_purchase: tuple[tuple[int, int], int] | None = None
     shop_npc_retries = 0
-    active_build_profile = resolve_build_profile(cfg.build_profile, combat_preset=cfg.combat_preset)
     run_stat_state = DamageFormulaState.from_profile(active_build_profile)
+    selected_cards: list[str] = []
     # 选卡确认防吞击 & 随机事件防死循环状态
     card_stall_kind: str | None = None
     card_stall_rarities: tuple[str, ...] = ()
@@ -1585,6 +1300,7 @@ def run_hilbert(
         round_counted = False
         last_room_key = None
         supply_healed_rooms.clear()
+        selected_cards.clear()
         supply_shopped_rooms.clear()
         incentive_done_rooms.clear()
         incentive_seen_rooms.clear()
@@ -1934,7 +1650,9 @@ def run_hilbert(
                 _reset_shop_room_guard()
             last_stage = _stage_with_room("战斗中", last_room_key)
             door_nav.reset_room()
-            _run_hilbert_combat(ctx, cfg, layout, room_key=last_room_key)
+            _run_hilbert_combat(
+                ctx, cfg, layout, room_key=last_room_key, selected_cards=tuple(selected_cards),
+            )
             stats.rooms_cleared += 1
             round_deadline = max(round_deadline, ctx._clock() + 300.0)
             if ctx.dry_run:
@@ -1979,6 +1697,8 @@ def run_hilbert(
                     stat_state=run_stat_state,
                     telemetry_sink=telemetry_sink,
                 )
+                if 0 <= card_stall_idx < len(offer_texts):
+                    selected_cards.append(offer_texts[card_stall_idx])
                 card_stall_kind = kind
                 card_stall_rarities = rarities
                 card_stall_texts = offer_texts
