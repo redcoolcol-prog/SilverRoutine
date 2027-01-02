@@ -251,3 +251,36 @@ def test_remote_view_dialog_offline_toggle_and_regen(monkeypatch):
     finally:
         srv.stop()
         dlg.close()
+
+
+def test_remote_view_low_bandwidth_mode():
+    """验证手机远程看板省流档：5 秒帧刷新间隔、低质量紧凑 JPEG 编码及热切换。"""
+    import numpy as np
+    from svhp.remote_view import (
+        LOW_BW_FRAME_CACHE_TTL_S,
+        RemoteViewServer,
+        RemoteViewSnapshot,
+    )
+
+    frame_img = np.full((1080, 1920, 3), 120, dtype=np.uint8)
+    frame_img[200:400, 300:900] = (40, 180, 220)
+    srv = RemoteViewServer(
+        snapshot_provider=lambda: RemoteViewSnapshot(running=True, status_text="运行中"),
+        frame_provider=lambda: (frame_img, ""),
+        low_bandwidth=False,
+    )
+    snap_normal = srv._get_snapshot_json()
+    assert snap_normal["low_bandwidth"] is False
+    assert snap_normal["frame_refresh_ms"] == 3200
+    jpeg_normal, _, _ = srv._get_frame_jpeg(force=True)
+    assert jpeg_normal is not None
+
+    srv.set_low_bandwidth(True)
+    assert srv.low_bandwidth is True
+    assert srv._frame_cache_ttl_s >= LOW_BW_FRAME_CACHE_TTL_S
+    snap_low = srv._get_snapshot_json()
+    assert snap_low["low_bandwidth"] is True
+    assert snap_low["frame_refresh_ms"] == 5000
+    jpeg_low, _, _ = srv._get_frame_jpeg(force=True)
+    assert jpeg_low is not None
+    assert len(jpeg_low) < len(jpeg_normal)

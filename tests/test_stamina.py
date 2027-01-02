@@ -1949,3 +1949,122 @@ def test_find_defend_prompt_fast_template_and_shift_ocr_fallback():
             return [_box("Shift", 958, 706)] if roi == ROI_DEFEND_PROMPT else []
 
     assert find_defend_prompt(blank, _ShiftOnlyOcr()) == "dodge"
+
+
+def test_training_goal_default_tab_forces_switch_to_target_category():
+    """实机回归（SR-4002）：设置培养目标后，历练默认落在「培养目标」汇总页（含实战锻炼/资金筹集横条），
+    绝不可误早退按网格偏移乱点，必须点击左栏目标分类（含首击被吞自动补点）再定位真实「前往」。"""
+    from svhp.tasks.stamina import (
+        ROI_CARDS_AREA,
+        _click_card_go,
+        _ensure_category_and_locate,
+        _locate_card_and_go,
+        resolve_stamina_target,
+    )
+
+    spec = resolve_stamina_target("实战锻炼")
+    state = {"tab": "training_goal", "prep_clicks": 0}
+
+    class _TrainingGoalOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_LEFT_CATS:
+                return [
+                    _box("培养目标", 348, 326),
+                    _box("日常筹备", 350, 424),
+                    _box("潜质探索", 350, 522),
+                    _box("行装整顿", 350, 619),
+                    _box("手法积累", 349, 716),
+                    _box("重案回顾", 350, 813),
+                ]
+            if state["tab"] == "training_goal":
+                if roi == ROI_PREP_CARDS:
+                    return [
+                        _box("培养还需获取资源", 650, 316),
+                        _box("仅显示当前危情等级所需材料", 1408, 316),
+                        _box("资金筹集", 656, 449),
+                        _box("前往", 1525, 448),
+                    ]
+                if roi == ROI_CARDS_AREA:
+                    return [
+                        _box("培养还需获取资源", 650, 316),
+                        _box("资金筹集", 658, 448),
+                        _box("前往", 1524, 448),
+                        _box("实战锻炼", 656, 646),
+                        _box("前往", 1524, 646),
+                        _box("更换培养目标", 1473, 832),
+                    ]
+                return []
+            if state["tab"] == "daily_prep":
+                if roi == ROI_PREP_CARDS:
+                    return [
+                        _box("实战锻炼", 848, 325),
+                        _box("前往", 870, 460),
+                        _box("动机分析", 1228, 325),
+                        _box("资金筹集", 1608, 325),
+                    ]
+                if roi == ROI_CARDS_AREA:
+                    return [_box("实战锻炼", 848, 325), _box("前往", 870, 460)]
+            return []
+
+    class _SwallowFirstTabClickInput(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if 300 <= x <= 420 and 390 <= y <= 460:
+                state["prep_clicks"] += 1
+                # 模拟第 1 次点击左栏「日常筹备」被游戏吞掉，第 2 次才真正切页
+                if state["prep_clicks"] >= 2:
+                    state["tab"] = "daily_prep"
+
+    inp = _SwallowFirstTabClickInput()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=_TrainingGoalOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+
+    # 1) 在培养目标页时 _locate_card_and_go 必须直接返回 (None, None)
+    assert _locate_card_and_go(ctx, ctx.grab(), spec) == (None, None)
+    assert _locate_card_and_go(ctx, ctx.grab(), resolve_stamina_target("资金筹集")) == (None, None)
+
+    # 2) _ensure_category_and_locate 自动点左栏「日常筹备」（首击被吞后补点第 2 次），并定位真实「前往」
+    frame, title_hit, go_hit = _ensure_category_and_locate(ctx, ctx.grab(), spec)
+    assert state["tab"] == "daily_prep"
+    assert state["prep_clicks"] == 2
+    assert title_hit is not None and title_hit.center == (848, 325)
+    assert go_hit is not None and go_hit.center == (870, 460)
+
+    _click_card_go(ctx, frame, spec, title_hit, go_hit)
+    assert inp.actions[-1]["kind"] == "click"
+    assert inp.actions[-1]["x"] == 870 and inp.actions[-1]["y"] == 460
+
+
+def test_unknown_layout_title_without_go_does_not_early_return_before_category_switch():
+    """防御回归：即便未知非标准页不含「培养目标」关键词，只要初始未检出匹配「前往」，也不得跳过左栏切分类直接早退。"""
+    from svhp.tasks.stamina import ROI_CARDS_AREA, _ensure_category_and_locate, resolve_stamina_target
+
+    spec = resolve_stamina_target("实战锻炼")
+    state = {"switched": False}
+
+    class _UnknownLayoutOcr:
+        def read(self, _img, *, roi=None):
+            if roi == ROI_LEFT_CATS:
+                return [_box("日常筹备", 350, 424)]
+            if not state["switched"]:
+                if roi == ROI_CARDS_AREA:
+                    # 无培养目标关键词，但布局异常（标题在偏离位且「前往」在远端右侧）
+                    return [_box("实战锻炼", 656, 646), _box("前往", 1524, 646)]
+                return []
+            if roi == ROI_PREP_CARDS:
+                return [_box("实战锻炼", 848, 325), _box("前往", 870, 460)]
+            return []
+
+    class _Inp(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            if 300 <= x <= 420 and 390 <= y <= 460:
+                state["switched"] = True
+
+    inp = _Inp()
+    s_fn, c_fn = _fast_clock()
+    ctx = BotContext(_DummySource(), ocr=_UnknownLayoutOcr(), input_backend=inp, dry_run=False, sleep_fn=s_fn, clock_fn=c_fn)
+    _, title_hit, go_hit = _ensure_category_and_locate(ctx, ctx.grab(), spec)
+    assert state["switched"] is True
+    assert title_hit is not None and title_hit.center == (848, 325)
+    assert go_hit is not None and go_hit.center == (870, 460)

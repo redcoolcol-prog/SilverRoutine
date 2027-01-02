@@ -74,12 +74,7 @@ class FrameSource(Protocol):
     kind: str
 
     def grab(self) -> CapturedFrame: ...
-    def set_min_copy_interval(self, interval_s: float) -> float:
-        """动态调整 WGC 帧拷贝最小节流间隔并返回旧值（用于战斗高频格挡/闪避检测期临时切 60fps）。"""
-        prev = self._min_copy_interval_s
-        self._min_copy_interval_s = max(0.0, float(interval_s))
-        return prev
-
+    def set_min_copy_interval(self, interval_s: float) -> float: ...
     def close(self) -> None: ...
 
 
@@ -129,10 +124,9 @@ class ImageFileSource:
         )
 
     def set_min_copy_interval(self, interval_s: float) -> float:
-        """动态调整 WGC 帧拷贝最小节流间隔并返回旧值（用于战斗高频格挡/闪避检测期临时切 60fps）。"""
-        prev = self._min_copy_interval_s
-        self._min_copy_interval_s = max(0.0, float(interval_s))
-        return prev
+        """离线图片源无帧节流，保留接口兼容 fast_capture_mode。"""
+        _ = interval_s
+        return 0.0
 
     def close(self) -> None:
         pass
@@ -187,10 +181,9 @@ class MssClientSource:
         )
 
     def set_min_copy_interval(self, interval_s: float) -> float:
-        """动态调整 WGC 帧拷贝最小节流间隔并返回旧值（用于战斗高频格挡/闪避检测期临时切 60fps）。"""
-        prev = self._min_copy_interval_s
-        self._min_copy_interval_s = max(0.0, float(interval_s))
-        return prev
+        """MSS 同步抓取无回调帧节流，保留接口兼容 fast_capture_mode。"""
+        _ = interval_s
+        return 0.0
 
     def close(self) -> None:
         if self._sct is not None:

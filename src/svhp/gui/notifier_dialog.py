@@ -53,13 +53,13 @@ def _lbl(
     text: str,
     kind: str = "sans",
     size: float = 9.0,
-    color: str = T.IVORY,
+    color: str | None = None,
     *,
     bold: bool = False,
 ) -> QLabel:
     lbl = QLabel(text)
     lbl.setFont(font(kind, size, bold=bold))
-    lbl.setStyleSheet(f"color:{color}; background: transparent;")
+    lbl.setStyleSheet(f"color:{color or T.IVORY}; background: transparent;")
     return lbl
 
 

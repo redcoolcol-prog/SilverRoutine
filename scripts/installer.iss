@@ -6,6 +6,9 @@
 #ifndef AppVersion
   #define AppVersion "1.0.0"
 #endif
+#ifndef AppFileVersion
+  #define AppFileVersion AppVersion + ".0"
+#endif
 
 #define AppName "SilverRoutine"
 #define AppDisplayName "SilverRoutine · 白银之城日常行令"
@@ -38,9 +41,9 @@ SolidCompression=yes
 WizardStyle=modern dark polar includetitlebar
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion={#AppFileVersion}
 VersionInfoProductName={#AppName}
-VersionInfoProductVersion={#AppVersion}
+VersionInfoProductVersion={#AppFileVersion}
 VersionInfoDescription=SilverRoutine 安装程序（内置 Python 运行时，免配置开箱即用）
 
 [Languages]

@@ -388,6 +388,54 @@ def load_world_map_bgr(map_path: Path) -> np.ndarray:
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
 
+def load_indoor_floor_bgr(
+    floor_path: Path,
+    *,
+    bg_bgr: tuple[int, int, int] = (20, 20, 20),
+) -> np.ndarray | None:
+    """安全加载室内/下水道楼层底图并正确合成 RGBA 透明背景，避免透明区脏白/浅灰底干扰渲染与匹配。"""
+    arr: np.ndarray | None = None
+    try:
+        raw = np.fromfile(str(floor_path), dtype=np.uint8)
+        if raw.size > 0:
+            arr = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
+    except Exception:
+        arr = None
+    if arr is None or arr.size == 0:
+        try:
+            from PIL import Image
+
+            with Image.open(floor_path) as im:
+                rgba = np.array(im.convert("RGBA"))
+            arr = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA)
+        except Exception:
+            return None
+
+    if arr.ndim == 2:
+        return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+    if arr.shape[2] == 3:
+        return np.ascontiguousarray(arr)
+    if arr.shape[2] >= 4:
+        alpha = arr[:, :, 3:4].astype(np.float32) / 255.0
+        fg = arr[:, :, :3].astype(np.float32)
+        bg = np.array(bg_bgr, dtype=np.float32).reshape(1, 1, 3)
+        comp = fg * alpha + bg * (1.0 - alpha)
+        return np.ascontiguousarray(np.clip(comp, 0.0, 255.0).astype(np.uint8))
+    return None
+
+
+def load_indoor_floor_rgb(
+    floor_path: Path,
+    *,
+    bg_rgb: tuple[int, int, int] = (14, 17, 26),
+) -> np.ndarray | None:
+    """加载已合成深色背景的室内/下水道楼层 RGB 数组（供 Qt 渲染复用）。"""
+    bgr = load_indoor_floor_bgr(floor_path, bg_bgr=(bg_rgb[2], bg_rgb[1], bg_rgb[0]))
+    if bgr is None:
+        return None
+    return np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+
+
 def _extract_balanced_json(txt: str, start: int):
     """从指定 '[' 或 '{' 起始位置按括号平衡提取并反序列化 JSON 值。"""
     if start < 0 or start >= len(txt):
@@ -1603,18 +1651,64 @@ def _minimap_inner_mask(ph: int, pw: int) -> np.ndarray:
     return np.hypot(xx - cx, yy - cy) <= pw * 0.29
 
 
+def is_indoor_minimap_style(
+    patch_bgr: np.ndarray,
+    mask: np.ndarray | None = None,
+) -> bool:
+    """判断小地图圆环有效区是否为「室内/下水道灰白平面图」风格（<1ms，纯 OpenCV/NumPy）。
+
+    实机与外部底图标定分离度（使用对暗部更稳健的 RGB 色差 chroma = max-min）：
+    - 室内/下水道平面图：chroma 中位数 <= 12，低色差像素占比 >= 0.60（允许半透明透景与任务图标）；
+    - 地表彩色地形图：chroma 中位数 20~28，低色差像素占比 <= 0.45。
+    """
+    if patch_bgr.ndim != 3 or min(patch_bgr.shape[:2]) < 64:
+        return False
+    ph, pw = patch_bgr.shape[:2]
+    if mask is None:
+        m = build_circular_mask(min(ph, pw), inner_ratio=0.22, outer_ratio=0.72)
+        if m.shape[:2] != (ph, pw):
+            m = cv2.resize(m, (pw, ph), interpolation=cv2.INTER_NEAREST)
+        valid = m > 0
+    else:
+        valid = mask > 0
+    if int(valid.sum()) < 64:
+        return False
+
+    gray = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY)
+    # 剔除全黑/纯色空白画面（非真实地图）
+    if float(gray[valid].std()) < 6.0:
+        return False
+
+    chroma = (
+        np.max(patch_bgr, axis=2).astype(np.int16)
+        - np.min(patch_bgr, axis=2).astype(np.int16)
+    )
+    c_vals = chroma[valid]
+    if float(np.median(c_vals)) > 15.0:
+        return False
+    return float((c_vals <= 18).mean()) >= 0.55
+
+
 def is_minimap_patch_visible(patch_bgr: np.ndarray) -> bool:
     """对已裁剪的小地图块极速判定小地图是否存在（<2ms，零 OCR、零重复裁剪）。
 
-    实机标定区分度：HUD 下 5×5 膨胀金圈闭合率=1.000、圆内纹理方差>2000；菜单页=0.000、方差≈600。
+    实机标定区分度：
+    - 地表 HUD：5×5 膨胀金圈闭合率=1.000、圆内纹理方差>1500；
+    - 室内/下水道 HUD：金圈或冷光银白亮环高闭合率 + 灰白平面图风格 + 墙体清晰边缘；
+    - 菜单/黑屏/通行证页：外环闭合率极低，严格返回 False。
     """
     if patch_bgr.ndim != 3 or min(patch_bgr.shape[:2]) < 64:
         return False
     ph, pw = patch_bgr.shape[:2]
     cx, cy = pw * 0.5, ph * 0.5
     hsv = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2HSV)
-    # 1. 1px 细金环 5×5 膨胀容忍 JPEG 压缩与轻微偏移
-    gold = ((hsv[:, :, 0] >= 10) & (hsv[:, :, 0] <= 40) & (hsv[:, :, 1] >= 30) & (hsv[:, :, 2] >= 80)).astype(np.uint8)
+    # 1. 1px 细金环 5×5 膨胀容忍 JPEG 压缩、轻微偏移与暗环境下的低饱和度金环
+    gold = (
+        (hsv[:, :, 0] >= 10)
+        & (hsv[:, :, 0] <= 40)
+        & (hsv[:, :, 1] >= 24)
+        & (hsv[:, :, 2] >= 65)
+    ).astype(np.uint8)
     gold_d = cv2.dilate(gold, _MINIMAP_DILATE_KERNEL)
     best_ring = 0.0
     for rr_ratio in (0.370, 0.390, 0.405, 0.412, 0.425):
@@ -1627,14 +1721,44 @@ def is_minimap_patch_visible(patch_bgr: np.ndarray) -> bool:
         sc = float(gold_d[ys[ok], xs[ok]].mean())
         if sc > best_ring:
             best_ring = sc
-    if best_ring < 0.72:
-        return False
 
-    # 2. 圆盘内部建筑/道路纹理丰富度（拦截大面积平滑金色背景/UI）
     gray = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY)
     lap = cv2.Laplacian(gray, cv2.CV_32F)
     inner = _minimap_inner_mask(ph, pw)
-    return float(lap[inner].var()) >= 800.0
+    lap_var = float(lap[inner].var())
+
+    if best_ring >= 0.72:
+        if lap_var >= 800.0:
+            return True
+        # 室内/下水道极简平面图放行：金环高度闭合 + 灰阶平面图风格 + 墙体/走廊清晰边缘
+        if best_ring >= 0.78 and is_indoor_minimap_style(patch_bgr):
+            if lap_var >= 140.0:
+                return True
+            edges = cv2.Canny(gray, 35, 110)
+            return float((edges[inner] > 0).mean()) >= 0.015
+        return False
+
+    # 2. 冷光/暗环境下水道兜底：细环在灰白墙体反光下偏银白低饱和，检查亮细边圆环高闭合率 + 室内平面图风格
+    if is_indoor_minimap_style(patch_bgr):
+        edge_bin = (cv2.Canny(gray, 30, 95) > 0).astype(np.uint8)
+        bright_ring_px = ((hsv[:, :, 2] >= 115) & (edge_bin > 0)).astype(np.uint8)
+        bright_d = cv2.dilate(bright_ring_px, _MINIMAP_DILATE_KERNEL)
+        best_bright = 0.0
+        for rr_ratio in (0.370, 0.390, 0.405, 0.412, 0.425):
+            rr = pw * rr_ratio
+            xs = np.round(cx + _MINIMAP_RING_SIN * rr).astype(np.int32)
+            ys = np.round(cy - _MINIMAP_RING_COS * rr).astype(np.int32)
+            ok = (xs >= 0) & (xs < pw) & (ys >= 0) & (ys < ph)
+            if float(ok.mean()) < 0.9:
+                continue
+            sc = float(bright_d[ys[ok], xs[ok]].mean())
+            if sc > best_bright:
+                best_bright = sc
+        if best_bright >= 0.80:
+            if lap_var >= 140.0:
+                return True
+            return float((edge_bin[inner] > 0).mean()) >= 0.015
+    return False
 
 
 def is_minimap_visible(

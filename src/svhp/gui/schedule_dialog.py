@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from svhp.config import SCHEDULES_PATH
+from svhp.config import APP_ROOT, LATEST_LOG_PATH, SCHEDULES_PATH
 from svhp.gui import theme as T
 from svhp.gui.dialogs import show_confirm, show_info, show_warning
 from svhp.gui.prefs import POST_RUN_ACTIONS, load_app_icon
@@ -73,13 +73,13 @@ def _lbl(
     text: str,
     kind: str = "sans",
     size: float = 9.2,
-    color: str = T.IVORY,
+    color: str | None = None,
     *,
     bold: bool = False,
 ) -> QLabel:
     lbl = QLabel(text)
     lbl.setFont(font(kind, size, bold=bold))
-    lbl.setStyleSheet(f"color:{color}; background: transparent;")
+    lbl.setStyleSheet(f"color:{color or T.IVORY}; background: transparent;")
     return lbl
 
 
@@ -90,6 +90,25 @@ def _parse_qtime(hm: str) -> QTime:
         if 0 <= hh <= 23 and 0 <= mm <= 59:
             return QTime(hh, mm)
     return QTime(8, 0)
+
+
+def check_automas_app_root_path(app_root: Path | str) -> tuple[bool, str]:
+    """轻量自检程序目录路径是否含非 ASCII（如中文）或空格，返回 ``(是否理想, 温和提示)``。"""
+    resolved = str(Path(app_root).resolve())
+    has_non_ascii = any(ord(ch) > 127 for ch in resolved)
+    has_space = " " in resolved
+    if has_non_ascii or has_space:
+        issues = []
+        if has_non_ascii:
+            issues.append("中文/非 ASCII 字符")
+        if has_space:
+            issues.append("空格")
+        return (
+            False,
+            f"路径自检提醒：当前目录含{'与'.join(issues)}（{resolved}），"
+            "接入 AUTO-MAS 时建议迁移至纯英文无空格路径（如 D:\\SilverRoutine）以减少调度器转义异常。",
+        )
+    return True, ""
 
 
 class ScheduleTaskDialog(QDialog):
@@ -104,6 +123,7 @@ class ScheduleTaskDialog(QDialog):
         schedules_path: Path = SCHEDULES_PATH,
         frozen: bool | None = None,
         executable: str | Path | None = None,
+        app_root: Path | None = None,
         schtasks_runner: RunnerFn | None = None,
         on_log: Callable[[str], None] | None = None,
         on_status_changed: Callable[[], None] | None = None,
@@ -115,6 +135,7 @@ class ScheduleTaskDialog(QDialog):
         self._default_pipeline = str(default_pipeline or "").strip()
         self._default_after = str(default_after or "close_game_and_app")
         self._schedules_path = Path(schedules_path)
+        self._app_root = Path(app_root) if app_root is not None else APP_ROOT
         self._frozen = frozen
         self._executable = executable
         self._launch_exec_parts = resolve_launch_executable(frozen=self._frozen, executable=self._executable)
@@ -386,11 +407,29 @@ class ScheduleTaskDialog(QDialog):
         cmd_head = QHBoxLayout()
         cmd_head.addWidget(_lbl("高级：启动命令预览（供批处理或手动配置定时任务使用）", "serif", 10.4, T.GOLD_HI, bold=True))
         cmd_head.addStretch(1)
+        self.btn_copy_automas = GoldButton("复制 AUTO-MAS 参数", compact=True)
+        self.btn_copy_automas.setMinimumWidth(148)
+        self.btn_copy_automas.setToolTip(
+            "按当前目标生成 AUTO-MAS 通用脚本推荐参数（自动附加 --after quit --no-countdown --exit-after --close-game-on-error --delay 0）"
+        )
+        self.btn_copy_automas.clicked.connect(self._copy_automas_args)
+        cmd_head.addWidget(self.btn_copy_automas)
+        self.btn_copy_latest_log = GoldButton("复制 latest.log 路径", compact=True)
+        self.btn_copy_latest_log.setMinimumWidth(144)
+        self.btn_copy_latest_log.setToolTip("复制 data/logs/latest.log 的绝对路径，供 AUTO-MAS 日志监控管线填写")
+        self.btn_copy_latest_log.clicked.connect(self._copy_latest_log_path)
+        cmd_head.addWidget(self.btn_copy_latest_log)
         self.btn_copy_full = GoldButton("复制完整命令", compact=True)
         self.btn_copy_full.setMinimumWidth(112)
         self.btn_copy_full.clicked.connect(lambda: self._copy_text(self.edit_full_cmd.text(), "完整命令行"))
         cmd_head.addWidget(self.btn_copy_full)
         kml.addLayout(cmd_head)
+
+        path_ok, path_warn = check_automas_app_root_path(self._app_root)
+        self.lbl_automas_path_warn = _lbl(path_warn, "sans", 8.3, T.AMBER)
+        self.lbl_automas_path_warn.setWordWrap(True)
+        self.lbl_automas_path_warn.setVisible(not path_ok)
+        kml.addWidget(self.lbl_automas_path_warn)
 
         self.edit_full_cmd = QLineEdit()
         self.edit_full_cmd.setReadOnly(True)
@@ -762,6 +801,50 @@ class ScheduleTaskDialog(QDialog):
         )
         self._rebuild_plan_list()
         self.refresh_task_status(use_cache=True)
+
+    def build_automas_args_text(self) -> str:
+        """按当前所选目标生成 AUTO-MAS 通用脚本推荐启动参数字符串。"""
+        cur = self.build_config()
+        automas_cfg = ScheduleConfig(
+            task_name=cur.task_name,
+            mode=cur.mode,
+            pipeline_name=cur.pipeline_name,
+            after="close_game_and_app",
+            resume=cur.resume and cur.mode == "daily",
+            no_launch=cur.no_launch,
+            exit_after=True,
+            close_game_on_error=True,
+            no_countdown=True,
+            minimized=cur.minimized,
+            delay_s=0,
+        )
+        _prog, base_args, _wd = self._launch_exec_parts
+        return subprocess.list2cmdline([*base_args, *build_launch_args(automas_cfg)])
+
+    def latest_log_abs_path(self) -> str:
+        """返回 data/logs/latest.log 的绝对路径文本（供 AUTO-MAS 日志监控使用）。"""
+        if self._app_root != APP_ROOT:
+            return str((self._app_root / "data" / "logs" / "latest.log").resolve())
+        return str(LATEST_LOG_PATH.resolve())
+
+    def _copy_latest_log_path(self) -> str:
+        log_path = self.latest_log_abs_path()
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(log_path)
+        self.lbl_copy_feedback.setText(f"已复制 latest.log 绝对路径到剪贴板：{log_path}")
+        self.lbl_copy_feedback.setStyleSheet(f"color:{T.JADE}; background: transparent;")
+        return log_path
+
+    def _copy_automas_args(self) -> None:
+        args_text = self.build_automas_args_text()
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(args_text)
+        self.lbl_copy_feedback.setText(
+            r"已复制 AUTO-MAS 推荐参数到剪贴板（日志路径填 data\logs\latest.log，完成关键字 [SVHP:SUCCESS]）。"
+        )
+        self.lbl_copy_feedback.setStyleSheet(f"color:{T.JADE}; background: transparent;")
 
     def _copy_text(self, text: str, label: str) -> None:
         cb = QGuiApplication.clipboard()

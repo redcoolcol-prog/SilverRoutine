@@ -94,6 +94,7 @@ CLI_HELP_SUMMARY = (
     "  --no-launch                不自动拉起官方启动器，仅接管已打开的游戏窗口\n"
     "  --after <动作>             覆盖收尾动作：none / close_game / quit / display_off / sleep\n"
     "  --exit-after               任务结束（无论成功或失败）并完成收尾后自动退出程序并返回退出码\n"
+    "  --close-game-on-error      仅命令行自动运行：异常失败（非 F8 急停）时自动关闭游戏窗口释放前台\n"
     "  --no-countdown             跳过收尾前的防误触倒计时弹窗（适合定时无人值守）\n"
     "  --minimized                启动时最小化窗口（若开启最小化到托盘则缩进托盘）\n"
     "  --delay <秒数>             自动出发前缓冲延迟（默认 3 秒，范围 0~300）\n"
@@ -161,6 +162,7 @@ class LaunchOptions:
     no_launch: bool = False
     after: str | None = None  # None=沿用设置；否则为 post_run_action 规范值
     exit_after: bool = False
+    close_game_on_error: bool = False
     no_countdown: bool = False
     minimized: bool = False
     delay_s: int = DEFAULT_AUTO_DELAY_S
@@ -212,6 +214,12 @@ def add_gui_launch_arguments(parser: argparse.ArgumentParser) -> argparse.Argume
         dest="exit_after",
         action="store_true",
         help="自动任务结束并完成收尾后退出程序（适合 Windows 任务计划程序）",
+    )
+    parser.add_argument(
+        "--close-game-on-error",
+        dest="close_game_on_error",
+        action="store_true",
+        help="仅命令行自动运行生效：若任务异常失败（非 F8 手动急停），自动关闭《白银之城》游戏窗口以交还桌面，适合 AUTO-MAS 等多游戏队列调度",
     )
     parser.add_argument(
         "--no-countdown",
@@ -287,6 +295,7 @@ def launch_options_from_namespace(ns: argparse.Namespace) -> LaunchOptions:
         no_launch=bool(getattr(ns, "no_launch", False)),
         after=after,
         exit_after=bool(getattr(ns, "exit_after", False)),
+        close_game_on_error=bool(getattr(ns, "close_game_on_error", False)),
         no_countdown=bool(getattr(ns, "no_countdown", False)),
         minimized=bool(getattr(ns, "minimized", False)),
         delay_s=delay_s,
@@ -308,6 +317,7 @@ class ScheduleConfig:
     resume: bool = False
     no_launch: bool = False
     exit_after: bool = True
+    close_game_on_error: bool = False
     no_countdown: bool = True
     minimized: bool = False
     delay_s: int = DEFAULT_AUTO_DELAY_S
@@ -353,6 +363,8 @@ def build_launch_args(cfg: ScheduleConfig) -> list[str]:
         args.append("--no-countdown")
     if cfg.exit_after:
         args.append("--exit-after")
+    if cfg.close_game_on_error:
+        args.append("--close-game-on-error")
     if cfg.minimized:
         args.append("--minimized")
     delay = max(0, min(MAX_AUTO_DELAY_S, int(cfg.delay_s)))
@@ -730,6 +742,7 @@ class ScheduledPlan:
     resume: bool = False
     no_launch: bool = False
     exit_after: bool = True
+    close_game_on_error: bool = False
     no_countdown: bool = True
     minimized: bool = False
     delay_s: int = DEFAULT_AUTO_DELAY_S
@@ -771,6 +784,7 @@ class ScheduledPlan:
             resume=bool(self.resume) and mode == "daily",
             no_launch=bool(self.no_launch),
             exit_after=bool(self.exit_after),
+            close_game_on_error=bool(self.close_game_on_error),
             no_countdown=bool(self.no_countdown),
             minimized=bool(self.minimized),
             delay_s=delay_s,
@@ -789,6 +803,7 @@ class ScheduledPlan:
             resume=p.resume,
             no_launch=p.no_launch,
             exit_after=p.exit_after,
+            close_game_on_error=p.close_game_on_error,
             no_countdown=p.no_countdown,
             minimized=p.minimized,
             delay_s=p.delay_s,
@@ -805,12 +820,14 @@ class ScheduledPlan:
         p = self.normalized()
         after = p.after
         exit_after = p.exit_after
+        close_game_on_error = p.close_game_on_error
         minimized = p.minimized
         delay_s = p.delay_s
         if safe_trial:
             if after in ("close_game_and_app", "turn_off_display", "sleep_pc"):
                 after = "none"
             exit_after = False
+            close_game_on_error = False
             minimized = False
             delay_s = 0
         return LaunchOptions(
@@ -820,6 +837,7 @@ class ScheduledPlan:
             no_launch=p.no_launch,
             after=after,
             exit_after=exit_after,
+            close_game_on_error=close_game_on_error,
             no_countdown=p.no_countdown,
             minimized=minimized,
             delay_s=delay_s,
@@ -858,6 +876,7 @@ class ScheduledPlan:
             "resume": p.resume,
             "no_launch": p.no_launch,
             "exit_after": p.exit_after,
+            "close_game_on_error": p.close_game_on_error,
             "no_countdown": p.no_countdown,
             "minimized": p.minimized,
             "delay_s": p.delay_s,
@@ -879,6 +898,7 @@ class ScheduledPlan:
             resume=bool(raw.get("resume", False)),
             no_launch=bool(raw.get("no_launch", False)),
             exit_after=bool(raw.get("exit_after", True)),
+            close_game_on_error=bool(raw.get("close_game_on_error", False)),
             no_countdown=bool(raw.get("no_countdown", True)),
             minimized=bool(raw.get("minimized", False)),
             delay_s=int(raw.get("delay_s", DEFAULT_AUTO_DELAY_S)),

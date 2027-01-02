@@ -553,3 +553,127 @@ def test_confirm_safe_activity_exit_and_risk_blocking() -> None:
     ctx2 = BotContext(_StaticSource(_blank_frame()), ocr=risk_ocr, input_backend=dry2, dry_run=True)
     assert _confirm_safe_activity_exit(ctx2) is False
     assert not dry2.actions
+
+
+def test_pipeline_run_condition_legacy_compat_and_conditional_skip(tmp_path):
+    """验证 Pipeline 节点 run_condition 向下兼容、条件徽章、星期与周常跳过逻辑（纯 DryRunInput）。"""
+    from datetime import datetime
+    import json
+    import numpy as np
+    import pytest
+
+    from svhp.capture import ImageFileSource
+    from svhp.engine import BotContext
+    from svhp.input import DryRunInput
+    from svhp.pipeline import (
+        PipelineItem,
+        PipelineProfile,
+        export_pipeline_profile_share,
+        format_run_condition_badge,
+        import_pipeline_profile_share,
+        load_pipeline_store,
+        run_pipeline,
+        should_run_item,
+    )
+    from svhp.progress import mark_weekly_task_done
+    from svhp.vision import OcrBox
+
+    # 1) 旧版 pipelines.json（不含 run_condition）100% 向下兼容，默认 always
+    legacy_path = tmp_path / "pipelines.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "active_profile_id": "p1",
+                "profiles": [
+                    {
+                        "id": "p1",
+                        "name": "旧方案",
+                        "items": [{"uid": "u1", "task_id": "stamina", "enabled": True}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = load_pipeline_store(legacy_path)
+    assert store.active_profile().items[0].run_condition == {"mode": "always"}
+    assert format_run_condition_badge(store.active_profile().items[0].run_condition) == ""
+
+    # 2) 条件徽章与判定：weekdays 与 until_weekly_done
+    it_day = PipelineItem(
+        uid="u_day",
+        task_id="hilbert",
+        enabled=True,
+        run_condition={"mode": "weekdays", "weekdays": ["SAT", "MON"]},
+    )
+    assert format_run_condition_badge(it_day.run_condition, task_id="hilbert") == "仅周一/周六"
+    mon_dt = datetime(2027, 1, 4, 10, 0, 0)  # 周一
+    tue_dt = datetime(2027, 1, 5, 10, 0, 0)  # 周二
+    assert should_run_item(it_day, now=mon_dt, reset_hour=4)[0] is True
+    ok_tue, reason_tue = should_run_item(it_day, now=tue_dt, reset_hour=4)
+    assert ok_tue is False and "仅周一/周六" in reason_tue
+
+    wk_path = tmp_path / "weekly_progress.json"
+    it_wk = PipelineItem(
+        uid="u_wk",
+        task_id="hilbert",
+        enabled=True,
+        run_condition={"mode": "until_weekly_done", "weekly_key": "hilbert_weekly"},
+    )
+    assert format_run_condition_badge(it_wk.run_condition, task_id="hilbert") == "本周未满执行"
+    wk_prog_done = mark_weekly_task_done("hilbert_weekly", path=wk_path, now=mon_dt, reset_hour=4)
+    ok_wk, reason_wk = should_run_item(it_wk, now=mon_dt, reset_hour=4, weekly_progress=wk_prog_done)
+    assert ok_wk is False and "希尔伯特周报酬" in reason_wk
+
+    # 3) run_pipeline 全节点条件跳过时优雅返回清晰汇总，不发输入、不报错
+    class _StubOcr:
+        def read(self, _img, *, roi=None, use_cache=None):
+            return [OcrBox("LV.60", 0.99, ((10, 10), (50, 10), (50, 30), (10, 30)))]
+
+    ctx = BotContext(
+        ImageFileSource(np.zeros((1080, 1920, 3), dtype=np.uint8)),
+        ocr=_StubOcr(),
+        input_backend=DryRunInput(),
+        dry_run=True,
+        stop_check=lambda: False,
+    )
+    events: list[tuple[str, str, str, str]] = []
+    summary = run_pipeline(
+        ctx,
+        [it_day, it_wk],
+        profile_name="周常测试",
+        on_item=lambda u, t, s, m: events.append((u, t, s, m)),
+        weekly_progress_path=wk_path,
+        data_dir=tmp_path,
+        daily_reset_hour=4,
+        now=tue_dt,
+    )
+    assert "条件跳过" in summary
+    assert len(events) == 2 and all(st == "done" and "条件跳过" in msg for _, _, st, msg in events)
+
+    # 4) 方案脱敏抄作业导出与严格校验导入（含敏感脱敏与同名冲突防覆写）
+    prof = PipelineProfile(
+        id="local_secret_id",
+        name=r"我的方案 C:\Users\Alice\dir",
+        items=(it_day, it_wk),
+    )
+    share_str = export_pipeline_profile_share(prof)
+    assert "SilverRoutine.PipelineShare" in share_str
+    assert "Alice" not in share_str
+    assert "local_secret_id" not in share_str
+
+    imported = import_pipeline_profile_share(share_str, existing_names=[r"我的方案 C:\Users\***\dir"])
+    assert imported.id != prof.id
+    assert imported.name.endswith("(导入)")
+    assert len(imported.items) == 2
+    assert imported.items[0].run_condition == {"mode": "weekdays", "weekdays": ["MON", "SAT"]}
+    assert imported.items[1].run_condition == {"mode": "until_weekly_done", "weekly_key": "hilbert_weekly"}
+
+    # 严格 Schema 校验拒收非法 JSON / 未知任务 / 空任务
+    with pytest.raises(ValueError, match="格式无效"):
+        import_pipeline_profile_share("{bad json")
+    with pytest.raises(ValueError, match="无法识别的任务类型"):
+        import_pipeline_profile_share(json.dumps({"profile": {"name": "坏", "items": [{"task_id": "evil_task"}]}}))
+    with pytest.raises(ValueError, match="不能为空"):
+        import_pipeline_profile_share(json.dumps({"profile": {"name": "空", "items": []}}))

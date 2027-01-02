@@ -46,9 +46,22 @@ def test_parse_gui_launch_args_defaults_and_auto_modes():
     assert not empty.show_help
     assert empty.parse_error == ""
     assert not empty.skip_disclaimer
+    assert empty.close_game_on_error is False
 
     daily = parse_gui_launch_args(
-        ["--run", "daily", "--resume", "--after", "quit", "--no-countdown", "--exit-after", "--minimized", "--delay", "5"]
+        [
+            "--run",
+            "daily",
+            "--resume",
+            "--after",
+            "quit",
+            "--no-countdown",
+            "--exit-after",
+            "--close-game-on-error",
+            "--minimized",
+            "--delay",
+            "5",
+        ]
     )
     assert daily.is_auto_run
     assert daily.run_mode == "daily"
@@ -56,17 +69,19 @@ def test_parse_gui_launch_args_defaults_and_auto_modes():
     assert daily.after == "close_game_and_app"
     assert daily.no_countdown is True
     assert daily.exit_after is True
+    assert daily.close_game_on_error is True
     assert daily.minimized is True
     assert daily.delay_s == 5
     assert daily.skip_disclaimer is True
 
     # 仅传 --pipeline 自动切换到 pipeline 模式
-    pipe = parse_gui_launch_args(["--pipeline", "日常 + 城中玩法", "--after", "sleep", "--no-launch"])
+    pipe = parse_gui_launch_args(["--pipeline", "日常 + 城中玩法", "--after", "sleep", "--no-launch", "--close-game-on-error"])
     assert pipe.is_auto_run
     assert pipe.run_mode == "pipeline"
     assert pipe.pipeline == "日常 + 城中玩法"
     assert pipe.after == "sleep_pc"
     assert pipe.no_launch is True
+    assert pipe.close_game_on_error is True
 
     # 未知 Qt 参数宽容忽略
     qt_mixed = parse_gui_launch_args(["--platform", "offscreen", "--run", "daily"])
@@ -79,16 +94,36 @@ def test_parse_gui_launch_args_defaults_and_auto_modes():
 
 
 def test_cli_subcommands_accept_launch_and_pipeline_args():
+    from svhp.scheduler import launch_options_from_namespace
+
     parser = build_parser()
     gui_args = parser.parse_args(
-        ["gui", "--pipeline", "标准日常", "--after", "display_off", "--no-countdown", "--exit-after", "--delay", "0"]
+        [
+            "gui",
+            "--pipeline",
+            "标准日常",
+            "--after",
+            "display_off",
+            "--no-countdown",
+            "--exit-after",
+            "--close-game-on-error",
+            "--delay",
+            "0",
+        ]
     )
     assert gui_args.cmd == "gui"
     assert gui_args.pipeline == "标准日常"
     assert gui_args.after == "display_off"
     assert gui_args.no_countdown is True
     assert gui_args.exit_after is True
+    assert gui_args.close_game_on_error is True
     assert gui_args.delay_s == 0
+    opts = launch_options_from_namespace(gui_args)
+    assert opts.close_game_on_error is True
+
+    gui_default = parser.parse_args(["gui", "--run", "daily"])
+    assert gui_default.close_game_on_error is False
+    assert launch_options_from_namespace(gui_default).close_game_on_error is False
 
     run_pipe = parser.parse_args(["run", "pipeline", "--pipeline", "极速清体力", "--no-launch"])
     assert run_pipe.cmd == "run"
@@ -145,8 +180,29 @@ def test_normalizers_and_command_builder():
     )
     assert prog.endswith("SilverRoutine.exe")
     assert "--pipeline" in args_str and "--exit-after" in args_str
+    assert "--close-game-on-error" not in args_str
     assert wd.endswith("Silver Routine")
     assert '"D:\\Silver Routine\\SilverRoutine.exe"' in full or "SilverRoutine.exe" in full
+
+    cfg_automas = ScheduleConfig(
+        mode="daily",
+        after="close_game_and_app",
+        no_countdown=True,
+        exit_after=True,
+        close_game_on_error=True,
+        delay_s=0,
+    )
+    assert build_launch_args(cfg_automas) == [
+        "--run",
+        "daily",
+        "--after",
+        "quit",
+        "--no-countdown",
+        "--exit-after",
+        "--close-game-on-error",
+        "--delay",
+        "0",
+    ]
 
 
 def test_task_scheduler_xml_enforces_interactive_highest_and_weekly_days():
@@ -274,12 +330,20 @@ def test_gui_schedule_dialog_and_cli_auto_run_offscreen(monkeypatch):
             assert "--run daily" in dlg.edit_args.text()
             assert dlg.btn_delete_task.isEnabled() is False
             assert dlg.btn_run_system_task.isEnabled() is False
+            assert (
+                dlg.build_automas_args_text()
+                == "--run daily --after quit --no-countdown --exit-after --close-game-on-error --delay 0"
+            )
             # 切换为 pipeline 模式并选择「极速清体力」
             dlg.combo_mode.setCurrentIndex(1)
             idx = dlg.combo_pipeline.findData("极速清体力")
             dlg.combo_pipeline.setCurrentIndex(idx)
             assert "--pipeline 极速清体力" in dlg.edit_args.text()
             assert "SilverRoutine.exe" in dlg.edit_full_cmd.text()
+            assert (
+                dlg.build_automas_args_text()
+                == "--pipeline 极速清体力 --after quit --no-countdown --exit-after --close-game-on-error --delay 0"
+            )
         finally:
             dlg.close()
 
@@ -392,17 +456,26 @@ def test_multi_schedule_store_migration_sync_and_run_now(tmp_path: Path):
     assert ok_run is True and "SilverRoutine_Daily" in msg_run
     assert any("/Run" in c and "/TN" in c for c in cmds)
 
-    # 4. 一键试跑安全选项：默认屏蔽自动退出/休眠，保留 [试跑] 标记，支持跳过推送
-    safe_opts = plan_workday.to_launch_options(safe_trial=True, is_trial=True, skip_notify=False)
+    # 4. 一键试跑安全选项：默认屏蔽自动退出/休眠/异常关游戏，保留 [试跑] 标记，支持跳过推送
+    plan_with_err_close = ScheduledPlan.from_dict(
+        {**plan_workday.to_dict(), "close_game_on_error": True}
+    )
+    assert plan_with_err_close.close_game_on_error is True
+    assert plan_with_err_close.to_schedule_config().close_game_on_error is True
+    assert plan_with_err_close.to_dict()["close_game_on_error"] is True
+
+    safe_opts = plan_with_err_close.to_launch_options(safe_trial=True, is_trial=True, skip_notify=False)
     assert safe_opts.after == "none"
     assert safe_opts.exit_after is False
+    assert safe_opts.close_game_on_error is False
     assert safe_opts.delay_s == 0
     assert safe_opts.is_trial is True
     assert safe_opts.skip_notify is False
 
-    skip_opts = plan_workday.to_launch_options(safe_trial=False, is_trial=True, skip_notify=True)
+    skip_opts = plan_with_err_close.to_launch_options(safe_trial=False, is_trial=True, skip_notify=True)
     assert skip_opts.after == "sleep_pc"
     assert skip_opts.exit_after is True
+    assert skip_opts.close_game_on_error is True
     assert skip_opts.skip_notify is True
 
 
@@ -440,18 +513,23 @@ def test_single_instance_guard_and_launch_gui_exit_code_4(tmp_path: Path):
     assert k_dup.closed == [1001]
 
     # launch_gui 在定时任务自动运行且互斥冲突时优雅退出返回 EXIT_ALREADY_RUNNING (4)
+    # 且绝不覆盖或清空正在运行的正式实例的 latest.log
     from svhp.gui.window import launch_gui
 
     k_conflict = _FakeKernel32(already_exists=True)
     guard_conflict = SingleInstanceGuard(kernel32=k_conflict)
     logs_dir = tmp_path / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    existing_latest = logs_dir / "latest.log"
+    existing_latest.write_text("2027-01-01 08:00:00 正式实例运行中\n", encoding="utf-8")
     rc = launch_gui(
         ["--run", "daily", "--exit-after"],
         instance_guard=guard_conflict,
         logs_dir=logs_dir,
     )
     assert rc == EXIT_ALREADY_RUNNING
-    assert any(logs_dir.glob("*.log"))
+    assert any(logs_dir.glob("session_*.log"))
+    assert existing_latest.read_text(encoding="utf-8") == "2027-01-01 08:00:00 正式实例运行中\n"
 
 
 def test_schedule_dialog_multi_plans_and_trial_callback(tmp_path: Path):

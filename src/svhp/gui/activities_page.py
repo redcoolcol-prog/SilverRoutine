@@ -37,11 +37,13 @@ from svhp.gui.widgets import (
 
 log = logging.getLogger("svhp")
 
-_MODE_STYLE: dict[str, tuple[str, str]] = {
-    "copilot": ("◈", T.JADE),
-    "auto": ("⚙", T.GOLD),
-    "hybrid": ("❖", T.AZURE),
-}
+def _mode_style(mode: str) -> tuple[str, str]:
+    table = {
+        "copilot": ("◈", T.JADE),
+        "auto": ("⚙", T.GOLD),
+        "hybrid": ("❖", T.AZURE),
+    }
+    return table.get(mode, ("◆", T.GOLD))
 
 
 def _make_label(text: str, kind: str, size: float, color: str, *, bold: bool = False) -> QLabel:
@@ -67,8 +69,17 @@ class _ActivityCard(_HoverButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        is_light = T.is_light_theme()
         if T.is_liquid_glass():
             paint_liquid_glass(p, r, radius=12.0, highlight=self._hover, tint_alpha=136 if self._hover else 112)
+        elif is_light:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(qc(T.ROYAL, 150) if self._hover else qc(T.NAVY, 248))
+            p.drawRoundedRect(r, 7, 7)
+            if self._hover:
+                paint_ornate_frame(p, r, qc(T.GOLD, 195), corner=9.0, notch=False)
+            else:
+                paint_silver_frame(p, r, radius=7.0)
         else:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(qc(T.NAVY, 205 if self._hover else 168))
@@ -78,10 +89,10 @@ class _ActivityCard(_HoverButton):
             else:
                 paint_silver_frame(p, r, radius=6.0)
 
-        _glyph, tone = _MODE_STYLE.get(self.spec.mode, ("◆", T.GOLD))
+        _glyph, tone = _mode_style(self.spec.mode)
         cx, cy = r.left() + 38, r.center().y()
         p.setPen(QPen(qc(tone, 220 if self._hover else 190), 1.25))
-        p.setBrush(qc(T.INK, 210))
+        p.setBrush(qc(T.NIGHT if is_light else T.INK, 235 if is_light else 210))
         p.drawEllipse(QPointF(cx, cy), 21, 21)
         p.setPen(QPen(qc(tone, 70), 0.8))
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -354,7 +365,7 @@ class ActivitiesPage(QWidget):
         panel = self._ensure_panel(activity_id)
         self.panel_stack.setCurrentWidget(panel)
         self.lbl_detail_title.setText(spec.name)
-        _glyph, tone = _MODE_STYLE.get(spec.mode, ("◆", T.GOLD))
+        _glyph, tone = _mode_style(spec.mode)
         self.lbl_detail_badge.setText(f"·  {spec.display_badge}")
         self.lbl_detail_badge.setStyleSheet(f"color:{tone}; background: transparent;")
         self.stack.setCurrentIndex(1)

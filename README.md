@@ -139,7 +139,9 @@
 
 ## 定时计划与命令行启动
 
-打包版 `SilverRoutine.exe` 与源码模式 `svhp gui` 均内置 **多定时计划管理**（Windows 任务计划程序一键写入/批量同步）、**单实例防双开互斥锁** 与 **双模式一键试跑**（可在软件 **「设置 → 定时启动与命令行参数」** 中可视化配置）。
+打包版 `SilverRoutine.exe` 与源码模式 `svhp gui` 均内置 **多定时计划管理**（Windows 任务计划程序一键写入/批量同步）、**单实例防双开互斥锁** 与 **双模式一键试跑**（可在软件 **「设置 → 定时与联动」** 中可视化配置）。
+
+> **AUTO-MAS 聚合调度接入**：本工具已原生支持 **AUTO-MAS** 统一日志镜像（`data/logs/latest.log`）、终结哨兵（`[SVHP:SUCCESS]` / `[SVHP:STOPPED]` / `[SVHP:ERROR]`）与异常关游戏参数（`--close-game-on-error`），并可在定时弹窗一键复制接入参数。完整配置步骤请参阅 **[AUTO-MAS 接入指南](docs/AUTO_MAS_GUIDE.md)**。
 
 <details>
 <summary><b>展开查看命令行启动参数与退出码规范</b></summary>

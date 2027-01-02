@@ -5317,6 +5317,82 @@ def test_result_skip_and_exit_same_button_clicked_once_and_hold_keep_avoids_play
     assert len(skip_exit_clicks) == 1, f"「跳过并退出」同一按钮只应点击 1 次，实际点击了：{skip_exit_clicks}"
 
 
+def test_redvine_world_nav_flips_menu_page1_and_prefers_left_activity_list():
+    """回归：红藤大世界导航遇到 Esc 菜单第 2 页时先翻回第 1 页，并在活动目录优先点左侧栏「红藤秘弈」而非右侧详情文案。"""
+    from svhp.activities.redvine.runner import _RV_ACTIVITY_LEFT
+    from svhp.tasks import nav as nav_mod
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    state = {"phase": "menu_p2"}
+    left_roi = tuple(round(float(v), 4) for v in _RV_ACTIVITY_LEFT)
+    menu_rep_roi = tuple(round(float(v), 4) for v in nav_mod.ROI_MENU_REP)
+    menu_unstuck_roi = tuple(round(float(v), 4) for v in nav_mod.ROI_MENU_UNSTUCK)
+    menu_left_roi = tuple(round(float(v), 4) for v in nav_mod.ROI_MENU_LEFT)
+
+    class _MenuNavOcr:
+        def read(self, _image: np.ndarray, *, roi=None, use_cache=None) -> list[OcrBox]:
+            if roi is None:
+                return []
+            key = tuple(round(float(v), 4) for v in roi)
+            p = state["phase"]
+            if p in ("menu_p2", "menu_p1"):
+                if key == menu_rep_roi:
+                    return [_ocr_box("声望", 960, 275)]
+                if key == menu_unstuck_roi:
+                    return [_ocr_box("脱离卡死", 1560, 670)]
+                if key == menu_left_roi and p == "menu_p1":
+                    return [_ocr_box("城中大事", 350, 480), _ocr_box("城中动向", 350, 560)]
+                return []
+            if p == "city_trends":
+                if key == left_roi:
+                    return [_ocr_box("万能事务", 240, 420)]
+                return []
+            if p == "affairs":
+                if key == left_roi:
+                    return [_ocr_box("红藤秘弈", 240, 520)]
+                if key == _roi_key("activity_list"):
+                    # 右侧详情区故意放一个同名标题干扰项，验证优先命中左侧目录 (240, 520)
+                    return [_ocr_box("红藤秘弈", 1180, 320)]
+                return []
+            if p == "map":
+                if key == _roi_key("map_teleport"):
+                    return [_ocr_box("快速移动", 1620, 985)]
+                return []
+            if p == "arrived":
+                if key == _roi_key("banner_center"):
+                    return [_ocr_box("回合开始", 440, 520)]
+            return []
+
+    class _NavInput(DryRunInput):
+        def click(self, x: int, y: int, *, button: str = "left", hold_s: float = 0.04) -> None:
+            super().click(x, y, button=button, hold_s=hold_s)
+            p = state["phase"]
+            if p == "menu_p2" and x <= 280:
+                state["phase"] = "menu_p1"
+            elif p == "menu_p1" and 300 <= x <= 420 and 520 <= y <= 600:
+                state["phase"] = "city_trends"
+            elif p == "city_trends" and 180 <= x <= 320 and 380 <= y <= 460:
+                state["phase"] = "affairs"
+            elif p == "affairs" and 180 <= x <= 320 and 480 <= y <= 560:
+                state["phase"] = "map"
+            elif p == "map" and x >= 1500:
+                state["phase"] = "arrived"
+
+    inp = _NavInput()
+    ctx = BotContext(
+        _StaticSource(img),
+        ocr=_MenuNavOcr(),
+        input_backend=inp,
+        dry_run=False,
+        **_fast_time_kwargs(),
+    )
+    assert _navigate_from_world(ctx, RedvineConfig(entry_mode="world"), teleport_timeout_s=5.0) is True
+    assert state["phase"] == "arrived"
+    clicks = [(a["x"], a["y"]) for a in inp.actions if a["kind"] == "click"]
+    assert (240, 520) in clicks
+    assert (1180, 320) not in clicks
+
+
 
 
 

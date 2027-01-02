@@ -29,10 +29,10 @@ from .config import (
 from .runner import run_coffee
 
 
-def _make_label(text: str, size: float = 9.2, color: str = T.IVORY, *, bold: bool = False, kind: str = "sans") -> QLabel:
+def _make_label(text: str, size: float = 9.2, color: str | None = None, *, bold: bool = False, kind: str = "sans") -> QLabel:
     lbl = QLabel(text)
     lbl.setFont(font(kind, size, bold=bold))
-    lbl.setStyleSheet(f"color:{color}; background: transparent;")
+    lbl.setStyleSheet(f"color:{color or T.IVORY}; background: transparent;")
     return lbl
 
 

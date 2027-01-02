@@ -6,7 +6,19 @@ import math
 import random
 
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient, QRegion, QWheelEvent
+from PySide6.QtGui import (
+    QColor,
+    QKeyEvent,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QRadialGradient,
+    QRegion,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractSpinBox,
@@ -17,6 +29,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QScrollArea,
     QStackedWidget,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -27,6 +40,19 @@ _AA = QPainter.RenderHint.Antialiasing
 _NOPEN = Qt.PenStyle.NoPen
 _NOBRUSH = Qt.BrushStyle.NoBrush
 A = Qt.AlignmentFlag
+
+# 全局页面切换动效风格（由 LauncherWindow 同步 prefs，支持 "parallax" | "sweep" | "none"）
+_GLOBAL_TRANSITION_STYLE: str = "parallax"
+
+
+def global_transition_style() -> str:
+    return _GLOBAL_TRANSITION_STYLE
+
+
+def set_global_transition_style(style: str) -> None:
+    global _GLOBAL_TRANSITION_STYLE
+    key = str(style or "").strip().lower()
+    _GLOBAL_TRANSITION_STYLE = key if key in ("parallax", "sweep", "none") else "parallax"
 
 
 def flags(*items) -> int:
@@ -52,14 +78,82 @@ def star_path(cx: float, cy: float, r_out: float, r_in: float, points: int = 4, 
     return path
 
 
+def _chamfer_path(r: QRectF, cut: float = 10.0) -> QPainterPath:
+    """生成 45° 双切角（左上、右下切角）机能风外框路径。"""
+    c = max(3.0, min(float(cut), r.width() * 0.18, r.height() * 0.28))
+    x0, y0, x1, y1 = r.left(), r.top(), r.right(), r.bottom()
+    path = QPainterPath()
+    path.moveTo(x0 + c, y0)
+    path.lineTo(x1, y0)
+    path.lineTo(x1, y1 - c)
+    path.lineTo(x1 - c, y1)
+    path.lineTo(x0, y1)
+    path.lineTo(x0, y0 + c)
+    path.closeSubpath()
+    return path
+
+
 def paint_ornate_frame(p: QPainter, r: QRectF, color: QColor, *, corner: float = 12.0, notch: bool = True) -> None:
-    """新艺术风克制描边：淡细框 + 精致四角折线与微钉 + 可选顶部菱形扣。"""
+    """按当前主题 frame_style 分流绘制卡片饰框：ornate（雕花）/ chamfer（45°机能切角）/ minimal（素笺细框）。"""
+    style = T.current_theme().frame_style
     p.save()
+    p.setRenderHint(_AA)
     p.setBrush(_NOBRUSH)
+    rr = r.adjusted(0.5, 0.5, -0.5, -0.5)
+
+    if style == "chamfer":
+        # 天青曜墨 · 东方机能：45° 精密切角外框 + 四角极细瞄准刻度 + 顶部 2px 天青流光细线 + 朱砂微印
+        faint = QColor(color)
+        faint.setAlpha(min(faint.alpha(), 90))
+        p.setPen(QPen(faint, 1.0))
+        p.drawPath(_chamfer_path(rr, cut=min(11.0, corner)))
+
+        # 顶部 2px 能量微光条
+        top_g = QLinearGradient(rr.left() + 14, rr.top(), rr.right() - 10, rr.top())
+        top_g.setColorAt(0.0, QColor(color.red(), color.green(), color.blue(), 220))
+        top_g.setColorAt(0.55, QColor(color.red(), color.green(), color.blue(), 110))
+        top_g.setColorAt(1.0, QColor(color.red(), color.green(), color.blue(), 18))
+        p.setPen(QPen(top_g, 1.8))
+        p.drawLine(QPointF(rr.left() + min(11.0, corner) + 2, rr.top() + 0.6), QPointF(rr.right() - 8, rr.top() + 0.6))
+
+        # 左上 / 右下极细瞄准角标刻度
+        p.setPen(QPen(color, 1.25))
+        tick = min(10.0, corner * 0.85)
+        p.drawLine(QPointF(rr.right() - tick, rr.top() + 3.5), QPointF(rr.right() - 3.5, rr.top() + 3.5))
+        p.drawLine(QPointF(rr.right() - 3.5, rr.top() + 3.5), QPointF(rr.right() - 3.5, rr.top() + tick))
+        p.drawLine(QPointF(rr.left() + 3.5, rr.bottom() - tick), QPointF(rr.left() + 3.5, rr.bottom() - 3.5))
+        p.drawLine(QPointF(rr.left() + 3.5, rr.bottom() - 3.5), QPointF(rr.left() + tick, rr.bottom() - 3.5))
+        if notch:
+            p.setPen(_NOPEN)
+            p.setBrush(qc(T.CRIMSON, 215))
+            p.drawRect(QRectF(rr.right() - 16, rr.top() + 3.0, 4.0, 4.0))
+        p.restore()
+        return
+
+    if style == "minimal":
+        # 月白素笺 · 轻盈日间：干净细圆角青灰描边 + 顶部极淡黛青强调线 + 可选朱砂微点
+        border = QColor(color)
+        border.setAlpha(min(border.alpha(), 130))
+        p.setPen(QPen(border, 1.0))
+        p.drawRoundedRect(rr, 7.0, 7.0)
+        top_g = QLinearGradient(rr.left() + 18, rr.top(), rr.right() - 18, rr.top())
+        top_g.setColorAt(0.0, qc(T.GOLD, 0))
+        top_g.setColorAt(0.5, qc(T.GOLD, 110))
+        top_g.setColorAt(1.0, qc(T.GOLD, 0))
+        p.setPen(QPen(top_g, 1.4))
+        p.drawLine(QPointF(rr.left() + 14, rr.top() + 0.8), QPointF(rr.right() - 14, rr.top() + 0.8))
+        if notch:
+            p.setPen(_NOPEN)
+            p.setBrush(qc(T.CRIMSON, 195))
+            p.drawEllipse(QPointF(rr.center().x(), rr.top() + 0.8), 2.3, 2.3)
+        p.restore()
+        return
+
+    # 默认 ornate：雾都鎏金经典新艺术折线与菱形微钉
     faint = QColor(color)
     faint.setAlpha(min(faint.alpha(), 68))
     p.setPen(QPen(faint, 1))
-    p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
+    p.drawRoundedRect(rr, 4, 4)
     p.setPen(QPen(color, 1.15))
     x0, y0, x1, y1 = r.left() + 3, r.top() + 3, r.right() - 3, r.bottom() - 3
     for x, y, dx, dy in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
@@ -78,16 +172,32 @@ def paint_ornate_frame(p: QPainter, r: QRectF, color: QColor, *, corner: float =
 
 
 def paint_silver_frame(p: QPainter, r: QRectF, *, highlight: bool = False, radius: float = 6.0) -> None:
-    """液银玻璃细框（用于次级容器，实现视觉降噪与主次层级分离）。"""
+    """次级容器细框（跟随当前主题几何风格与深浅对比）。"""
+    style = T.current_theme().frame_style
+    is_light = T.is_light_theme()
     p.save()
+    p.setRenderHint(_AA)
     p.setBrush(_NOBRUSH)
-    border = qc(T.GOLD if highlight else T.SILVER_LO, 175 if highlight else 95)
+    rr = r.adjusted(0.5, 0.5, -0.5, -0.5)
+    if is_light:
+        border = qc(T.GOLD if highlight else T.SILVER_LO, 195 if highlight else 210)
+        p.setPen(QPen(border, 1.1 if highlight else 1.0))
+        p.drawRoundedRect(rr, max(6.0, radius), max(6.0, radius))
+        if highlight:
+            p.setPen(QPen(qc(T.GOLD, 95), 1.0))
+            p.drawLine(QPointF(rr.left() + 14, rr.top() + 1.0), QPointF(rr.right() - 14, rr.top() + 1.0))
+        p.restore()
+        return
+
+    border = qc(T.GOLD if highlight else T.SILVER_LO, 185 if highlight else 105)
     p.setPen(QPen(border, 1.0))
-    p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
-    # 顶部一条极淡液银高光线，增添玻璃与金属折射感
+    if style == "chamfer":
+        p.drawPath(_chamfer_path(rr, cut=7.0))
+    else:
+        p.drawRoundedRect(rr, radius, radius)
     top_g = QLinearGradient(r.left() + 18, r.top(), r.right() - 18, r.top())
     top_g.setColorAt(0.0, qc(T.SILVER, 0))
-    top_g.setColorAt(0.5, qc(T.GOLD_HI if highlight else T.SILVER, 95 if highlight else 62))
+    top_g.setColorAt(0.5, qc(T.GOLD_HI if highlight else T.SILVER, 110 if highlight else 62))
     top_g.setColorAt(1.0, qc(T.SILVER, 0))
     p.setPen(QPen(top_g, 1.0))
     p.drawLine(QPointF(r.left() + 14, r.top() + 1.0), QPointF(r.right() - 14, r.top() + 1.0))
@@ -103,37 +213,72 @@ def paint_liquid_glass(
     accent: str | None = None,
     tint_alpha: int = 128,
 ) -> None:
-    """液态玻璃（Liquid Glass）光学材质绘制：通透斜渐变体 + 顶部镜面弧光 + 棱镜折射双描边。"""
+    """液态玻璃（Liquid Glass）光学材质绘制：自动适配深色通透折射与浅色磨砂瓷白玻璃。"""
     p.save()
     p.setRenderHint(_AA)
+    is_light = T.is_light_theme()
     clip = QPainterPath()
-    clip.addRoundedRect(r, radius, radius)
+    if T.current_theme().frame_style == "chamfer" and not is_light:
+        clip = _chamfer_path(r, cut=min(10.0, radius))
+    else:
+        clip.addRoundedRect(r, radius, radius)
 
-    # 1) 半透明液态折射玻璃体（斜向冰蓝/午夜深玻璃渐变）
+    if is_light:
+        body = QLinearGradient(r.topLeft(), r.bottomRight())
+        if accent:
+            body.setColorAt(0.0, qc(accent, 115))
+            body.setColorAt(0.5, QColor(255, 255, 255, min(238, tint_alpha + 88)))
+            body.setColorAt(1.0, QColor(238, 245, 244, min(232, tint_alpha + 82)))
+        else:
+            body.setColorAt(0.0, QColor(255, 255, 255, min(238, tint_alpha + 92)))
+            body.setColorAt(0.5, QColor(246, 250, 249, min(226, tint_alpha + 78)))
+            body.setColorAt(1.0, QColor(234, 242, 240, min(220, tint_alpha + 72)))
+        p.setPen(_NOPEN)
+        p.setBrush(body)
+        p.drawPath(clip)
+
+        p.save()
+        p.setClipPath(clip)
+        spec_h = max(12.0, min(36.0, r.height() * 0.36))
+        spec = QLinearGradient(r.left(), r.top(), r.left(), r.top() + spec_h)
+        spec.setColorAt(0.0, QColor(255, 255, 255, 170))
+        spec.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(QRectF(r.left(), r.top(), r.width(), spec_h), spec)
+        p.restore()
+
+        p.setBrush(_NOBRUSH)
+        rim = QLinearGradient(r.topLeft(), r.bottomRight())
+        rim.setColorAt(0.0, qc(T.GOLD if highlight else "#FFFFFF", 220 if highlight else 235))
+        rim.setColorAt(0.5, qc(T.GOLD if highlight else T.SILVER_LO, 195 if highlight else 185))
+        rim.setColorAt(1.0, qc(T.GOLD_HI if highlight else T.SILVER, 165 if highlight else 120))
+        p.setPen(QPen(rim, 1.2 if highlight else 1.0))
+        p.drawRoundedRect(r.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
+        p.restore()
+        return
+
+    # 深色主题液态折射玻璃体
     body = QLinearGradient(r.topLeft(), r.bottomRight())
     if accent:
-        body.setColorAt(0.0, qc(accent, min(92, tint_alpha // 2 + 24)))
+        body.setColorAt(0.0, qc(accent, min(96, tint_alpha // 2 + 26)))
         body.setColorAt(0.45, qc(T.NAVY, tint_alpha))
-        body.setColorAt(1.0, qc(T.INK, min(185, tint_alpha + 28)))
+        body.setColorAt(1.0, qc(T.INK, min(188, tint_alpha + 28)))
     else:
-        body.setColorAt(0.0, QColor(200, 224, 255, 42 if highlight else 28))
+        body.setColorAt(0.0, qc(T.SILVER, 40 if highlight else 26))
         body.setColorAt(0.38, qc(T.NAVY, tint_alpha))
-        body.setColorAt(1.0, QColor(125, 165, 228, 30 if highlight else 18))
+        body.setColorAt(1.0, qc(T.AZURE, 28 if highlight else 16))
     p.setPen(_NOPEN)
     p.setBrush(body)
     p.drawPath(clip)
 
-    # 2) 顶部弧面液态镜面高光带（Specular Reflection，赋予曲面水晶光泽）
     p.save()
     p.setClipPath(clip)
     spec_h = max(14.0, min(42.0, r.height() * 0.42))
     spec = QLinearGradient(r.left(), r.top(), r.left(), r.top() + spec_h)
-    spec.setColorAt(0.0, QColor(240, 248, 255, 58 if highlight else 40))
-    spec.setColorAt(0.45, QColor(210, 230, 255, 18 if highlight else 11))
+    spec.setColorAt(0.0, QColor(240, 248, 255, 54 if highlight else 36))
+    spec.setColorAt(0.45, QColor(210, 230, 255, 16 if highlight else 10))
     spec.setColorAt(1.0, QColor(210, 230, 255, 0))
     p.fillRect(QRectF(r.left(), r.top(), r.width(), spec_h), spec)
 
-    # 底部微弱环境折射反光（Caustic Rim）
     bot_h = max(8.0, min(18.0, r.height() * 0.18))
     bot = QLinearGradient(r.left(), r.bottom() - bot_h, r.left(), r.bottom())
     bot.setColorAt(0.0, qc(T.GOLD_HI if highlight else T.SILVER, 0))
@@ -141,24 +286,25 @@ def paint_liquid_glass(
     p.fillRect(QRectF(r.left(), r.bottom() - bot_h, r.width(), bot_h), bot)
     p.restore()
 
-    # 3) 内缘微暗玻璃厚度折线
     p.setBrush(_NOBRUSH)
     p.setPen(QPen(QColor(5, 9, 20, 95), 1.0))
     p.drawRoundedRect(r.adjusted(1.5, 1.5, -1.5, -1.5), max(1.0, radius - 1.5), max(1.0, radius - 1.5))
 
-    # 4) 外缘斜向棱镜高光描边（左上冷铂白 -> 中段冰银 -> 右下淡淡鎏金反光）
     rim = QLinearGradient(r.topLeft(), r.bottomRight())
     if highlight:
-        rim.setColorAt(0.0, QColor(255, 252, 240, 235))
-        rim.setColorAt(0.45, qc(T.GOLD_HI, 210))
-        rim.setColorAt(1.0, QColor(196, 224, 255, 175))
+        rim.setColorAt(0.0, QColor(255, 252, 240, 230))
+        rim.setColorAt(0.45, qc(T.GOLD_HI, 215))
+        rim.setColorAt(1.0, qc(T.SILVER, 175))
     else:
-        rim.setColorAt(0.0, QColor(232, 244, 255, 195))
-        rim.setColorAt(0.35, QColor(156, 186, 232, 105))
-        rim.setColorAt(0.75, QColor(126, 152, 202, 75))
-        rim.setColorAt(1.0, qc(T.GOLD_HI, 125))
+        rim.setColorAt(0.0, qc(T.SILVER, 185))
+        rim.setColorAt(0.35, qc(T.SILVER_LO, 115))
+        rim.setColorAt(0.75, qc(T.SILVER_LO, 82))
+        rim.setColorAt(1.0, qc(T.GOLD_HI, 130))
     p.setPen(QPen(rim, 1.25 if highlight else 1.1))
-    p.drawRoundedRect(r.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
+    if T.current_theme().frame_style == "chamfer":
+        p.drawPath(_chamfer_path(r.adjusted(0.6, 0.6, -0.6, -0.6), cut=min(10.0, radius)))
+    else:
+        p.drawRoundedRect(r.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
     p.restore()
 
 
@@ -522,7 +668,7 @@ def _grab_transparent(widget: QWidget, size: QSize) -> QPixmap:
 
 
 class _PageTransitionOverlay(QWidget):
-    """置顶瞬态快照叠层：实时无缝铺底窗口 Backdrop 星空 + 透明交叉淡入微滑，彻底零白闪零重影。"""
+    """置顶瞬态快照叠层：实时无缝铺底窗口 Backdrop + 视差景深缩放滑移 + 可选斜向流光幕布，彻底零闪白。"""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
@@ -530,8 +676,9 @@ class _PageTransitionOverlay(QWidget):
         self._old_pix: QPixmap | None = None
         self._new_pix: QPixmap | None = None
         self._progress: float = 1.0
-        self._dx: float = 0.0
-        self._dy: float = 0.0
+        self._orientation: str = "vertical"
+        self._direction: float = 1.0
+        self._style: str = "parallax"
         self.hide()
 
     def _find_backdrop(self) -> Backdrop | None:
@@ -542,11 +689,20 @@ class _PageTransitionOverlay(QWidget):
             cur = cur.parentWidget()
         return None
 
-    def start_frame(self, old_pix: QPixmap, new_pix: QPixmap, dx: float, dy: float) -> None:
+    def start_frame(
+        self,
+        old_pix: QPixmap,
+        new_pix: QPixmap,
+        *,
+        orientation: str,
+        direction: float,
+        style: str,
+    ) -> None:
         self._old_pix = old_pix
         self._new_pix = new_pix
-        self._dx = dx
-        self._dy = dy
+        self._orientation = orientation
+        self._direction = direction
+        self._style = style
         self._progress = 0.0
         self.setGeometry(self.parentWidget().rect())
         self.raise_()
@@ -562,13 +718,25 @@ class _PageTransitionOverlay(QWidget):
         self._old_pix = None
         self._new_pix = None
 
+    def _draw_scaled_page(self, p: QPainter, pix: QPixmap, dx: float, dy: float, scale: float, opacity: float) -> None:
+        if opacity <= 0.005:
+            return
+        w, h = float(self.width()), float(self.height())
+        p.save()
+        p.setOpacity(max(0.0, min(1.0, opacity)))
+        p.translate(w * 0.5 + dx, h * 0.5 + dy)
+        p.scale(scale, scale)
+        p.translate(-w * 0.5, -h * 0.5)
+        p.drawPixmap(QPointF(0.0, 0.0), pix)
+        p.restore()
+
     def paintEvent(self, _event) -> None:  # noqa: N802
         if self._old_pix is None or self._new_pix is None:
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-        # 1) 先像素级无缝绘制主窗口 Backdrop 底图（盖住底层新页防重影，且彻底杜绝白闪！）
+        # 1) 先像素级无缝绘制主窗口 Backdrop 底图（盖住底层新页防重影，彻底零白闪）
         backdrop = self._find_backdrop()
         if backdrop is not None:
             offset = self.mapTo(backdrop, QPoint(0, 0))
@@ -579,42 +747,111 @@ class _PageTransitionOverlay(QWidget):
         else:
             p.fillRect(self.rect(), qc(T.NIGHT))
 
-        # 2) 叠合透明背景的旧页淡出与新页轻滑淡入
         t = self._progress
-        p.save()
-        p.setOpacity(max(0.0, 1.0 - t * 1.18))
-        p.drawPixmap(QPointF(-self._dx * 0.42 * t, -self._dy * 0.42 * t), self._old_pix)
-        p.restore()
+        d = self._direction
+        horiz = self._orientation == "horizontal"
 
-        p.save()
-        p.setOpacity(min(1.0, t))
-        p.drawPixmap(QPointF(self._dx * (1.0 - t), self._dy * (1.0 - t)), self._new_pix)
-        p.restore()
+        # 2) 退场旧页：反方向滑出 48px + 景深微缩 1.00 -> 0.95 + 淡出 1.0 -> 0.0
+        old_shift = -d * 48.0 * t
+        old_scale = 1.0 - 0.05 * t
+        old_opacity = max(0.0, 1.0 - t * 1.12)
+        self._draw_scaled_page(
+            p,
+            self._old_pix,
+            old_shift if horiz else 0.0,
+            0.0 if horiz else old_shift,
+            old_scale,
+            old_opacity,
+        )
+
+        # 3) 进场新页：目标方向 68px 滑入 + 景深回弹 0.98 -> 1.00 + 淡入 0.0 -> 1.0
+        new_shift = d * 68.0 * (1.0 - t)
+        new_scale = 0.98 + 0.02 * t
+        new_opacity = min(1.0, t * 1.08)
+        self._draw_scaled_page(
+            p,
+            self._new_pix,
+            new_shift if horiz else 0.0,
+            0.0 if horiz else new_shift,
+            new_scale,
+            new_opacity,
+        )
+
+        # 4) 流光幕布切页（sweep）：沿切页方向扫掠一道 120px 斜向半透明流光带（单次渐变零 GPU 负担）
+        if self._style == "sweep":
+            w, h = float(self.width()), float(self.height())
+            band = 120.0
+            sweep_hex = T.current_theme().sweep_color
+            peak_alpha = int(round(125 * math.sin(t * math.pi)))
+            if peak_alpha > 4:
+                p.save()
+                p.setPen(_NOPEN)
+                if horiz:
+                    travel = w + band * 2.0
+                    cx = (-band + travel * t) if d > 0 else (w + band - travel * t)
+                    slant = 36.0
+                    poly = QPolygonF([
+                        QPointF(cx - band * 0.5 + slant, 0.0),
+                        QPointF(cx + band * 0.5 + slant, 0.0),
+                        QPointF(cx + band * 0.5 - slant, h),
+                        QPointF(cx - band * 0.5 - slant, h),
+                    ])
+                    grad = QLinearGradient(cx - band * 0.5, 0.0, cx + band * 0.5, 0.0)
+                else:
+                    travel = h + band * 2.0
+                    cy = (-band + travel * t) if d > 0 else (h + band - travel * t)
+                    slant = 42.0
+                    poly = QPolygonF([
+                        QPointF(0.0, cy - band * 0.5 + slant),
+                        QPointF(w, cy - band * 0.5 - slant),
+                        QPointF(w, cy + band * 0.5 - slant),
+                        QPointF(0.0, cy + band * 0.5 + slant),
+                    ])
+                    grad = QLinearGradient(0.0, cy - band * 0.5, 0.0, cy + band * 0.5)
+                grad.setColorAt(0.0, qc(sweep_hex, 0))
+                grad.setColorAt(0.5, qc(sweep_hex, peak_alpha))
+                grad.setColorAt(1.0, qc(sweep_hex, 0))
+                p.setBrush(grad)
+                p.drawPolygon(poly)
+                p.restore()
 
 
 class AnimatedStackedWidget(QStackedWidget):
-    """带丝滑微滑 + 交叉淡入淡出动效的页面栈（100% 兼容 QStackedWidget 接口，零闪白）。"""
+    """支持视差景深（parallax）/ 流光幕布（sweep）/ 瞬切（none）的页面栈（100% 兼容 QStackedWidget）。"""
 
     def __init__(
         self,
         parent: QWidget | None = None,
         *,
         orientation: str = "vertical",
-        duration_ms: int = 220,
-        slide_px: int = 24,
+        duration_ms: int = 320,
+        slide_px: int = 68,
+        transition_style: str | None = None,
     ) -> None:
         super().__init__(parent)
         self._orientation = orientation
         self._duration_ms = max(80, int(duration_ms))
         self._slide_px = max(0, int(slide_px))
+        self._local_style: str | None = transition_style
         self._overlay = _PageTransitionOverlay(self)
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(self._duration_ms)
         self._anim.setStartValue(0.0)
         self._anim.setEndValue(1.0)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutQuint)
         self._anim.valueChanged.connect(self._overlay.set_progress)
         self._anim.finished.connect(self._overlay.finish)
+
+    @property
+    def transition_style(self) -> str:
+        return self._local_style if self._local_style is not None else _GLOBAL_TRANSITION_STYLE
+
+    def set_transition_style(self, style: str | None) -> None:
+        if style is None:
+            self._local_style = None
+            return
+        key = str(style or "").strip().lower()
+        self._local_style = key if key in ("parallax", "sweep", "none") else "parallax"
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -627,8 +864,9 @@ class AnimatedStackedWidget(QStackedWidget):
             super().setCurrentIndex(index)
             return
 
-        # 不可见（初始化 / offscreen 单元测试）时直接瞬切，零开销不阻塞
-        if not self.isVisible() or self.width() <= 0 or self.height() <= 0:
+        style = self.transition_style
+        # 零动效瞬切或不可见（初始化 / offscreen 单元测试）时直接瞬切，零抓图零开销
+        if style == "none" or not self.isVisible() or self.width() <= 0 or self.height() <= 0:
             self._anim.stop()
             self._overlay.finish()
             super().setCurrentIndex(index)
@@ -636,14 +874,10 @@ class AnimatedStackedWidget(QStackedWidget):
 
         sz = self.size()
         if self._anim.state() == QVariantAnimation.State.Running and self._overlay.isVisible():
-            # 快速连点时无缝衔接，先按当前透明进度收束旧页
             self._anim.stop()
             self._overlay.hide()
-            old_w = self.widget(prev_idx)
-            old_pix = _grab_transparent(old_w, sz) if old_w is not None else QPixmap(sz)
-        else:
-            old_w = self.widget(prev_idx)
-            old_pix = _grab_transparent(old_w, sz) if old_w is not None else QPixmap(sz)
+        old_w = self.widget(prev_idx)
+        old_pix = _grab_transparent(old_w, sz) if old_w is not None else QPixmap(sz)
 
         super().setCurrentIndex(index)
         new_w = self.widget(index)
@@ -653,9 +887,14 @@ class AnimatedStackedWidget(QStackedWidget):
         new_pix = _grab_transparent(new_w, sz)
 
         direction = 1.0 if index > prev_idx else -1.0
-        dx = direction * self._slide_px if self._orientation == "horizontal" else 0.0
-        dy = direction * self._slide_px if self._orientation == "vertical" else 0.0
-        self._overlay.start_frame(old_pix, new_pix, dx, dy)
+        self._anim.setDuration(340 if style == "sweep" else 320)
+        self._overlay.start_frame(
+            old_pix,
+            new_pix,
+            orientation=self._orientation,
+            direction=direction,
+            style=style,
+        )
         self._anim.start()
 
     def setCurrentWidget(self, widget: QWidget) -> None:  # noqa: N802
@@ -667,22 +906,102 @@ class AnimatedStackedWidget(QStackedWidget):
 
 
 class Backdrop(QWidget):
-    """窗口底图：午夜雾蓝星空钟表盘；开启液态玻璃模式时叠加流光液银折射光学景深（带离屏 QPixmap 缓存）。"""
+    """三套主题自适应底图（带离屏 QPixmap 缓存，按尺寸/DPR/液态玻璃/主题 ID 精准缓存）。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         rng = random.Random(1897)
         self._stars = [(rng.random(), rng.random() ** 1.7, rng.uniform(0.4, 1.5), rng.randint(35, 145)) for _ in range(135)]
-        self._cache_key: tuple[int, int, float, bool] | None = None
+        self._cache_key: tuple[int, int, float, bool, str] | None = None
         self._cache_pix: QPixmap | None = None
 
+    def invalidate_cache(self) -> None:
+        self._cache_key = None
+        self._cache_pix = None
+        self.update()
+
     def _render_scene_direct(self, p: QPainter, rect) -> None:
-        """实际矢量绘制完整背景（仅尺寸或液态玻璃模式变化时调用一次）。"""
+        """实际矢量绘制完整背景（仅尺寸、液态玻璃或主题变化时调用一次）。"""
         p.save()
         p.setRenderHint(_AA)
         w, h = float(rect.width()), float(rect.height())
         glass = T.is_liquid_glass()
+        theme = T.current_theme()
 
+        if theme.id == "moonlight_porcelain":
+            # 月白素笺：宣纸月白至素雾浅青渐变 + 克制远山留白弧线
+            g = QLinearGradient(0, 0, w * 0.3, h)
+            g.setColorAt(0.0, qc(T.INK))
+            g.setColorAt(0.6, qc("#EDF2F0" if glass else "#F0F4F1"))
+            g.setColorAt(1.0, qc(T.NIGHT))
+            p.fillRect(rect, g)
+
+            glow_top = QRadialGradient(QPointF(w * 0.85, h * 0.08), w * 0.48)
+            glow_top.setColorAt(0.0, qc(T.ROYAL, 145 if glass else 90))
+            glow_top.setColorAt(1.0, qc(T.ROYAL, 0))
+            p.fillRect(rect, glow_top)
+
+            glow_bot = QRadialGradient(QPointF(w * 0.14, h * 0.90), w * 0.40)
+            glow_bot.setColorAt(0.0, qc(T.GOLD, 28 if glass else 16))
+            glow_bot.setColorAt(1.0, qc(T.GOLD, 0))
+            p.fillRect(rect, glow_bot)
+
+            # 右上克制水墨同心远山弧
+            cx, cy = w * 0.90, h * 0.05
+            p.setBrush(_NOBRUSH)
+            for i, rad in enumerate((130, 195, 270)):
+                p.setPen(QPen(qc(T.GOLD, 32 - i * 7), 1.0))
+                p.drawEllipse(QPointF(cx, cy), rad, rad)
+            p.setPen(QPen(qc(T.SILVER_LO, 185), 1))
+            p.drawRect(QRectF(0.5, 0.5, w - 1, h - 1))
+            p.restore()
+            return
+
+        if theme.id == "celadon_ink":
+            # 天青曜墨 · 东方机能：玄墨青黑底 + 天青径向能量晕 + 精密战术点阵 + 朱砂微晕
+            g = QLinearGradient(0, 0, w * 0.28, h)
+            g.setColorAt(0.0, qc("#080C0F" if glass else T.INK))
+            g.setColorAt(0.55, qc("#0E171D" if glass else T.NIGHT))
+            g.setColorAt(1.0, qc("#132128" if glass else "#121C22"))
+            p.fillRect(rect, g)
+
+            glow_cyan = QRadialGradient(QPointF(w * 0.84, h * 0.10), w * 0.52)
+            glow_cyan.setColorAt(0.0, qc(T.GOLD, 64 if glass else 42))
+            glow_cyan.setColorAt(0.5, qc(T.ROYAL, 95 if glass else 68))
+            glow_cyan.setColorAt(1.0, qc(T.ROYAL, 0))
+            p.fillRect(rect, glow_cyan)
+
+            glow_vermilion = QRadialGradient(QPointF(w * 0.18, h * 0.90), w * 0.36)
+            glow_vermilion.setColorAt(0.0, qc(T.CRIMSON, 32 if glass else 20))
+            glow_vermilion.setColorAt(1.0, qc(T.CRIMSON, 0))
+            p.fillRect(rect, glow_vermilion)
+
+            # 轻量精密等距微点阵（东方战术终端质感）
+            p.setPen(_NOPEN)
+            p.setBrush(qc(T.GOLD, 28 if glass else 20))
+            step = 44
+            for gx in range(28, int(w), step):
+                for gy in range(28, int(h), step):
+                    if ((gx // step) + (gy // step)) % 2 == 0:
+                        p.drawRect(QRectF(gx, gy, 1.3, 1.3))
+
+            # 右上同心战术瞄准刻度环
+            cx, cy = w * 0.88, h * 0.06
+            p.setBrush(_NOBRUSH)
+            for i, rad in enumerate((105, 162, 238)):
+                p.setPen(QPen(qc(T.GOLD if i != 1 else T.SILVER, (42 if glass else 30) - i * 6), 1.0))
+                p.drawEllipse(QPointF(cx, cy), rad, rad)
+            p.setPen(QPen(qc(T.GOLD, 38), 1.0))
+            for k in range(36):
+                a = math.radians(k * 10)
+                r1 = 162 + (12 if k % 3 == 0 else 5)
+                p.drawLine(QPointF(cx + 162 * math.cos(a), cy + 162 * math.sin(a)), QPointF(cx + r1 * math.cos(a), cy + r1 * math.sin(a)))
+            p.setPen(QPen(qc(T.GOLD, 90) if glass else qc(T.SILVER_LO, 130), 1))
+            p.drawRect(QRectF(0.5, 0.5, w - 1, h - 1))
+            p.restore()
+            return
+
+        # 默认 victorian_gold：雾都鎏金经典午夜蓝星空钟表盘
         g = QLinearGradient(0, 0, w * 0.25 if glass else 0, h)
         if glass:
             g.setColorAt(0.0, QColor("#091124"))
@@ -694,7 +1013,6 @@ class Backdrop(QWidget):
             g.setColorAt(1, qc("#162040"))
         p.fillRect(rect, g)
 
-        # 右上皇家蓝辉光 + 左下冷液银雾辉
         glow = QRadialGradient(QPointF(w * 0.84, h * 0.08), w * 0.55)
         glow.setColorAt(0, qc(T.ROYAL, 128 if glass else 85))
         glow.setColorAt(1, qc(T.ROYAL, 0))
@@ -706,7 +1024,6 @@ class Backdrop(QWidget):
         p.fillRect(rect, silver_glow)
 
         if glass:
-            # 液态玻璃专属：中景漂浮冰蓝/紫青/淡鎏金折射光晕与弧形液银光带，透过玻璃卡片形成景深折射
             orb_cyan = QRadialGradient(QPointF(w * 0.56, h * 0.34), w * 0.36)
             orb_cyan.setColorAt(0.0, QColor(110, 178, 255, 58))
             orb_cyan.setColorAt(0.55, QColor(88, 132, 232, 24))
@@ -718,7 +1035,6 @@ class Backdrop(QWidget):
             orb_gold.setColorAt(1.0, qc(T.GOLD, 0))
             p.fillRect(rect, orb_gold)
 
-            # 柔和液态光学弧线（Caustic Wave）
             p.setBrush(_NOBRUSH)
             wave = QPainterPath()
             wave.moveTo(w * 0.15, h * 0.62)
@@ -759,7 +1075,7 @@ class Backdrop(QWidget):
         if width <= 0 or height <= 0:
             return None
         dpr = round(float(self.devicePixelRatioF() or 1.0), 3)
-        key = (int(width), int(height), dpr, T.is_liquid_glass())
+        key = (int(width), int(height), dpr, T.is_liquid_glass(), T.current_theme_id())
         if self._cache_key == key and self._cache_pix is not None and not self._cache_pix.isNull():
             return self._cache_pix
         pw = max(1, int(round(width * dpr)))
@@ -790,30 +1106,93 @@ class Backdrop(QWidget):
 
 
 class Sidebar(QWidget):
+    """可折叠侧边栏，内置 260ms OutBack 弹性纵轴追随激活指示条。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._indicator_y: float = -1.0
+        self._indicator_h: float = 40.0
+        self._indicator_target: QWidget | None = None
+        self._ind_anim = QVariantAnimation(self)
+        self._ind_anim.setDuration(260)
+        self._ind_anim.setEasingCurve(QEasingCurve.Type.OutBack)
+        self._ind_anim.valueChanged.connect(self._on_ind_val)
+
+    def _on_ind_val(self, val) -> None:
+        self._indicator_y = float(val)
+        self.update()
+
+    def animate_indicator_to(self, target: QWidget | None, *, animate: bool = True) -> None:
+        self._indicator_target = target
+        if target is None:
+            self._indicator_y = -1.0
+            self.update()
+            return
+        pos = target.mapTo(self, QPoint(0, 0))
+        dest_y = float(pos.y() + 8)
+        self._indicator_h = max(24.0, float(target.height() - 16))
+        if (
+            not animate
+            or _GLOBAL_TRANSITION_STYLE == "none"
+            or not self.isVisible()
+            or self._indicator_y < 0.0
+        ):
+            self._ind_anim.stop()
+            self._indicator_y = dest_y
+            self.update()
+            return
+        self._ind_anim.stop()
+        self._ind_anim.setStartValue(self._indicator_y)
+        self._ind_anim.setEndValue(dest_y)
+        self._ind_anim.start()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self._indicator_target is not None:
+            self.animate_indicator_to(self._indicator_target, animate=False)
+
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
-        if T.is_liquid_glass():
+        p.setRenderHint(_AA)
+        is_light = T.is_light_theme()
+        if is_light:
+            p.fillRect(self.rect(), qc(T.NIGHT, 232 if T.is_liquid_glass() else 255))
+            p.setPen(QPen(qc(T.SILVER_LO, 200), 1))
+            p.drawLine(self.width() - 1, 0, self.width() - 1, self.height())
+        elif T.is_liquid_glass():
             sg = QLinearGradient(0, 0, self.width(), self.height())
-            sg.setColorAt(0.0, QColor(180, 212, 255, 24))
-            sg.setColorAt(0.45, QColor(10, 17, 36, 118))
-            sg.setColorAt(1.0, QColor(120, 165, 235, 22))
+            sg.setColorAt(0.0, qc(T.SILVER, 24))
+            sg.setColorAt(0.45, qc(T.INK, 128))
+            sg.setColorAt(1.0, qc(T.AZURE, 20))
             p.fillRect(self.rect(), sg)
             g = QLinearGradient(0, 0, 0, self.height())
-            g.setColorAt(0, QColor(230, 244, 255, 15))
-            g.setColorAt(0.3, QColor(220, 236, 255, 115))
+            g.setColorAt(0, qc(T.SILVER, 15))
+            g.setColorAt(0.3, qc(T.SILVER, 110))
             g.setColorAt(0.75, qc(T.GOLD_HI, 105))
-            g.setColorAt(1, QColor(220, 236, 255, 15))
+            g.setColorAt(1, qc(T.SILVER, 15))
             p.setPen(QPen(g, 1))
             p.drawLine(self.width() - 1, 0, self.width() - 1, self.height())
-            return
-        p.fillRect(self.rect(), qc(T.INK, 145))
-        g = QLinearGradient(0, 0, 0, self.height())
-        g.setColorAt(0, qc(T.SILVER_LO, 0))
-        g.setColorAt(0.3, qc(T.SILVER_LO, 110))
-        g.setColorAt(0.7, qc(T.GOLD_LO, 120))
-        g.setColorAt(1, qc(T.SILVER_LO, 0))
-        p.setPen(QPen(g, 1))
-        p.drawLine(self.width() - 1, 0, self.width() - 1, self.height())
+        else:
+            p.fillRect(self.rect(), qc(T.INK, 155))
+            g = QLinearGradient(0, 0, 0, self.height())
+            g.setColorAt(0, qc(T.SILVER_LO, 0))
+            g.setColorAt(0.3, qc(T.SILVER_LO, 110))
+            g.setColorAt(0.7, qc(T.GOLD_LO, 120))
+            g.setColorAt(1, qc(T.SILVER_LO, 0))
+            p.setPen(QPen(g, 1))
+            p.drawLine(self.width() - 1, 0, self.width() - 1, self.height())
+
+        # 弹性纵轴追随激活指示胶囊
+        if self._indicator_y >= 0.0:
+            bar_x = 5.0 if self.width() <= 80 else 10.0
+            bar_rect = QRectF(bar_x, self._indicator_y, 3.5, self._indicator_h)
+            if not is_light:
+                p.setPen(_NOPEN)
+                p.setBrush(qc(T.GOLD, 55))
+                p.drawRoundedRect(bar_rect.adjusted(-2.5, -2.0, 2.5, 2.0), 3.0, 3.0)
+            p.setPen(_NOPEN)
+            p.setBrush(qc(T.GOLD if is_light else T.GOLD_HI))
+            p.drawRoundedRect(bar_rect, 1.8, 1.8)
 
 
 class Emblem(QWidget):
@@ -870,6 +1249,8 @@ class OrnateCard(QFrame):
         p = QPainter(self)
         p.setRenderHint(_AA)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        is_light = T.is_light_theme()
+        style = T.current_theme().frame_style
         if T.is_liquid_glass():
             paint_liquid_glass(
                 p,
@@ -879,15 +1260,30 @@ class OrnateCard(QFrame):
                 tint_alpha=116 if self._variant == "silver" else 132,
             )
             return
+        if is_light:
+            p.setPen(_NOPEN)
+            p.setBrush(qc(T.NAVY, 248 if self._variant == "gold" else 242))
+            p.drawRoundedRect(r, 7, 7)
+            if self._variant == "gold":
+                paint_ornate_frame(p, r, qc(T.GOLD, 165), corner=10.0, notch=self._notch)
+            else:
+                paint_silver_frame(p, r, radius=7.0)
+            return
         if self._variant == "silver":
             p.setPen(_NOPEN)
             p.setBrush(qc(T.NIGHT, self._alpha))
-            p.drawRoundedRect(r, 6, 6)
+            if style == "chamfer":
+                p.drawPath(_chamfer_path(r, cut=7.0))
+            else:
+                p.drawRoundedRect(r, 6, 6)
             paint_silver_frame(p, r, radius=6.0)
         else:
             p.setPen(_NOPEN)
             p.setBrush(qc(T.NAVY, self._alpha))
-            p.drawRoundedRect(r, 4, 4)
+            if style == "chamfer":
+                p.drawPath(_chamfer_path(r, cut=11.0))
+            else:
+                p.drawRoundedRect(r, 4, 4)
             paint_ornate_frame(p, r, qc(T.GOLD, 175), corner=11.0, notch=self._notch)
 
 
@@ -912,43 +1308,81 @@ class NavButton(_HoverButton):
     def __init__(self, glyph: str, title: str, subtitle: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.glyph, self.title, self.subtitle = glyph, title, subtitle
+        self._collapsed = False
         self.setCheckable(True)
-        self.setFixedHeight(56)
+        self.setFixedHeight(54)
+        self.setToolTip(f"{title} · {subtitle}")
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        val = bool(collapsed)
+        if val != self._collapsed:
+            self._collapsed = val
+            self.setFixedHeight(48 if val else 54)
+            self.updateGeometry()
+            self.update()
+
+    @property
+    def is_collapsed(self) -> bool:
+        return self._collapsed
 
     def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(200, 56)
+        return QSize(68 if self._collapsed else 200, 48 if self._collapsed else 54)
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(_AA)
-        r = QRectF(self.rect()).adjusted(10, 4, -10, -4)
+        is_light = T.is_light_theme()
         on = self.isChecked()
+        collapsed = self._collapsed or self.width() <= 84
+        r = QRectF(self.rect()).adjusted(8 if collapsed else 12, 4, -8 if collapsed else -10, -4)
         if on:
-            g = QLinearGradient(r.topLeft(), r.topRight())
-            g.setColorAt(0, qc(T.GOLD, 72))
-            g.setColorAt(0.75, qc(T.GOLD, 16))
-            g.setColorAt(1, qc(T.GOLD, 0))
-            p.fillRect(r, g)
-            p.fillRect(QRectF(r.left(), r.top(), 3, r.height()), qc(T.GOLD_HI))
-            p.setPen(_NOPEN)
-            p.setBrush(qc(T.GOLD_HI))
-            p.drawPolygon(diamond(r.right() - 10, r.center().y(), 3.2))
+            if is_light:
+                p.setPen(_NOPEN)
+                p.setBrush(qc(T.ROYAL, 210))
+                p.drawRoundedRect(r, 7, 7)
+            else:
+                g = QLinearGradient(r.topLeft(), r.topRight())
+                g.setColorAt(0, qc(T.GOLD, 64))
+                g.setColorAt(0.75, qc(T.GOLD, 18))
+                g.setColorAt(1, qc(T.GOLD, 0))
+                p.setPen(_NOPEN)
+                p.setBrush(g)
+                p.drawRoundedRect(r, 6, 6)
+            if not collapsed:
+                p.setPen(_NOPEN)
+                p.setBrush(qc(T.CRIMSON if T.current_theme().frame_style == "chamfer" else (T.GOLD if is_light else T.GOLD_HI)))
+                p.drawPolygon(diamond(r.right() - 10, r.center().y(), 3.0))
         elif self._hover:
-            p.fillRect(r, qc(T.SILVER, 16))
+            p.setPen(_NOPEN)
+            p.setBrush(qc(T.GOLD if is_light else T.SILVER, 22 if is_light else 18))
+            p.drawRoundedRect(r, 6, 6)
+
+        if collapsed:
+            icon_rect = QRectF(r.center().x() - 11.5, r.center().y() - 11.5, 23, 23)
+            icon_col = qc(T.GOLD_HI if on else (T.GOLD if self._hover else (T.SILVER if not is_light else T.MIST)))
+            if self.glyph in ("itinerary", "pipeline", "activities", "dossier", "settings", "codex"):
+                paint_feature_icon(p, icon_rect, self.glyph, icon_col, active=(on or self._hover))
+            else:
+                p.setPen(icon_col)
+                p.setFont(font("serif", 13.5))
+                p.drawText(r, flags(A.AlignCenter), self.glyph)
+            return
+
         icon_rect = QRectF(r.left() + 14, r.center().y() - 11.5, 23, 23)
-        icon_col = qc(T.GOLD_HI if on else (T.GOLD if self._hover else T.SILVER))
+        icon_col = qc(T.GOLD_HI if on else (T.GOLD if self._hover else (T.MIST if is_light else T.SILVER)))
         if self.glyph in ("itinerary", "pipeline", "activities", "dossier", "settings", "codex"):
             paint_feature_icon(p, icon_rect, self.glyph, icon_col, active=(on or self._hover))
         else:
             p.setPen(icon_col)
             p.setFont(font("serif", 13.5))
             p.drawText(QRectF(r.left() + 14, r.top(), 26, r.height()), flags(A.AlignCenter), self.glyph)
-        p.setPen(qc(T.IVORY if (on or self._hover) else T.MIST))
-        p.setFont(font("sans", 10.5, bold=on))
-        p.drawText(QRectF(r.left() + 48, r.top() + 5, r.width() - 58, 22), flags(A.AlignLeft, A.AlignVCenter), self.title)
-        p.setPen(qc(T.GOLD if on else T.SILVER_LO))
-        p.setFont(font("title", 7, spacing=2.0))
-        p.drawText(QRectF(r.left() + 48, r.top() + 27, r.width() - 58, 16), flags(A.AlignLeft, A.AlignVCenter), self.subtitle)
+        p.setPen(qc(T.GOLD_HI if (on and is_light) else (T.IVORY if (on or self._hover) else T.MIST)))
+        p.setFont(font("sans", 10.4, bold=on))
+        p.drawText(QRectF(r.left() + 46, r.top() + 5, r.width() - 56, 22), flags(A.AlignLeft, A.AlignVCenter), self.title)
+        sub_font = font("mono", 6.8, spacing=1.6) if T.current_theme().frame_style == "chamfer" else font("title", 7, spacing=2.0)
+        p.setPen(qc(T.GOLD if on else (T.MIST if is_light else T.SILVER_LO)))
+        p.setFont(sub_font)
+        p.drawText(QRectF(r.left() + 46, r.top() + 26, r.width() - 56, 16), flags(A.AlignLeft, A.AlignVCenter), self.subtitle)
 
 
 STATE_STYLE: dict[str, tuple[str, str]] = {
@@ -961,21 +1395,81 @@ STATE_STYLE: dict[str, tuple[str, str]] = {
 }
 
 
+def state_style(key: str) -> tuple[str, str]:
+    """实时按当前主题语义色解析行程卡印章状态。"""
+    table = {
+        "idle": ("待 命", T.MIST),
+        "off": ("未 选", T.GOLD_LO),
+        "planned": ("已核对", T.AZURE),
+        "running": ("进行中", T.GOLD_HI),
+        "done": ("已完成", T.JADE),
+        "failed": ("受 阻", T.CRIMSON),
+    }
+    return table.get(key, ("待 命", T.MIST))
+
+
 class StepCard(_HoverButton):
-    """行程卡：大号衬线序号 + 标题说明 + 右上菱形勾选 + 右下倾斜印章状态。"""
+    """行程卡：序号 + 标题与摘要 + 右上勾选 + 可选「配置 ⚙」按钮 + 右下倾斜印章状态。"""
+
+    config_clicked = Signal()
 
     def __init__(self, index: int, title: str, desc: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.index, self.title, self.desc = index, title, desc
         self.state, self._pulse = "idle", 0.0
         self._anim_paused = False
+        self._has_config = False
+        self._config_label = "配置"
+        self._config_tip = ""
+        self._config_hover = False
+        self._config_rect = QRectF()
         self.setCheckable(True)
         self.setChecked(True)
-        self.setMinimumHeight(88)
+        self.setMinimumHeight(86)
+        self.setMouseTracking(True)
         self.setToolTip(desc)
         self._timer = QTimer(self)
         self._timer.setInterval(100)
         self._timer.timeout.connect(self._tick)
+
+    def set_has_config(self, enabled: bool, *, label: str = "配置", tooltip: str = "") -> None:
+        self._has_config = bool(enabled)
+        self._config_label = label or "配置"
+        self._config_tip = tooltip or ""
+        self.update()
+
+    def _compute_config_rect(self) -> QRectF:
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        return QRectF(r.right() - 102, r.top() + 9, 64, 24)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._has_config:
+            self._config_rect = self._compute_config_rect()
+            hit = self._config_rect.contains(event.position())
+            if hit != self._config_hover:
+                self._config_hover = hit
+                if hit and self._config_tip:
+                    self.setToolTip(self._config_tip)
+                else:
+                    self.setToolTip(self.desc)
+                self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._config_hover = False
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if (
+            self._has_config
+            and self.isEnabled()
+            and event.button() == Qt.MouseButton.LeftButton
+            and self._compute_config_rect().contains(event.position())
+        ):
+            event.accept()
+            self.config_clicked.emit()
+            return
+        super().mousePressEvent(event)
 
     def set_animation_paused(self, paused: bool) -> None:
         self._anim_paused = bool(paused)
@@ -1002,6 +1496,9 @@ class StepCard(_HoverButton):
         p.setRenderHint(_AA)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         on = self.isChecked()
+        is_light = T.is_light_theme()
+        style = T.current_theme().frame_style
+
         if T.is_liquid_glass():
             paint_liquid_glass(
                 p,
@@ -1020,6 +1517,26 @@ class StepCard(_HoverButton):
                 p.setPen(_NOPEN)
                 p.setBrush(glow)
                 p.drawRoundedRect(r, 12, 12)
+        elif is_light:
+            g = QLinearGradient(r.topLeft(), r.topRight())
+            if on:
+                g.setColorAt(0.0, qc(T.ROYAL, 175))
+                g.setColorAt(0.45, qc(T.NAVY, 250))
+                g.setColorAt(1.0, qc(T.NAVY, 255))
+            else:
+                g.setColorAt(0.0, qc(T.NIGHT, 215))
+                g.setColorAt(1.0, qc(T.NAVY, 230))
+            p.setPen(_NOPEN)
+            p.setBrush(g)
+            p.drawRoundedRect(r, 7, 7)
+            if self.state == "running":
+                a = int(26 + 38 * (0.5 + 0.5 * math.sin(self._pulse * 2 * math.pi)))
+                p.setBrush(qc(T.GOLD, a))
+                p.drawRoundedRect(r, 7, 7)
+            if on:
+                paint_ornate_frame(p, r, qc(T.GOLD_HI if self._hover else T.GOLD, 190), corner=9, notch=False)
+            else:
+                paint_silver_frame(p, r, highlight=(self._hover and self.isEnabled()), radius=7.0)
         else:
             g = QLinearGradient(r.topLeft(), r.topRight())
             g.setColorAt(0, qc(T.ROYAL, 155 if on else 45))
@@ -1027,7 +1544,10 @@ class StepCard(_HoverButton):
             g.setColorAt(1, qc(T.NAVY, 235 if on else 155))
             p.setPen(_NOPEN)
             p.setBrush(g)
-            p.drawRoundedRect(r, 4, 4)
+            if style == "chamfer":
+                p.drawPath(_chamfer_path(r, cut=10.0))
+            else:
+                p.drawRoundedRect(r, 4, 4)
             if self.state == "running":
                 glow = QLinearGradient(r.topLeft(), r.bottomRight())
                 a = int(30 + 48 * (0.5 + 0.5 * math.sin(self._pulse * 2 * math.pi)))
@@ -1042,46 +1562,64 @@ class StepCard(_HoverButton):
             else:
                 paint_silver_frame(p, r, highlight=(self._hover and self.isEnabled()), radius=4.0)
 
-        p.setFont(font("numeral", 28))
-        p.setPen(qc(T.GOLD_HI if on else T.SILVER_LO, 235 if on else 145))
-        p.drawText(QRectF(r.left(), r.top(), 80, r.height()), flags(A.AlignCenter), f"{self.index:02d}")
-        x = r.left() + 80
-        p.setPen(QPen(qc(T.GOLD if on else T.SILVER_LO, 95), 1))
-        p.drawLine(QPointF(x, r.top() + 16), QPointF(x, r.bottom() - 16))
+        num_w = 66.0
+        num_font = font("mono", 22, bold=True) if style == "chamfer" else font("numeral", 25)
+        p.setFont(num_font)
+        p.setPen(qc(T.GOLD_HI if on else (T.MIST if is_light else T.SILVER_LO), 235 if on else 150))
+        p.drawText(QRectF(r.left(), r.top(), num_w, r.height()), flags(A.AlignCenter), f"{self.index:02d}")
+        x = r.left() + num_w
+        p.setPen(QPen(qc(T.GOLD if on else T.SILVER_LO, 105), 1))
+        p.drawLine(QPointF(x, r.top() + 14), QPointF(x, r.bottom() - 14))
         p.setPen(_NOPEN)
         p.setBrush(qc(T.GOLD if on else T.SILVER_LO, 165))
-        p.drawPolygon(diamond(x, r.center().y(), 2.8))
+        p.drawPolygon(diamond(x, r.center().y(), 2.6))
 
-        text_w = r.right() - (x + 16) - 102
+        right_reserve = 114.0
+        text_w = max(80.0, r.right() - (x + 14) - right_reserve)
         p.setPen(qc(T.IVORY if on else T.MIST))
-        p.setFont(font("sans", 11.5, bold=True))
-        p.drawText(QRectF(x + 16, r.top() + 12, text_w + 68, 26), flags(A.AlignLeft, A.AlignVCenter), self.title)
-        p.setPen(qc(T.MIST if on else T.SILVER_LO, 235 if on else 160))
-        p.setFont(font("sans", 8.8))
-        p.drawText(QRectF(x + 16, r.top() + 41, text_w, r.height() - 48), flags(A.AlignLeft, A.AlignTop, Qt.TextFlag.TextWordWrap), self.desc)
+        p.setFont(font("sans", 11.0, bold=True))
+        p.drawText(QRectF(x + 14, r.top() + 10, text_w, 25), flags(A.AlignLeft, A.AlignVCenter), self.title)
+        p.setPen(qc(T.MIST if on else (T.GOLD_LO if is_light else T.SILVER_LO), 240 if on else 170))
+        p.setFont(font("sans", 8.6))
+        p.drawText(
+            QRectF(x + 14, r.top() + 38, text_w + 10, r.height() - 44),
+            flags(A.AlignLeft, A.AlignTop, Qt.TextFlag.TextWordWrap),
+            self.desc,
+        )
 
-        dx, dy = r.right() - 20, r.top() + 19
+        # 可选右侧精巧「⚙ 配置」胶囊热区（打开右侧抽屉，不误切换勾选）
+        if self._has_config:
+            self._config_rect = self._compute_config_rect()
+            cr = self._config_rect
+            p.setPen(QPen(qc(T.GOLD_HI if self._config_hover else T.GOLD, 215 if self._config_hover else 145), 1.0))
+            p.setBrush(qc(T.GOLD, 42 if self._config_hover else 20) if not is_light else qc(T.ROYAL, 235 if self._config_hover else 155))
+            p.drawRoundedRect(cr, 5, 5)
+            p.setPen(qc(T.GOLD_HI if (self._config_hover or not is_light) else T.GOLD))
+            p.setFont(font("sans", 8.2, bold=self._config_hover))
+            p.drawText(cr, flags(A.AlignCenter), f"⚙ {self._config_label}")
+
+        dx, dy = r.right() - 20, r.top() + 20
         p.setPen(QPen(qc(T.GOLD if on else T.SILVER_LO), 1.2))
         p.setBrush(qc(T.GOLD) if on else _NOBRUSH)
-        p.drawPolygon(diamond(dx, dy, 6.5))
+        p.drawPolygon(diamond(dx, dy, 6.2))
         if on:
             p.setPen(_NOPEN)
-            p.setBrush(qc(T.INK))
-            p.drawPolygon(diamond(dx, dy, 2.4))
+            p.setBrush(qc("#FFFFFF" if is_light else T.INK))
+            p.drawPolygon(diamond(dx, dy, 2.3))
 
         key = self.state if (on or self.state != "idle") else "off"
-        label, color = STATE_STYLE[key]
+        label, color = state_style(key)
         p.save()
-        p.translate(r.right() - 58, r.bottom() - 24)
-        p.rotate(-7)
-        stamp = QRectF(-38, -13, 76, 26)
+        p.translate(r.right() - 56, r.bottom() - 22)
+        p.rotate(-6)
+        stamp = QRectF(-36, -12, 72, 24)
         p.setBrush(_NOBRUSH)
-        p.setPen(QPen(qc(color, 220), 1.3))
+        p.setPen(QPen(qc(color, 220), 1.25))
         p.drawRoundedRect(stamp, 3, 3)
         p.setPen(QPen(qc(color, 120), 0.75))
-        p.drawRoundedRect(stamp.adjusted(2.8, 2.8, -2.8, -2.8), 2, 2)
+        p.drawRoundedRect(stamp.adjusted(2.5, 2.5, -2.5, -2.5), 2, 2)
         p.setPen(qc(color))
-        p.setFont(font("serif", 9.5, bold=True, spacing=1.4))
+        p.setFont(font("serif", 9.0, bold=True, spacing=1.2))
         p.drawText(stamp, flags(A.AlignCenter), label)
         p.restore()
 
@@ -1165,7 +1703,7 @@ class DiamondCheck(_HoverButton):
         p.drawPolygon(diamond(12, cy, 7))
         if self.isChecked():
             p.setPen(_NOPEN)
-            p.setBrush(qc(T.INK))
+            p.setBrush(qc("#FFFFFF" if T.is_light_theme() else T.INK))
             p.drawPolygon(diamond(12, cy, 2.6))
         p.setPen(qc(T.IVORY if en else T.MIST, 255 if en else 120))
         p.setFont(font("sans", 9))
@@ -1232,45 +1770,56 @@ class GoldButton(_HoverButton):
             g = QLinearGradient(r.topLeft(), r.bottomLeft())
             g.setColorAt(0, qc("#DC5844"))
             g.setColorAt(0.55, qc(T.CRIMSON))
-            g.setColorAt(1, qc("#6E2018"))
+            g.setColorAt(1, qc("#8F2920" if T.is_light_theme() else "#6E2018"))
             p.setBrush(g)
-            p.setPen(QPen(qc(T.GOLD_HI if hot else T.GOLD), 1.8 if hot else 1.2))
+            p.setPen(QPen(qc("#FFFFFF" if T.is_light_theme() else (T.GOLD_HI if hot else T.GOLD)), 1.6 if hot else 1.2))
             p.drawRoundedRect(r, rad, rad)
             p.setBrush(_NOBRUSH)
-            p.setPen(QPen(qc(T.GOLD_HI, 130), 0.8))
+            p.setPen(QPen(qc("#FFFFFF" if T.is_light_theme() else T.GOLD_HI, 130), 0.8))
             p.drawRoundedRect(r.adjusted(3.5, 3.5, -3.5, -3.5), rad - 3.5, rad - 3.5)
             p.setPen(_NOPEN)
-            p.setBrush(qc(T.GOLD_HI))
+            p.setBrush(qc("#FFFFFF" if T.is_light_theme() else T.GOLD_HI))
             for x in (r.left() + 15, r.right() - 15):
                 p.drawPolygon(diamond(x, r.center().y(), 2.8))
-            p.setPen(qc(T.IVORY))
+            p.setPen(qc("#FFFFFF" if T.is_light_theme() else T.IVORY))
             p.setFont(self._text_font())
             p.drawText(r.adjusted(22, 0, -22, 0), flags(A.AlignCenter), self.text())
             return
 
         if self.primary:
+            is_light = T.is_light_theme()
             g = QLinearGradient(r.topLeft(), r.bottomLeft())
-            g.setColorAt(0, qc(T.GOLD_HI))
-            g.setColorAt(0.55, qc(T.GOLD))
-            g.setColorAt(1, qc(T.GOLD_LO))
+            if is_light:
+                g.setColorAt(0, qc("#2E6D76" if hot else T.GOLD))
+                g.setColorAt(1, qc(T.GOLD_HI))
+            else:
+                g.setColorAt(0, qc(T.GOLD_HI))
+                g.setColorAt(0.55, qc(T.GOLD))
+                g.setColorAt(1, qc(T.GOLD_LO))
             p.setBrush(g)
-            p.setPen(QPen(qc(T.IVORY if hot else T.GOLD_HI), 1.8 if hot else 1.2))
+            p.setPen(QPen(qc(T.GOLD_HI if is_light else (T.IVORY if hot else T.GOLD_HI)), 1.6 if hot else 1.2))
             p.drawRoundedRect(r, rad, rad)
             p.setBrush(_NOBRUSH)
-            p.setPen(QPen(qc(T.INK, 125), 0.8))
+            fg_col = qc("#FFFFFF") if is_light else qc(T.INK)
+            p.setPen(QPen(QColor(fg_col.red(), fg_col.green(), fg_col.blue(), 125), 0.8))
             p.drawRoundedRect(r.adjusted(3.5, 3.5, -3.5, -3.5), rad - 3.5, rad - 3.5)
             p.setPen(_NOPEN)
-            p.setBrush(qc(T.INK))
+            p.setBrush(fg_col)
             for x in (r.left() + 15, r.right() - 15):
                 p.drawPolygon(diamond(x, r.center().y(), 2.8))
-            p.setPen(qc(T.INK))
+            p.setPen(fg_col)
             p.setFont(self._text_font())
             p.drawText(r.adjusted(22, 0, -22, 0), flags(A.AlignCenter), self.text())
             return
 
-        # 次级按钮：液态玻璃模式下呈半透水晶胶囊，经典模式下呈清爽液银细框按钮
+        # 次级按钮：液态玻璃模式下呈半透水晶胶囊，浅色模式下呈净瓷白底细描边，深色模式下呈清爽液银细框
+        is_light = T.is_light_theme()
         if T.is_liquid_glass():
             paint_liquid_glass(p, r, radius=r.height() / 2, highlight=hot, tint_alpha=125 if hot else 102)
+        elif is_light:
+            p.setBrush(qc(T.ROYAL, 175) if hot else qc(T.NAVY, 248))
+            p.setPen(QPen(qc(T.GOLD if hot else T.SILVER_LO, 220), 1.2 if hot else 1.0))
+            p.drawRoundedRect(r, rad, rad)
         else:
             p.setBrush(qc(T.NAVY, 220 if hot else 175))
             p.setPen(QPen(qc(T.GOLD if hot else T.SILVER_LO, 225 if hot else 160), 1.2 if hot else 1.0))
@@ -1365,9 +1914,11 @@ class _WindowButton(_HoverButton):
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(_AA)
+        is_light = T.is_light_theme()
         if self._hover:
-            p.fillRect(self.rect(), qc(T.CRIMSON, 210) if self.kind == "close" else qc(T.IVORY, 22))
-        p.setPen(QPen(qc(T.GOLD_HI), 1.2))
+            p.fillRect(self.rect(), qc(T.CRIMSON, 220) if self.kind == "close" else qc(T.GOLD if is_light else T.IVORY, 26))
+        pen_col = qc("#FFFFFF") if (self._hover and self.kind == "close") else qc(T.GOLD_HI)
+        p.setPen(QPen(pen_col, 1.25))
         cx, cy = self.width() / 2, self.height() / 2
         if self.kind == "close":
             p.drawLine(QPointF(cx - 5, cy - 5), QPointF(cx + 5, cy + 5))
@@ -1377,7 +1928,7 @@ class _WindowButton(_HoverButton):
 
 
 class TitleBar(QWidget):
-    """无边框窗口的自绘标题栏（支持系统拖拽与 Aero 贴靠）。"""
+    """无边框窗口的自绘标题栏（支持系统拖拽与 Aero 贴靠，支持多主题热刷新）。"""
 
     def __init__(self, title: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1386,15 +1937,19 @@ class TitleBar(QWidget):
         lay.setContentsMargins(14, 0, 0, 0)
         lay.setSpacing(10)
         lay.addWidget(Emblem(22))
-        lbl = QLabel(title)
-        lbl.setFont(font("title", 9, spacing=3.0))
-        lbl.setStyleSheet(f"color:{T.GOLD};")
-        lay.addWidget(lbl)
+        self._title_lbl = QLabel(title)
+        self._title_lbl.setFont(font("title", 9, spacing=3.0))
+        self._title_lbl.setStyleSheet(f"color:{T.GOLD}; background: transparent;")
+        lay.addWidget(self._title_lbl)
         lay.addStretch(1)
         self.btn_min = _WindowButton("min")
         self.btn_close = _WindowButton("close")
         lay.addWidget(self.btn_min)
         lay.addWidget(self.btn_close)
+
+    def refresh_theme(self) -> None:
+        self._title_lbl.setStyleSheet(f"color:{T.GOLD}; background: transparent;")
+        self.update()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         handle = self.window().windowHandle()
@@ -1426,15 +1981,23 @@ class SectionHeader(QWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(_AA)
-        f_cn = font("serif", 19, bold=True)
+        chamfer = T.current_theme().frame_style == "chamfer"
+        f_cn = font("sans", 18.5, bold=True) if chamfer else font("serif", 19, bold=True)
         p.setFont(f_cn)
         p.setPen(qc(T.IVORY))
         cn_w = p.fontMetrics().horizontalAdvance(self.title_cn)
         p.drawText(QRectF(0, 4, cn_w + 4, 40), flags(A.AlignLeft, A.AlignBottom), self.title_cn)
-        p.setFont(font("script", 28))
-        p.setPen(qc(T.GOLD, 225))
-        en_w = p.fontMetrics().horizontalAdvance(self.script_en)
-        p.drawText(QRectF(cn_w + 14, 0, en_w + 16, 48), flags(A.AlignLeft, A.AlignBottom), self.script_en)
+        if chamfer:
+            en_txt = f"// {self.script_en.upper()}"
+            p.setFont(font("mono", 10.5, bold=True, spacing=2.0))
+            p.setPen(qc(T.GOLD, 235))
+            en_w = p.fontMetrics().horizontalAdvance(en_txt)
+            p.drawText(QRectF(cn_w + 14, 14, en_w + 14, 28), flags(A.AlignLeft, A.AlignBottom), en_txt)
+        else:
+            p.setFont(font("script", 28))
+            p.setPen(qc(T.GOLD, 225))
+            en_w = p.fontMetrics().horizontalAdvance(self.script_en)
+            p.drawText(QRectF(cn_w + 14, 0, en_w + 16, 48), flags(A.AlignLeft, A.AlignBottom), self.script_en)
         x0, y = cn_w + en_w + 38, 36
         if x0 < self.width() - 40:
             g = QLinearGradient(x0, 0, self.width(), 0)
@@ -1444,7 +2007,7 @@ class SectionHeader(QWidget):
             p.setPen(QPen(g, 1))
             p.drawLine(QPointF(x0 + 8, y), QPointF(self.width(), y))
             p.setPen(_NOPEN)
-            p.setBrush(qc(T.GOLD_HI))
+            p.setBrush(qc(T.CRIMSON if chamfer else T.GOLD_HI))
             p.drawPolygon(diamond(x0, y, 3.6))
         if self.caption:
             p.setPen(qc(T.MIST))
@@ -1495,6 +2058,11 @@ class StatusTile(QWidget):
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         if T.is_liquid_glass():
             paint_liquid_glass(p, r, radius=11.0, highlight=self._hover, tint_alpha=125 if self._hover else 108)
+        elif T.is_light_theme():
+            p.setPen(_NOPEN)
+            p.setBrush(qc(T.ROYAL, 150) if self._hover else qc(T.NAVY, 248))
+            p.drawRoundedRect(r, 7, 7)
+            paint_silver_frame(p, r, highlight=self._hover, radius=7.0)
         else:
             p.setPen(_NOPEN)
             p.setBrush(qc(T.NIGHT, 205 if self._hover else 170))
@@ -1583,6 +2151,11 @@ class WeeklyBarChart(QWidget):
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         if T.is_liquid_glass():
             paint_liquid_glass(p, r, radius=11.0, highlight=False, tint_alpha=114)
+        elif T.is_light_theme():
+            p.setPen(_NOPEN)
+            p.setBrush(qc(T.NAVY, 248))
+            p.drawRoundedRect(r, 7, 7)
+            paint_silver_frame(p, r, radius=7.0)
         else:
             p.setPen(_NOPEN)
             p.setBrush(qc(T.NIGHT, 168))
@@ -1747,3 +2320,411 @@ def install_no_wheel_guard(app: QApplication | None = None) -> QObject | None:
     target_app.installEventFilter(filt)
     setattr(target_app, "_svhp_no_wheel_filter", filt)
     return filt
+
+
+class _DrawerPanel(QFrame):
+    """右侧滑出抽屉主体面板（按当前主题呈现高对比深/浅底与左侧高光边界）。"""
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(_AA)
+        r = QRectF(self.rect())
+        is_light = T.is_light_theme()
+        if T.is_liquid_glass():
+            paint_liquid_glass(p, r.adjusted(1, 1, -1, -1), radius=10.0, highlight=True, tint_alpha=218 if is_light else 208)
+            return
+        p.setPen(_NOPEN)
+        p.setBrush(qc(T.NAVY if is_light else T.NIGHT, 250 if is_light else 244))
+        p.drawRect(r)
+        p.setPen(QPen(qc(T.GOLD, 185 if not is_light else 130), 1.4))
+        p.drawLine(QPointF(r.left() + 0.7, r.top()), QPointF(r.left() + 0.7, r.bottom()))
+
+
+class SlideOverDrawer(QWidget):
+    """右侧滑出配置抽屉（宽 460px，微暗遮罩、点空白/Esc 收起、260ms OutCubic 丝滑过渡）。"""
+
+    closed = Signal()
+
+    def __init__(self, parent: QWidget, *, panel_width: int = 460) -> None:
+        super().__init__(parent)
+        self._panel_width = max(360, int(panel_width))
+        self._progress: float = 0.0
+        self._opening: bool = False
+        self._active_key: str = ""
+        self._content_widgets: dict[str, QWidget] = {}
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.hide()
+
+        self._panel = _DrawerPanel(self)
+        pl = QVBoxLayout(self._panel)
+        pl.setContentsMargins(18, 16, 18, 16)
+        pl.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(2)
+        self._lbl_title = QLabel("配置")
+        self._lbl_title.setFont(font("serif", 13.5, bold=True))
+        self._lbl_subtitle = QLabel("")
+        self._lbl_subtitle.setFont(font("sans", 8.6))
+        self._lbl_subtitle.setWordWrap(True)
+        title_col.addWidget(self._lbl_title)
+        title_col.addWidget(self._lbl_subtitle)
+        hdr.addLayout(title_col, 1)
+
+        self.btn_close_drawer = GoldButton("收 起", compact=True)
+        self.btn_close_drawer.setMinimumWidth(72)
+        self.btn_close_drawer.clicked.connect(self.close_drawer)
+        hdr.addWidget(self.btn_close_drawer, 0, Qt.AlignmentFlag.AlignTop)
+        pl.addLayout(hdr)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self._scroll.viewport().setStyleSheet("background: transparent;")
+        self._body_host = QWidget()
+        self._body_host.setStyleSheet("background: transparent;")
+        self._body_lay = QVBoxLayout(self._body_host)
+        self._body_lay.setContentsMargins(0, 2, 4, 8)
+        self._body_lay.setSpacing(10)
+        self._body_lay.addStretch(1)
+        self._scroll.setWidget(self._body_host)
+        pl.addWidget(self._scroll, 1)
+
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(260)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim_value)
+        self._anim.finished.connect(self._on_anim_finished)
+
+        self.refresh_theme()
+
+    @property
+    def is_open(self) -> bool:
+        return (not self.isHidden()) and (self._opening or self._progress > 0.01)
+
+    @property
+    def active_key(self) -> str:
+        return self._active_key
+
+    def refresh_theme(self) -> None:
+        self._lbl_title.setStyleSheet(f"color:{T.GOLD_HI}; background: transparent;")
+        self._lbl_subtitle.setStyleSheet(f"color:{T.MIST}; background: transparent;")
+        self._panel.update()
+        self.update()
+
+    def register_content(self, key: str, widget: QWidget) -> None:
+        """预注册可复用抽屉内容页（始终保留在控件树中，避免父指针销毁导致属性失效）。"""
+        if key in self._content_widgets:
+            return
+        self._content_widgets[key] = widget
+        widget.setVisible(False)
+        self._body_lay.insertWidget(max(0, self._body_lay.count() - 1), widget)
+
+    def open_content(self, key: str, *, title: str, subtitle: str = "") -> None:
+        if key not in self._content_widgets:
+            return
+        for k, w in self._content_widgets.items():
+            w.setVisible(k == key)
+        self._active_key = key
+        self._lbl_title.setText(title)
+        self._lbl_subtitle.setText(subtitle)
+        self._lbl_subtitle.setVisible(bool(subtitle))
+        self.refresh_theme()
+
+        parent = self.parentWidget()
+        if parent is not None:
+            self.setGeometry(parent.rect())
+        self._opening = True
+        self.raise_()
+        self.show()
+        self.setFocus()
+
+        if _GLOBAL_TRANSITION_STYLE == "none" or not self.isVisible() or self.width() <= 0:
+            self._anim.stop()
+            self._progress = 1.0
+            self._layout_panel()
+            self.update()
+            return
+        self._anim.stop()
+        self._anim.setStartValue(self._progress)
+        self._anim.setEndValue(1.0)
+        self._anim.start()
+
+    def close_drawer(self) -> None:
+        if self.isHidden():
+            return
+        self._opening = False
+        if _GLOBAL_TRANSITION_STYLE == "none" or self.width() <= 0:
+            self._anim.stop()
+            self._progress = 0.0
+            self.hide()
+            self.closed.emit()
+            return
+        self._anim.stop()
+        self._anim.setStartValue(self._progress)
+        self._anim.setEndValue(0.0)
+        self._anim.start()
+
+    def _on_anim_value(self, val) -> None:
+        self._progress = max(0.0, min(1.0, float(val)))
+        self._layout_panel()
+        self.update()
+
+    def _on_anim_finished(self) -> None:
+        if not self._opening and self._progress <= 0.01:
+            self.hide()
+            self.closed.emit()
+
+    def _layout_panel(self) -> None:
+        w = max(1, self.width())
+        h = max(1, self.height())
+        pw = min(self._panel_width, max(320, w - 64))
+        x = int(round(w - pw * self._progress))
+        self._panel.setGeometry(x, 0, pw, h)
+
+    def sync_to_parent(self) -> None:
+        parent = self.parentWidget()
+        if parent is not None:
+            self.setGeometry(parent.rect())
+            self._layout_panel()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._layout_panel()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            self.close_drawer()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            if not self._panel.geometry().contains(event.position().toPoint()):
+                self.close_drawer()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        if self._progress <= 0.005:
+            return
+        p = QPainter(self)
+        alpha = int(round((86 if T.is_light_theme() else 128) * self._progress))
+        p.fillRect(self.rect(), QColor(8, 12, 20, alpha))
+
+
+class SegmentedTabBar(QWidget):
+    """顶部分段标签栏（带 240ms OutCubic 丝滑高亮胶囊追随，适配深/浅三套主题）。"""
+
+    currentChanged = Signal(int)
+
+    def __init__(self, labels: list[str] | tuple[str, ...], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._labels = list(labels)
+        self._current = 0
+        self._hover = -1
+        self._slider_x: float = 0.0
+        self._slider_ready = False
+        self.setFixedHeight(40)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(240)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_slide)
+
+    def _on_slide(self, val) -> None:
+        self._slider_x = float(val)
+        self.update()
+
+    def currentIndex(self) -> int:  # noqa: N802
+        return self._current
+
+    def count(self) -> int:
+        return len(self._labels)
+
+    def _tab_width(self) -> float:
+        return max(1.0, (self.width() - 8.0) / max(1, len(self._labels)))
+
+    def setCurrentIndex(self, index: int, *, emit: bool = True) -> None:  # noqa: N802
+        idx = max(0, min(len(self._labels) - 1, int(index)))
+        changed = idx != self._current
+        self._current = idx
+        dest = 4.0 + idx * self._tab_width()
+        if not self._slider_ready or _GLOBAL_TRANSITION_STYLE == "none" or not self.isVisible():
+            self._anim.stop()
+            self._slider_x = dest
+            self._slider_ready = True
+            self.update()
+        else:
+            self._anim.stop()
+            self._anim.setStartValue(self._slider_x)
+            self._anim.setEndValue(dest)
+            self._anim.start()
+        if changed and emit:
+            self.currentChanged.emit(idx)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._slider_x = 4.0 + self._current * self._tab_width()
+        self._slider_ready = True
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        tw = self._tab_width()
+        idx = int((event.position().x() - 4.0) // tw)
+        hit = idx if 0 <= idx < len(self._labels) else -1
+        if hit != self._hover:
+            self._hover = hit
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._hover != -1:
+            self._hover = -1
+            self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            tw = self._tab_width()
+            idx = int((event.position().x() - 4.0) // tw)
+            if 0 <= idx < len(self._labels):
+                self.setCurrentIndex(idx, emit=True)
+        super().mousePressEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(_AA)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        is_light = T.is_light_theme()
+        style = T.current_theme().frame_style
+
+        # 底槽
+        p.setPen(QPen(qc(T.SILVER_LO, 180 if is_light else 115), 1.0))
+        p.setBrush(qc(T.NIGHT, 225 if is_light else 190))
+        p.drawRoundedRect(r, 8.0, 8.0)
+
+        # 滑动选中胶囊
+        tw = self._tab_width()
+        sx = self._slider_x if self._slider_ready else (4.0 + self._current * tw)
+        seg = QRectF(sx, 4.0, tw, self.height() - 8.0)
+        if is_light:
+            p.setPen(QPen(qc(T.GOLD, 180), 1.0))
+            p.setBrush(qc(T.NAVY, 255))
+            p.drawRoundedRect(seg, 6.0, 6.0)
+            p.setPen(_NOPEN)
+            p.setBrush(qc(T.GOLD))
+            p.drawRoundedRect(QRectF(seg.left() + 14, seg.bottom() - 2.6, max(12.0, seg.width() - 28), 2.2), 1.0, 1.0)
+        else:
+            g = QLinearGradient(seg.topLeft(), seg.bottomLeft())
+            g.setColorAt(0.0, qc(T.ROYAL, 215))
+            g.setColorAt(1.0, qc(T.NAVY, 230))
+            p.setPen(QPen(qc(T.GOLD, 195), 1.1))
+            p.setBrush(g)
+            if style == "chamfer":
+                p.drawPath(_chamfer_path(seg, cut=6.0))
+            else:
+                p.drawRoundedRect(seg, 6.0, 6.0)
+
+        # 标签文本
+        for i, text in enumerate(self._labels):
+            tr = QRectF(4.0 + i * tw, 0.0, tw, float(self.height()))
+            active = i == self._current
+            hovered = i == self._hover and not active
+            p.setFont(font("sans", 9.2, bold=active))
+            if active:
+                p.setPen(qc(T.GOLD_HI))
+            elif hovered:
+                p.setPen(qc(T.IVORY))
+            else:
+                p.setPen(qc(T.MIST))
+            p.drawText(tr, flags(A.AlignCenter), text)
+
+
+class ThemePreviewCard(_HoverButton):
+    """可视化主题预览卡片：程序化绘制迷你色块界面缩略图 + 主题中文名 + 气质说明。"""
+
+    def __init__(self, spec: T.ThemeSpec, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.spec = spec
+        self.theme_id = spec.id
+        self.setCheckable(True)
+        self.setFixedHeight(112)
+        self.setMinimumWidth(190)
+        self.setToolTip(f"{spec.name} — {spec.subtitle}")
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(220, 112)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(_AA)
+        r = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+        on = self.isChecked()
+        sp = self.spec
+        is_cur_light = T.is_light_theme()
+
+        # 卡片外框底色跟随当前界面主题
+        p.setPen(QPen(qc(T.GOLD_HI if on else (T.GOLD if self._hover else T.SILVER_LO), 235 if on else 145), 1.8 if on else 1.0))
+        p.setBrush(qc(T.NAVY, 245 if is_cur_light else 210))
+        p.drawRoundedRect(r, 8.0, 8.0)
+
+        # 上半部：迷你窗口缩略图预览（使用目标主题真实色板）
+        pv = QRectF(r.left() + 10, r.top() + 10, r.width() - 20, 50)
+        p.setPen(QPen(qc(sp.silver_lo, 175), 0.9))
+        p.setBrush(qc(sp.ink))
+        p.drawRoundedRect(pv, 5.0, 5.0)
+        # 迷你侧栏
+        p.setPen(_NOPEN)
+        p.setBrush(qc(sp.night))
+        p.drawRoundedRect(QRectF(pv.left() + 1, pv.top() + 1, 28, pv.height() - 2), 4.0, 4.0)
+        p.setBrush(qc(sp.gold))
+        p.drawRoundedRect(QRectF(pv.left() + 5, pv.top() + 10, 3, 12), 1.0, 1.0)
+        p.setBrush(qc(sp.silver_lo, 140))
+        p.drawRoundedRect(QRectF(pv.left() + 11, pv.top() + 12, 12, 3), 1.0, 1.0)
+        p.drawRoundedRect(QRectF(pv.left() + 11, pv.top() + 20, 10, 3), 1.0, 1.0)
+        # 迷你主内容双卡
+        card1 = QRectF(pv.left() + 36, pv.top() + 8, (pv.width() - 50) * 0.58, 34)
+        card2 = QRectF(card1.right() + 6, pv.top() + 8, pv.right() - card1.right() - 14, 34)
+        p.setBrush(qc(sp.navy))
+        p.setPen(QPen(qc(sp.gold, 170), 0.9))
+        p.drawRoundedRect(card1, 3.0, 3.0)
+        p.setPen(QPen(qc(sp.silver_lo, 150), 0.8))
+        p.drawRoundedRect(card2, 3.0, 3.0)
+        # 主强调条与点睛色块（朱砂/主按钮）
+        p.setPen(_NOPEN)
+        p.setBrush(qc(sp.gold))
+        p.drawRoundedRect(QRectF(card1.left() + 6, card1.top() + 8, card1.width() * 0.55, 4), 1.5, 1.5)
+        p.setBrush(qc(sp.ivory, 180))
+        p.drawRoundedRect(QRectF(card1.left() + 6, card1.top() + 17, card1.width() * 0.72, 3), 1.0, 1.0)
+        p.setBrush(qc(sp.crimson))
+        p.drawEllipse(QPointF(card2.right() - 9, card2.top() + 10), 3.4, 3.4)
+        p.setBrush(qc(sp.gold))
+        p.drawRoundedRect(QRectF(card2.left() + 5, card2.bottom() - 11, max(12.0, card2.width() - 10), 6), 2.5, 2.5)
+
+        # 下半部：主题名 + 副标题 + 选中徽章
+        p.setPen(qc(T.GOLD_HI if on else T.IVORY))
+        p.setFont(font("sans", 9.8, bold=True))
+        p.drawText(QRectF(r.left() + 12, pv.bottom() + 6, r.width() - 56, 20), flags(A.AlignLeft, A.AlignVCenter), sp.name)
+
+        if on:
+            badge = QRectF(r.right() - 48, pv.bottom() + 7, 38, 17)
+            p.setPen(_NOPEN)
+            p.setBrush(qc(T.GOLD))
+            p.drawRoundedRect(badge, 4.0, 4.0)
+            p.setPen(qc("#FFFFFF" if is_cur_light else T.INK))
+            p.setFont(font("sans", 7.6, bold=True))
+            p.drawText(badge, flags(A.AlignCenter), "当前")
+
+        p.setPen(qc(T.MIST))
+        p.setFont(font("sans", 8.0))
+        sub = p.fontMetrics().elidedText(sp.subtitle, Qt.TextElideMode.ElideRight, int(r.width() - 24))
+        p.drawText(QRectF(r.left() + 12, pv.bottom() + 26, r.width() - 24, 18), flags(A.AlignLeft, A.AlignVCenter), sub)

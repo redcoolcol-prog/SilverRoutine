@@ -580,6 +580,16 @@ _GRID_GO_DX = 0.014
 _GRID_GO_DY = 0.124
 _TALL_GO_DX = 0.031
 _TALL_GO_DY = 0.478
+_TRAINING_GOAL_WORDS: tuple[str, ...] = (
+    "培养还需获取资源",
+    "更换培养目标",
+    "仅显示当前危情等级所需材料",
+)
+
+
+def _has_training_goal_view(lines: list[OcrBox]) -> bool:
+    """判断右侧卡片区 OCR 结果是否处于「培养目标」横向汇总页（非 5 大常规分类卡片页）。"""
+    return find_text(lines, _TRAINING_GOAL_WORDS, min_confidence=0.65) is not None
 
 
 def _is_go_button_box(line: OcrBox) -> bool:
@@ -680,7 +690,11 @@ def _locate_card_and_go(
     frame,
     spec: StaminaTargetSpec,
 ) -> tuple[MatchResult | None, MatchResult | None]:
-    """在当前帧查找目标卡片标题与其「前往」按钮；返回 (title_hit, go_hit)。"""
+    """在当前帧查找目标卡片标题与其「前往」按钮；返回 (title_hit, go_hit)。
+
+    若当前右侧停留在「培养目标」横向汇总页（非 5 大常规分类卡片页），
+    强制返回 (None, None)，避免误把汇总行标题当作网格/竖卡标题并按错误相对偏移乱点。
+    """
     img = frame.image
     fw = float(img.shape[1]) if img is not None and img.size else 1920.0
     fh = float(img.shape[0]) if img is not None and img.size else 1080.0
@@ -688,11 +702,15 @@ def _locate_card_and_go(
     # 日常筹备优先兼容历史 ROI_PREP_CARDS，但未命中「前往」时继续扩扫全卡片区与标题局部 ROI，绝不早退
     if spec.category == "日常筹备":
         prep_lines = ctx.read_ocr(frame, roi=ROI_PREP_CARDS)
+        if _has_training_goal_view(prep_lines):
+            return None, None
         title_hit = find_text(prep_lines, [spec.name], min_confidence=0.70)
         if title_hit is not None:
             go_hit = _match_go_for_title(prep_lines, title_hit, spec, frame_w=fw, frame_h=fh)
             if go_hit is None:
                 cards_lines = ctx.read_ocr(frame, roi=ROI_CARDS_AREA)
+                if _has_training_goal_view(cards_lines):
+                    return None, None
                 refreshed_title = find_text(cards_lines, [spec.name], min_confidence=0.70)
                 if refreshed_title is not None:
                     title_hit = refreshed_title
@@ -704,6 +722,8 @@ def _locate_card_and_go(
             return title_hit, go_hit
 
     cards_lines = ctx.read_ocr(frame, roi=ROI_CARDS_AREA)
+    if _has_training_goal_view(cards_lines):
+        return None, None
     title_hit = find_text(cards_lines, [spec.name], min_confidence=0.70)
     if title_hit is None:
         return None, None
@@ -741,7 +761,9 @@ def _ensure_category_and_locate(
 ) -> tuple[object, MatchResult | None, MatchResult | None]:
     """切换到目标所属左侧分类，并在必要时平滑横拖/下滚定位目标卡片标题及其「前往」按钮。"""
     title_hit, go_hit = _locate_card_and_go(ctx, frame, spec)
-    if title_hit is not None and (go_hit is not None or spec.scroll_axis == "none"):
+    # 尚未点击左栏确认目标分类前，仅当同时命中标题与对应「前往」按钮时才免切换早退，
+    # 防止在「培养目标」或其他非标准聚合页仅凭标题误早退、按网格偏移乱点。
+    if title_hit is not None and go_hit is not None:
         return frame, title_hit, go_hit
 
     # 切到对应左侧分类（最多尝试 2 次，防首击被吞）
@@ -751,8 +773,14 @@ def _ensure_category_and_locate(
         ctx.click_match(cat_hit, frame, cooldown_s=0.6)
         frame = ctx.grab()
         title_hit, go_hit = _locate_card_and_go(ctx, frame, spec)
-        if title_hit is not None and (go_hit is not None or spec.scroll_axis == "none"):
+        if title_hit is not None and (go_hit is not None or (spec.scroll_axis == "none" and attempt > 0)):
             return frame, title_hit, go_hit
+        if title_hit is not None and spec.scroll_axis == "none":
+            img = frame.image
+            fw = float(img.shape[1]) if img is not None and img.size else 1920.0
+            fh = float(img.shape[0]) if img is not None and img.size else 1080.0
+            if _title_inside_card_roi(title_hit, spec, fw, fh):
+                return frame, title_hit, go_hit
 
         # 需翻页的分类：行装整顿横向左拖，潜质探索垂直下滚
         if spec.scroll_axis == "horizontal":
@@ -772,15 +800,18 @@ def _ensure_category_and_locate(
                 if title_hit is not None and go_hit is not None:
                     return frame, title_hit, go_hit
         else:
-            # 无需翻页的分类等待卡片加载完成
+            # 无需翻页的分类等待卡片加载完成（若仍在培养目标页说明首击可能被吞，缩短等待以尽快补点）
+            still_goal = _has_training_goal_view(ctx.read_ocr(frame, roi=ROI_CARDS_AREA))
+            wait_s = 1.6 if (still_goal and attempt == 0) else 4.0
             try:
                 frame, found = ctx.wait_for(
                     lambda f: (
                         res
                         if (res := _locate_card_and_go(ctx, f, spec))[0] is not None
+                        and (res[1] is not None or attempt > 0)
                         else None
                     ),
-                    timeout_s=4.0,
+                    timeout_s=wait_s,
                     poll_s=0.35,
                     desc=f"{spec.category}卡片「{spec.name}」",
                 )

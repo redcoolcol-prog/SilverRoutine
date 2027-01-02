@@ -13,18 +13,30 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 from svhp.capture import BlackFrameError
-from svhp.config import DATA_DIR, PIPELINES_PATH
-from svhp.diagnostics import save_failure_snapshot
+from svhp.config import DATA_DIR, PIPELINES_PATH, WEEKLY_PROGRESS_PATH
+from svhp.diagnostics import sanitize_json_data, sanitize_text, save_failure_snapshot
 from svhp.engine import BotContext, StopRequested, TaskTimeoutError
 from svhp.ledger import record_ledger_entry
-from svhp.progress import filter_remaining_steps, load_daily_progress, record_step_progress
+from svhp.progress import (
+    WEEKLY_TASK_LABELS,
+    WEEKLY_TASK_SPECS,
+    WeeklyProgress,
+    filter_remaining_steps,
+    load_daily_progress,
+    load_weekly_progress,
+    logical_date_str,
+    mark_weekly_task_done,
+    record_step_progress,
+)
 from svhp.tasks.daily import DAILY_STEPS, is_retryable_step_error
 from svhp.tasks.gift import run_gift
 from svhp.tasks.gift_data import (
@@ -57,8 +69,101 @@ from svhp.tasks.stamina_data import (
 log = logging.getLogger("svhp")
 
 PIPELINE_SCHEMA_VERSION = 1
+PIPELINE_SHARE_FORMAT = "SilverRoutine.PipelineShare"
 MAX_PROFILES = 24
 MAX_ITEMS_PER_PROFILE = 40
+
+RUN_CONDITION_WEEKDAYS: tuple[tuple[str, str], ...] = (
+    ("MON", "周一"),
+    ("TUE", "周二"),
+    ("WED", "周三"),
+    ("THU", "周四"),
+    ("FRI", "周五"),
+    ("SAT", "周六"),
+    ("SUN", "周日"),
+)
+_WEEKDAY_CODE_SET = {c for c, _ in RUN_CONDITION_WEEKDAYS}
+_WEEKDAY_CN_MAP = dict(RUN_CONDITION_WEEKDAYS)
+_WEEKDAY_INDEX_TO_CODE = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
+_DEFAULT_WEEKLY_KEY_BY_TASK: dict[str, str] = {
+    "hilbert": "hilbert_weekly",
+    "battle_pass": "battle_pass_weekly",
+    "coffee": "coffee_weekly",
+}
+
+
+def normalize_run_condition(raw: object, *, task_id: str = "") -> dict[str, Any]:
+    """规范化节点条件执行配置；缺省或非法一律安全回退 ``{"mode": "always"}``。"""
+    if not isinstance(raw, dict) or not raw:
+        return {"mode": "always"}
+    mode = str(raw.get("mode") or "always").strip().lower()
+    if mode == "weekdays":
+        days_raw = raw.get("weekdays")
+        days: list[str] = []
+        if isinstance(days_raw, (list, tuple)):
+            for d in days_raw:
+                code = str(d or "").strip().upper()
+                if code in _WEEKDAY_CODE_SET and code not in days:
+                    days.append(code)
+        if not days:
+            return {"mode": "always"}
+        # 按周一到周日规范排序
+        order = {c: i for i, (c, _) in enumerate(RUN_CONDITION_WEEKDAYS)}
+        days.sort(key=lambda c: order[c])
+        return {"mode": "weekdays", "weekdays": days}
+    if mode == "until_weekly_done":
+        default_wk = _DEFAULT_WEEKLY_KEY_BY_TASK.get(str(task_id or "").strip(), WEEKLY_TASK_SPECS[0][0])
+        wk = str(raw.get("weekly_key") or default_wk).strip()
+        if wk not in WEEKLY_TASK_LABELS:
+            wk = default_wk
+        return {"mode": "until_weekly_done", "weekly_key": wk}
+    return {"mode": "always"}
+
+
+def format_run_condition_badge(run_condition: object, *, task_id: str = "") -> str:
+    """生成任务卡片上的紧凑条件徽章文案（always 返回空字符串）。"""
+    cond = normalize_run_condition(run_condition, task_id=task_id)
+    mode = cond["mode"]
+    if mode == "weekdays":
+        days = cond.get("weekdays") or []
+        if len(days) == 7:
+            return ""
+        return "仅" + "/".join(_WEEKDAY_CN_MAP[d] for d in days if d in _WEEKDAY_CN_MAP)
+    if mode == "until_weekly_done":
+        wk = str(cond.get("weekly_key") or "")
+        lbl = WEEKLY_TASK_LABELS.get(wk, "周常")
+        return f"本周未满执行·{lbl}" if wk and wk != _DEFAULT_WEEKLY_KEY_BY_TASK.get(task_id, "") else "本周未满执行"
+    return ""
+
+
+def should_run_item(
+    item: PipelineItem,
+    *,
+    now: datetime | None = None,
+    reset_hour: int = 4,
+    weekly_progress: WeeklyProgress | None = None,
+) -> tuple[bool, str]:
+    """判定单条编排节点在当前逻辑日期/本周进度下是否应当执行，返回 ``(是否执行, 跳过原因)``。"""
+    cond = normalize_run_condition(item.run_condition, task_id=item.task_id)
+    mode = cond["mode"]
+    if mode == "always":
+        return True, ""
+    if mode == "weekdays":
+        days = set(cond.get("weekdays") or ())
+        day_iso = logical_date_str(now, reset_hour=reset_hour)
+        widx = date.fromisoformat(day_iso).weekday()
+        today_code = _WEEKDAY_INDEX_TO_CODE[widx]
+        if today_code in days:
+            return True, ""
+        want_txt = "/".join(_WEEKDAY_CN_MAP[d] for d in (cond.get("weekdays") or ()) if d in _WEEKDAY_CN_MAP)
+        return False, f"条件跳过：仅{want_txt}执行（今日{_WEEKDAY_CN_MAP[today_code]}）"
+    if mode == "until_weekly_done":
+        wk = str(cond.get("weekly_key") or "")
+        if weekly_progress is not None and weekly_progress.is_done(wk):
+            wname = WEEKLY_TASK_LABELS.get(wk, wk)
+            return False, f"条件跳过：本周「{wname}」已标记完成"
+        return True, ""
+    return True, ""
 
 PIPELINE_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("daily", "日常事务"),
@@ -304,6 +409,7 @@ class PipelineItem:
     task_id: str
     enabled: bool = True
     params: dict[str, Any] = field(default_factory=dict)
+    run_condition: dict[str, Any] = field(default_factory=lambda: {"mode": "always"})
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -314,6 +420,9 @@ class PipelineItem:
         norm_p = normalize_item_params(self.task_id, self.params)
         if norm_p:
             payload["params"] = norm_p
+        norm_c = normalize_run_condition(self.run_condition, task_id=self.task_id)
+        if norm_c.get("mode") != "always":
+            payload["run_condition"] = norm_c
         return payload
 
     @classmethod
@@ -330,7 +439,8 @@ class PipelineItem:
             used_uids.add(uid)
         enabled = bool(raw.get("enabled", True))
         params = normalize_item_params(tid, raw.get("params"))
-        return cls(uid=uid, task_id=tid, enabled=enabled, params=params)
+        run_condition = normalize_run_condition(raw.get("run_condition"), task_id=tid)
+        return cls(uid=uid, task_id=tid, enabled=enabled, params=params, run_condition=run_condition)
 
 
 @dataclass(frozen=True)
@@ -721,6 +831,159 @@ def _run_redvine_node(ctx: BotContext, params: dict[str, Any], *, data_dir: Path
     return run_redvine(ctx, cfg)
 
 
+def export_pipeline_profile_share(profile: PipelineProfile) -> str:
+    """将单套 Pipeline 方案脱敏导出为带版本头的紧凑分享 JSON（剔除本机 UID 与敏感路径）。"""
+    clean_items: list[dict[str, Any]] = []
+    for it in profile.items[:MAX_ITEMS_PER_PROFILE]:
+        entry: dict[str, Any] = {
+            "task_id": it.task_id,
+            "enabled": bool(it.enabled),
+        }
+        norm_p = normalize_item_params(it.task_id, it.params)
+        if norm_p:
+            entry["params"] = sanitize_json_data(norm_p)
+        norm_c = normalize_run_condition(it.run_condition, task_id=it.task_id)
+        if norm_c.get("mode") != "always":
+            entry["run_condition"] = norm_c
+        clean_items.append(entry)
+
+    payload = {
+        "format": PIPELINE_SHARE_FORMAT,
+        "schema_version": PIPELINE_SCHEMA_VERSION,
+        "profile": {
+            "name": sanitize_text(str(profile.name or "导入方案").strip())[:28] or "导入方案",
+            "items": clean_items,
+        },
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _dedupe_profile_name(base_name: str, existing_names: Sequence[str]) -> str:
+    existing = {str(n or "").strip() for n in existing_names if str(n or "").strip()}
+    clean = str(base_name or "导入方案").strip()[:28] or "导入方案"
+    if clean not in existing:
+        return clean
+    cand = f"{clean[:22]} (导入)"
+    if cand not in existing:
+        return cand
+    for idx in range(2, 100):
+        c2 = f"{clean[:19]} (导入{idx})"
+        if c2 not in existing:
+            return c2
+    return f"{clean[:18]}_{uuid.uuid4().hex[:4]}"
+
+
+def import_pipeline_profile_share(
+    raw_text: str,
+    *,
+    existing_names: Sequence[str] = (),
+) -> PipelineProfile:
+    """严格校验并解析分享文本/JSON，返回全新的 PipelineProfile（不覆写同名已有方案）。"""
+    text = str(raw_text or "").strip()
+    if not text:
+        raise ValueError("导入内容为空，请粘贴完整的方案分享 JSON。")
+    # 兼容直接粘贴 Markdown 代码块或带前后提示文案的文本
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
+    if fence:
+        text = fence.group(1).strip()
+    elif not text.startswith("{"):
+        lpos, rpos = text.find("{"), text.rfind("}")
+        if lpos >= 0 and rpos > lpos:
+            text = text[lpos : rpos + 1]
+
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"方案 JSON 格式无效：{exc.msg}") from None
+
+    if not isinstance(data, dict):
+        raise ValueError("方案数据顶层必须为 JSON 对象。")
+
+    fmt = data.get("format")
+    if fmt is not None and str(fmt) != PIPELINE_SHARE_FORMAT:
+        raise ValueError(f"不支持的分享格式标记：{fmt}")
+    sv = data.get("schema_version")
+    if sv is not None:
+        try:
+            if int(sv) > PIPELINE_SCHEMA_VERSION:
+                raise ValueError(f"分享方案版本过新（v{sv}），请先升级 SilverRoutine 后再导入。")
+        except (TypeError, ValueError) as exc:
+            if isinstance(exc, ValueError) and "过新" in str(exc):
+                raise
+            raise ValueError("方案 schema_version 字段非法。") from None
+
+    prof_raw = data.get("profile") if isinstance(data.get("profile"), dict) else data
+    if not isinstance(prof_raw, dict):
+        raise ValueError("缺少 profile 方案结构。")
+    raw_items = prof_raw.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError("方案内缺少有效任务列表（items 不能为空）。")
+    if len(raw_items) > MAX_ITEMS_PER_PROFILE:
+        raise ValueError(f"方案任务数超出上限（最多 {MAX_ITEMS_PER_PROFILE} 项）。")
+
+    items: list[PipelineItem] = []
+    used_uids: set[str] = set()
+    invalid_tasks: list[str] = []
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            raise ValueError("方案任务条目格式非法（必须为对象）。")
+        tid = str(entry.get("task_id") or "").strip()
+        if tid not in _CATALOG_MAP:
+            invalid_tasks.append(tid or "<空>")
+            continue
+        parsed = PipelineItem.from_dict(
+            {
+                "uid": new_item_uid(),
+                "task_id": tid,
+                "enabled": bool(entry.get("enabled", True)),
+                "params": entry.get("params"),
+                "run_condition": entry.get("run_condition"),
+            },
+            used_uids=used_uids,
+        )
+        if parsed is not None:
+            items.append(parsed)
+
+    if invalid_tasks:
+        raise ValueError(f"包含无法识别的任务类型：{', '.join(invalid_tasks[:4])}")
+    if not items:
+        raise ValueError("未解析到任何有效任务条目。")
+
+    raw_name = sanitize_text(str(prof_raw.get("name") or "导入方案").strip())
+    final_name = _dedupe_profile_name(raw_name, existing_names)
+    return PipelineProfile(id=new_profile_id(), name=final_name, items=tuple(items))
+
+
+def _maybe_mark_weekly_done_after_node(
+    item: PipelineItem,
+    result_msg: str,
+    *,
+    weekly_progress_path: Path | None,
+    now: datetime | None,
+    reset_hour: int,
+) -> None:
+    """节点执行完成后自动根据条件或结果文本标记本周周常进度。"""
+    if weekly_progress_path is None:
+        return
+    cond = normalize_run_condition(item.run_condition, task_id=item.task_id)
+    if cond.get("mode") == "until_weekly_done" and cond.get("weekly_key"):
+        mark_weekly_task_done(
+            str(cond["weekly_key"]),
+            done=True,
+            path=weekly_progress_path,
+            now=now,
+            reset_hour=reset_hour,
+        )
+        return
+    msg = str(result_msg or "")
+    if item.task_id == "hilbert" and any(k in msg for k in ("每周报酬", "周报酬", "领满", "已达上限")):
+        mark_weekly_task_done("hilbert_weekly", done=True, path=weekly_progress_path, now=now, reset_hour=reset_hour)
+    elif item.task_id == "battle_pass" and any(k in msg for k in ("周经验已满", "本周经验已达上限", "已满")):
+        mark_weekly_task_done("battle_pass_weekly", done=True, path=weekly_progress_path, now=now, reset_hour=reset_hour)
+    elif item.task_id == "coffee" and any(k in msg for k in ("清空", "余下空闲行程已清", "无剩余票")):
+        mark_weekly_task_done("coffee_weekly", done=True, path=weekly_progress_path, now=now, reset_hour=reset_hour)
+
+
 def run_pipeline(
     ctx: BotContext,
     items: Sequence[PipelineItem],
@@ -734,6 +997,7 @@ def run_pipeline(
     combat_config: CombatConfig | None = None,
     gift_config: GiftConfig | None = None,
     progress_path: Path | None = None,
+    weekly_progress_path: Path | None = None,
     ledger_path: Path | None = None,
     data_dir: Path = DATA_DIR,
     resume: bool = False,
@@ -741,14 +1005,39 @@ def run_pipeline(
     on_simplified_checked: Callable[[], None] | None = None,
     retry_failed_step: bool = False,
     daily_reset_hour: int = 0,
+    now: datetime | None = None,
 ) -> str:
-    """按顺序执行自由组合任务队列（支持日常 4 项、三大城中玩法与调深夜串联）。"""
+    """按顺序执行自由组合任务队列（支持日常、三大城中玩法与节点条件执行）。"""
     active_items = [it for it in items if it.enabled]
     if not active_items:
         raise ValueError("当前方案未勾选任何小任务，请至少勾选 1 项后再出发。")
 
     notify: ItemCallback = on_item or (lambda *_: None)
     use_daily_progress = is_standard_daily_sequence(active_items)
+
+    # 先按条件过滤（weekdays / until_weekly_done），不满足的节点优雅跳过并记日志
+    eff_weekly_path = weekly_progress_path if weekly_progress_path is not None else (Path(data_dir) / "weekly_progress.json")
+    wk_reset_hour = daily_reset_hour if int(daily_reset_hour or 0) > 0 else 4
+    weekly_prog = load_weekly_progress(eff_weekly_path, now=now, reset_hour=wk_reset_hour)
+    filtered_items: list[PipelineItem] = []
+    skipped_notes: list[str] = []
+    for it in active_items:
+        ok_cond, skip_reason = should_run_item(
+            it,
+            now=now,
+            reset_hour=wk_reset_hour,
+            weekly_progress=weekly_prog,
+        )
+        if not ok_cond:
+            spec = get_pipeline_task(it.task_id)
+            log.info("跳过方案节点「%s」：%s", spec.name, skip_reason)
+            notify(it.uid, it.task_id, "done", skip_reason)
+            skipped_notes.append(f"{spec.name}({skip_reason})")
+            continue
+        filtered_items.append(it)
+    active_items = filtered_items
+    if not active_items:
+        return f"方案「{profile_name}」所有节点均按条件跳过：{' | '.join(skipped_notes)}"
 
     if resume and use_daily_progress and progress_path is not None:
         prog = load_daily_progress(progress_path, reset_hour=daily_reset_hour)
@@ -960,6 +1249,13 @@ def run_pipeline(
             raise
 
         notify(it.uid, it.task_id, "done", msg)
+        _maybe_mark_weekly_done_after_node(
+            it,
+            msg,
+            weekly_progress_path=eff_weekly_path,
+            now=now,
+            reset_hour=wk_reset_hour,
+        )
         if use_daily_progress and progress_path is not None:
             record_step_progress(it.task_id, "done", progress_path, reset_hour=daily_reset_hour)
         if ledger_path is not None:
@@ -988,19 +1284,26 @@ __all__ = [
     "PIPELINE_CATALOG",
     "PIPELINE_CATEGORIES",
     "PIPELINE_SCHEMA_VERSION",
+    "PIPELINE_SHARE_FORMAT",
     "PipelineItem",
     "PipelineProfile",
     "PipelineStore",
     "PipelineTaskSpec",
+    "RUN_CONDITION_WEEKDAYS",
     "build_default_profiles",
+    "export_pipeline_profile_share",
     "format_item_summary",
+    "format_run_condition_badge",
     "get_pipeline_task",
+    "import_pipeline_profile_share",
     "is_standard_daily_sequence",
     "list_pipeline_tasks",
     "load_pipeline_store",
     "new_item_uid",
     "new_profile_id",
     "normalize_item_params",
+    "normalize_run_condition",
     "run_pipeline",
     "save_pipeline_store",
+    "should_run_item",
 ]

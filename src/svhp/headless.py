@@ -23,8 +23,9 @@ from typing import Any
 from svhp import __version__
 from svhp.activities import discover_activities
 from svhp.capture import CaptureError, FrameSource, ImageFileSource, open_window_source
-from svhp.config import DATA_DIR, REF_HEIGHT, REF_WIDTH
-from svhp.engine import BotContext, StopRequested, TaskTimeoutError, list_tasks
+from svhp.config import DATA_DIR, REF_HEIGHT, REF_WIDTH, set_performance_mode
+from svhp.engine import BotContext, StopRequested, TaskTimeoutError, list_tasks, process_priority_guard
+from svhp.vision import apply_perf_to_ocr, release_default_ocr_pool
 from svhp.errors import format_error_message
 from svhp.input import DryRunInput, Win32Input, is_stop_hotkey_pressed
 from svhp.ledger import (
@@ -97,6 +98,21 @@ def read_headless_prefs(data_dir: Path = DATA_DIR) -> dict[str, Any]:
         selected_steps = [sid for sid in valid_ids if sid in saved_set] or valid_ids
     else:
         selected_steps = valid_ids
+    raw_perf = raw.get("perf")
+    perf_dict = raw_perf if isinstance(raw_perf, dict) else {}
+    perf_profile = str(perf_dict.get("profile") or "balanced").strip().lower()
+    if perf_profile not in ("quality", "balanced", "low_spec", "custom"):
+        perf_profile = "balanced"
+    try:
+        ocr_threads = max(1, min(4, int(perf_dict.get("ocr_threads", 1 if perf_profile == "low_spec" else 2))))
+    except (TypeError, ValueError):
+        ocr_threads = 1 if perf_profile == "low_spec" else 2
+    try:
+        poll_scale = max(0.5, min(3.0, float(perf_dict.get("poll_interval_scale", 1.7 if perf_profile == "low_spec" else 1.0))))
+    except (TypeError, ValueError):
+        poll_scale = 1.7 if perf_profile == "low_spec" else 1.0
+    below_normal = bool(perf_dict.get("below_normal_priority", perf_profile == "low_spec"))
+    high_perf = bool(raw.get("high_performance_mode", False)) and perf_profile != "low_spec"
     return {
         "selected_steps": selected_steps,
         "launcher_path": str(raw.get("launcher_path") or "").strip(),
@@ -108,6 +124,11 @@ def read_headless_prefs(data_dir: Path = DATA_DIR) -> dict[str, Any]:
         "stamina_queue": normalize_stamina_queue(raw.get("stamina_queue")),
         "retry_failed_step": bool(raw.get("retry_failed_step", True)),
         "simplified_combat_checked": bool(raw.get("simplified_combat_checked", False)),
+        "high_performance_mode": high_perf,
+        "perf_profile": perf_profile,
+        "ocr_threads": ocr_threads,
+        "poll_interval_scale": poll_scale,
+        "below_normal_priority": below_normal,
     }
 
 
@@ -246,6 +267,8 @@ def build_status(data_dir: Path | None = None, *, include_windows: bool = True) 
             "stamina_schedule_enabled": prefs["stamina_schedule_enabled"],
             "close_game_after": prefs["close_game_after"],
             "launcher_configured": bool(prefs["launcher_path"]),
+            "perf_profile": prefs["perf_profile"],
+            "high_performance_mode": bool(prefs["high_performance_mode"]),
         },
         "pipelines": [
             {
@@ -524,6 +547,13 @@ def run_headless_task(
             frame_source = open_window_source(target_hwnd, prefer=source_kind)
             owns_source = True
 
+        if not effective_dry:
+            high_perf = bool(prefs.get("high_performance_mode", False))
+            set_performance_mode(high_perf)
+            if not high_perf:
+                release_default_ocr_pool()
+            apply_perf_to_ocr(int(prefs.get("ocr_threads", 2)))
+
         backend = DryRunInput() if effective_dry else Win32Input(hwnd=target_hwnd, auto_foreground=True, background_keys=True)
         ensure_fg = (lambda: bring_to_foreground(target_hwnd)) if (target_hwnd and not effective_dry) else None
         ctx = BotContext(
@@ -533,21 +563,23 @@ def run_headless_task(
             dry_run=effective_dry,
             stop_check=stop_checker,
             ensure_foreground=ensure_fg,
+            poll_interval_scale=float(prefs.get("poll_interval_scale", 1.0)),
         )
 
-        summary = _execute_task_body(
-            ctx,
-            task,
-            data_dir=base,
-            prefs=prefs,
-            steps=steps,
-            profile_ref=profile,
-            stamina_target=stamina_target,
-            params=dict(params or {}),
-            resume=resume,
-            auto_night_time=auto_night_time,
-            emit=sink,
-        )
+        with process_priority_guard(below_normal=bool(prefs.get("below_normal_priority", False)) and not effective_dry):
+            summary = _execute_task_body(
+                ctx,
+                task,
+                data_dir=base,
+                prefs=prefs,
+                steps=steps,
+                profile_ref=profile,
+                stamina_target=stamina_target,
+                params=dict(params or {}),
+                resume=resume,
+                auto_night_time=auto_night_time,
+                emit=sink,
+            )
         closed = False
         if close_game_after and not effective_dry:
             closed = bool(close_game().get("closed"))

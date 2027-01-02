@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from svhp.capture import BlackFrameError
 from svhp.config import DATA_DIR
 from svhp.engine import BotContext, TaskTimeoutError
-from svhp.tasks.nav import click_menu_entry, detect_page, open_menu
+from svhp.tasks.nav import click_menu_entry, detect_page, ensure_menu_page1, open_menu
 from svhp.vision import MatchResult, find_text
 
 from .config import MAX_CLEAR_ALL_ROUNDS, CoffeeConfig, load_coffee_config
@@ -268,13 +268,32 @@ def _navigate_to_stage_select(ctx: BotContext, layout: CoffeeLayout, timeout_s: 
             ctx.press("f", cooldown_s=0.0)
             return
 
+        ensure_menu_page1(ctx)
         click_menu_entry(ctx, "城中动向")
-        _, entry = ctx.wait_for(
-            lambda f: ctx.find_text(["万能事务"], frame=f, min_confidence=0.70),
-            timeout_s=timeout_s,
-            poll_s=0.35,
-            desc="万能事务页签",
-        )
+
+        def _find_affairs(f):
+            return ctx.find_text(["万能事务"], frame=f, roi=_ROI_ACTIVITY_LEFT, min_confidence=0.70) or ctx.find_text(
+                ["万能事务"], frame=f, min_confidence=0.70
+            )
+
+        try:
+            _, entry = ctx.wait_for(
+                _find_affairs,
+                timeout_s=min(5.0, float(timeout_s)),
+                poll_s=0.35,
+                desc="万能事务页签",
+            )
+        except TaskTimeoutError:
+            if detect_page(ctx.grab().image, ctx.ocr).page == "menu":
+                log.info("咖啡工坊：点击「城中动向」后仍停在 Esc 菜单，补点一次「城中动向」...")
+                ensure_menu_page1(ctx)
+                click_menu_entry(ctx, "城中动向")
+            _, entry = ctx.wait_for(
+                _find_affairs,
+                timeout_s=timeout_s,
+                poll_s=0.35,
+                desc="万能事务页签",
+            )
         ctx.click_match(entry)
 
         _, coffee_entry = ctx.wait_for(

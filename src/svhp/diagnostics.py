@@ -15,9 +15,10 @@ import os
 import re
 import shutil
 import time
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -26,11 +27,11 @@ import numpy as np
 
 from svhp import __version__
 from svhp.capture import CapturedFrame
-from svhp.config import DIAGNOSTICS_DIR, LOGS_DIR, SAMPLES_DIR
+from svhp.config import APP_ROOT, DATA_DIR, DIAGNOSTICS_DIR, LOGS_DIR, SAMPLES_DIR, is_high_performance_mode
 from svhp.engine import StopRequested, TaskTimeoutError
 from svhp.errors import classify_error, get_error_spec
 from svhp.vision import OcrEngine
-from svhp.window import WindowInfo, diagnose_window_geometry
+from svhp.window import WindowInfo, describe_aspect_ratio, diagnose_window_geometry
 
 log = logging.getLogger("svhp")
 
@@ -39,8 +40,227 @@ DEFAULT_LOG_KEEP_LAST = 10
 _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _DIR_NAME_RE = re.compile(r"^\d{8}_\d{6}_\d{6}_[a-zA-Z0-9_-]+$")
 _LOG_FILE_RE = re.compile(r"^session_\d{8}_\d{6}(?:_\d{6})?\.log$")
+_FULL_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\s|$)")
+_TIME_ONLY_TS_RE = re.compile(r"^\d{2}:\d{2}:\d{2}(?:\s|$)")
 _UID_TEXT_RE = re.compile(r"(UID\s*[:：]?\s*)\d{5,}", re.IGNORECASE)
 _USER_PATH_RE = re.compile(r"([A-Za-z]:\\Users\\)[^\\/\s\"']+", re.IGNORECASE)
+_POSIX_USER_PATH_RE = re.compile(r"(/Users/|/home/)[^/\s\"']+")
+_SECRET_KV_RE = re.compile(
+    r"((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|webhook(?:_url)?)\s*[:=]\s*[\"']?)([^\s\"'&,;}{]+)",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b")
+_SENSITIVE_JSON_KEYS = (
+    "api_key",
+    "apikey",
+    "secret",
+    "token",
+    "webhook",
+    "password",
+    "passwd",
+    "authorization",
+    "cookie",
+    "bark_url",
+    "sendkey",
+)
+
+
+@dataclass(frozen=True)
+class MonitorDisplayInfo:
+    """只读显示器几何与缩放摘要（用于多屏与超宽屏比例体检）。"""
+
+    name: str
+    width: int
+    height: int
+    is_primary: bool = True
+    scale_pct: int | None = None
+    rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+
+    @property
+    def ratio_label(self) -> str:
+        return describe_aspect_ratio(self.width, self.height)
+
+    @property
+    def aspect_ok(self) -> bool:
+        from svhp.coords import aspect_ratio_ok
+
+        return aspect_ratio_ok(self.width, self.height)
+
+
+def detect_hdr_enabled() -> bool | None:
+    """只读检测 Windows 是否存在开启 HDR（Advanced Color）的激活显示器；非 Windows 或异常安全返回 None。"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class _RATIONAL(ctypes.Structure):
+            _fields_ = [("Numerator", wintypes.UINT), ("Denominator", wintypes.UINT)]
+
+        class _PATH_SOURCE_INFO(ctypes.Structure):
+            _fields_ = [
+                ("adapterId", _LUID),
+                ("id", wintypes.UINT),
+                ("modeInfoIdx", wintypes.UINT),
+                ("statusFlags", wintypes.UINT),
+            ]
+
+        class _PATH_TARGET_INFO(ctypes.Structure):
+            _fields_ = [
+                ("adapterId", _LUID),
+                ("id", wintypes.UINT),
+                ("modeInfoIdx", wintypes.UINT),
+                ("outputTechnology", wintypes.UINT),
+                ("rotation", wintypes.UINT),
+                ("scaling", wintypes.UINT),
+                ("refreshRate", _RATIONAL),
+                ("scanLineOrdering", wintypes.UINT),
+                ("targetAvailable", wintypes.BOOL),
+                ("statusFlags", wintypes.UINT),
+            ]
+
+        class _PATH_INFO(ctypes.Structure):
+            _fields_ = [
+                ("sourceInfo", _PATH_SOURCE_INFO),
+                ("targetInfo", _PATH_TARGET_INFO),
+                ("flags", wintypes.UINT),
+            ]
+
+        class _MODE_INFO(ctypes.Structure):
+            _fields_ = [
+                ("infoType", wintypes.UINT),
+                ("id", wintypes.UINT),
+                ("adapterId", _LUID),
+                ("payload", ctypes.c_byte * 48),
+            ]
+
+        class _DEVICE_INFO_HEADER(ctypes.Structure):
+            _fields_ = [
+                ("type", wintypes.UINT),
+                ("size", wintypes.UINT),
+                ("adapterId", _LUID),
+                ("id", wintypes.UINT),
+            ]
+
+        class _GET_ADVANCED_COLOR_INFO(ctypes.Structure):
+            _fields_ = [
+                ("header", _DEVICE_INFO_HEADER),
+                ("value", wintypes.UINT),
+                ("colorEncoding", wintypes.UINT),
+                ("bitsPerColorChannel", wintypes.UINT),
+            ]
+
+        user32 = ctypes.windll.user32
+        QDC_ONLY_ACTIVE_PATHS = 0x00000002
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO = 9
+
+        num_paths = wintypes.UINT(0)
+        num_modes = wintypes.UINT(0)
+        if user32.GetDisplayConfigBufferSizes(
+            QDC_ONLY_ACTIVE_PATHS, ctypes.byref(num_paths), ctypes.byref(num_modes)
+        ) != 0:
+            return None
+        if num_paths.value <= 0:
+            return None
+
+        paths = (_PATH_INFO * num_paths.value)()
+        modes = (_MODE_INFO * max(1, num_modes.value))()
+        if user32.QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            ctypes.byref(num_paths),
+            paths,
+            ctypes.byref(num_modes),
+            modes,
+            None,
+        ) != 0:
+            return None
+
+        queried_any = False
+        for idx in range(num_paths.value):
+            target = paths[idx].targetInfo
+            info = _GET_ADVANCED_COLOR_INFO()
+            info.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO
+            info.header.size = ctypes.sizeof(_GET_ADVANCED_COLOR_INFO)
+            info.header.adapterId = target.adapterId
+            info.header.id = target.id
+            if user32.DisplayConfigGetDeviceInfo(ctypes.byref(info.header)) == 0:
+                queried_any = True
+                # bit 1 (0x2) 表示 advancedColorEnabled（HDR 开启）
+                if bool(info.value & 0x2):
+                    return True
+        return False if queried_any else None
+    except Exception:
+        return None
+
+
+def detect_display_monitors() -> list[MonitorDisplayInfo]:
+    """只读枚举当前系统显示器分辨率、主副屏与缩放比例；非 Windows 或异常安全返回空列表。"""
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _MONITORINFOEXW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+                ("szDevice", wintypes.WCHAR * 32),
+            ]
+
+        user32 = ctypes.windll.user32
+        try:
+            shcore = ctypes.windll.shcore
+            get_dpi_for_mon = getattr(shcore, "GetDpiForMonitor", None)
+        except Exception:
+            get_dpi_for_mon = None
+
+        monitors: list[MonitorDisplayInfo] = []
+        cb_type = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+        )
+
+        @cb_type
+        def _enum_cb(hmon, _hdc, _lprect, _lparam) -> bool:
+            mi = _MONITORINFOEXW()
+            mi.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+            if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                return True
+            r = mi.rcMonitor
+            w = max(0, int(r.right - r.left))
+            h = max(0, int(r.bottom - r.top))
+            scale_pct: int | None = None
+            if get_dpi_for_mon is not None:
+                try:
+                    dx = wintypes.UINT(0)
+                    dy = wintypes.UINT(0)
+                    if get_dpi_for_mon(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and 48 <= dx.value <= 480:
+                        scale_pct = int(round(dx.value * 100.0 / 96.0))
+                except Exception:
+                    scale_pct = None
+            monitors.append(
+                MonitorDisplayInfo(
+                    name=str(mi.szDevice or f"Display{len(monitors) + 1}"),
+                    width=w,
+                    height=h,
+                    is_primary=bool(mi.dwFlags & 1),
+                    scale_pct=scale_pct,
+                    rect=(int(r.left), int(r.top), int(r.right), int(r.bottom)),
+                )
+            )
+            return True
+
+        user32.EnumDisplayMonitors(0, 0, _enum_cb, 0)
+        return monitors
+    except Exception:
+        return []
 
 
 def detect_display_scale_percent() -> int | None:
@@ -86,11 +306,38 @@ def mask_sensitive_regions(image: np.ndarray) -> np.ndarray:
 
 
 def sanitize_text(text: str) -> str:
-    """脱敏异常文本中的潜在 UID 或用户目录名。"""
+    """脱敏异常文本中的潜在 UID、用户目录名与密钥/令牌片段。"""
     s = str(text or "")
     s = _UID_TEXT_RE.sub(r"\1***", s)
     s = _USER_PATH_RE.sub(r"\1***", s)
+    s = _POSIX_USER_PATH_RE.sub(r"\1***", s)
+    s = _BEARER_RE.sub(r"\1***", s)
+    s = _SK_KEY_RE.sub("sk-***", s)
+    s = _SECRET_KV_RE.sub(r"\1***", s)
     return s
+
+
+def _is_sensitive_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    return any(tok in low for tok in _SENSITIVE_JSON_KEYS)
+
+
+def sanitize_json_data(obj: Any) -> Any:
+    """递归脱敏 JSON 对象：抹除敏感密钥字段值并脱敏所有文本路径/UID。"""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if _is_sensitive_key(ks):
+                out[ks] = "[REDACTED]" if str(v or "").strip() else ""
+            else:
+                out[ks] = sanitize_json_data(v)
+        return out
+    if isinstance(obj, list):
+        return [sanitize_json_data(item) for item in obj]
+    if isinstance(obj, str):
+        return sanitize_text(obj)
+    return obj
 
 
 def _prune_old_snapshots(root: Path, keep_last: int) -> int:
@@ -400,19 +647,89 @@ def build_issue_diagnostic_summary(
     return sanitize_text("\n".join(lines))
 
 
-class SessionLogWriter:
-    """按启动会话将 GUI 日志脱敏写入 data/logs/，自动滚动保留最近 N 份。"""
+def _resolve_date_for_time_only(hms: str, current: datetime) -> str:
+    """为仅含 HH:MM:SS 的日志行补全日期，自动纠正跨午夜瞬间（23:55~23:59 落到 00:00~00:05）的日期偏移。"""
+    try:
+        hh, mm, ss = (int(part) for part in hms.split(":"))
+        line_sec = hh * 3600 + mm * 60 + ss
+        now_sec = current.hour * 3600 + current.minute * 60 + current.second
+        if now_sec < 300 and line_sec > 86100:
+            return (current - timedelta(days=1)).strftime("%Y-%m-%d")
+    except Exception:
+        pass
+    return current.strftime("%Y-%m-%d")
 
-    def __init__(self, logs_dir: Path = LOGS_DIR, *, keep_last: int = DEFAULT_LOG_KEEP_LAST) -> None:
+
+def format_session_log_line(line: str, *, now: datetime | None = None) -> str:
+    """将单行日志脱敏并统一规范为以 `YYYY-MM-DD HH:MM:SS` 开头的格式。"""
+    clean = sanitize_text(str(line or "").rstrip("\r\n"))
+    if not clean.strip():
+        return ""
+    if _FULL_TS_RE.match(clean):
+        return clean
+    current = now or datetime.now()
+    if _TIME_ONLY_TS_RE.match(clean):
+        date_str = _resolve_date_for_time_only(clean[:8], current)
+        return f"{date_str} {clean}"
+    return f"{current.strftime('%Y-%m-%d %H:%M:%S')} {clean}"
+
+
+def format_session_log_lines(text: str, *, now: datetime | None = None) -> list[str]:
+    """将单行或多行日志脱敏并拆分为严格每行都以 `YYYY-MM-DD HH:MM:SS` 开头的列表。"""
+    raw = str(text or "")
+    if not raw.strip():
+        return []
+    current = now or datetime.now()
+    out: list[str] = []
+    inherited_ts: str | None = None
+    for part in raw.splitlines():
+        if not part.strip():
+            continue
+        formatted = format_session_log_line(part, now=current)
+        if not formatted:
+            continue
+        if inherited_ts is None:
+            inherited_ts = formatted[:19]
+            out.append(formatted)
+        elif _FULL_TS_RE.match(part.lstrip()) or _TIME_ONLY_TS_RE.match(part.lstrip()):
+            out.append(formatted)
+        else:
+            out.append(f"{inherited_ts} {sanitize_text(part.rstrip())}")
+    return out
+
+
+class SessionLogWriter:
+    """按启动会话将 GUI 日志脱敏写入 data/logs/，自动滚动保留最近 N 份。
+
+    当 ``mirror_latest=True`` 时，同时以覆写模式（清空旧内容）维护固定路径的
+    ``latest.log``，供 AUTO-MAS 等外部聚合调度器的日志监控管线稳定读取。
+    """
+
+    def __init__(
+        self,
+        logs_dir: Path = LOGS_DIR,
+        *,
+        keep_last: int = DEFAULT_LOG_KEEP_LAST,
+        mirror_latest: bool = False,
+        latest_path: Path | None = None,
+    ) -> None:
         self._dir = Path(logs_dir)
         self._keep_last = max(1, int(keep_last))
+        self._mirror_latest = bool(mirror_latest)
+        self._configured_latest_path = Path(latest_path) if latest_path is not None else None
         self._path: Path | None = None
+        self._latest_path: Path | None = None
         self._fh = None
+        self._latest_fh = None
         self._init_file()
 
     @property
     def path(self) -> Path | None:
         return self._path
+
+    @property
+    def latest_path(self) -> Path | None:
+        return self._latest_path
 
     def _init_file(self) -> None:
         try:
@@ -424,6 +741,17 @@ class SessionLogWriter:
         except OSError:
             self._fh = None
             self._path = None
+
+        if self._mirror_latest:
+            target = self._configured_latest_path or (self._dir / "latest.log")
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                self._latest_fh = target.open("w", encoding="utf-8")
+                self._latest_fh.flush()
+                self._latest_path = target
+            except OSError:
+                self._latest_fh = None
+                self._latest_path = None
 
     def _prune(self) -> None:
         try:
@@ -441,23 +769,40 @@ class SessionLogWriter:
             pass
 
     def write(self, line: str) -> None:
-        if self._fh is None:
+        if self._fh is None and self._latest_fh is None:
             return
-        try:
-            clean = sanitize_text(str(line or "").rstrip("\r\n"))
-            if clean:
-                self._fh.write(clean + "\n")
+        lines = format_session_log_lines(line)
+        if not lines:
+            return
+        payload = "\n".join(lines) + "\n"
+        if self._fh is not None:
+            try:
+                self._fh.write(payload)
                 self._fh.flush()
-        except OSError:
-            pass
+            except OSError:
+                pass
+        if self._latest_fh is not None:
+            try:
+                self._latest_fh.write(payload)
+                self._latest_fh.flush()
+            except OSError:
+                pass
 
     def close(self) -> None:
         if self._fh is not None:
             try:
+                self._fh.flush()
                 self._fh.close()
             except OSError:
                 pass
             self._fh = None
+        if self._latest_fh is not None:
+            try:
+                self._latest_fh.flush()
+                self._latest_fh.close()
+            except OSError:
+                pass
+            self._latest_fh = None
 
 
 @dataclass(frozen=True)
@@ -492,6 +837,25 @@ def _default_probe_capture(hwnd: int) -> tuple[bool, str, str]:
                 pass
 
 
+def _monitor_containing_window(
+    monitors: list[MonitorDisplayInfo],
+    win: WindowInfo | None,
+) -> MonitorDisplayInfo | None:
+    if not monitors:
+        return None
+    if win is not None and not win.is_minimized and win.client_width > 0 and win.client_height > 0:
+        cx = win.client_origin[0] + win.client_width // 2
+        cy = win.client_origin[1] + win.client_height // 2
+        for m in monitors:
+            l, t, r, b = m.rect
+            if l < r and t < b and l <= cx < r and t <= cy < b:
+                return m
+    for m in monitors:
+        if m.is_primary:
+            return m
+    return monitors[0]
+
+
 def run_environment_check(
     *,
     launcher_path: str | Path | None = None,
@@ -500,8 +864,13 @@ def run_environment_check(
     resolve_launcher_fn: Callable[[str | Path | None], Path | None] | None = None,
     probe_capture_fn: Callable[[int], tuple[bool, str, str]] | None = None,
     find_spec_fn: Callable[[str], object] | None = None,
+    detect_hdr_fn: Callable[[], bool | None] | None = None,
+    detect_monitors_fn: Callable[[], list[MonitorDisplayInfo]] | None = None,
     os_info: str = "",
     display_scale_pct: int | None = -1,
+    capture_mode: str = "",
+    perf_profile: str = "",
+    theme_id: str = "",
 ) -> list[EnvCheckItem]:
     """执行轻量纯只读一键环境体检（GUI 与 CLI 共用，支持依赖注入做离线单测）。"""
     from svhp.launcher import resolve_launcher_path
@@ -512,6 +881,8 @@ def run_environment_check(
     check_launcher = resolve_launcher_fn or resolve_launcher_path
     check_capture = probe_capture_fn or _default_probe_capture
     check_spec = find_spec_fn or importlib.util.find_spec
+    check_hdr = detect_hdr_fn or detect_hdr_enabled
+    check_monitors = detect_monitors_fn or detect_display_monitors
 
     items: list[EnvCheckItem] = []
 
@@ -664,6 +1035,86 @@ def run_environment_check(
             )
         )
 
+    # 7. HDR 显示状态（色偏与手牌识别风险提示）
+    try:
+        hdr_on = check_hdr()
+    except Exception:
+        hdr_on = None
+    if hdr_on is True:
+        items.append(
+            EnvCheckItem(
+                "HDR 显示状态",
+                "warn",
+                "检测到显示器已开启 Windows HDR，可能导致部分画面色偏或红藤手牌识别率下降",
+                advice="建议为游戏关闭 Windows Auto HDR，或在「红藤秘弈」中开启低亮度/色温自适应。",
+            )
+        )
+    elif hdr_on is False:
+        items.append(EnvCheckItem("HDR 显示状态", "ok", "未开启 HDR（色彩标准）"))
+    else:
+        items.append(EnvCheckItem("HDR 显示状态", "ok", "未检测到 HDR 或系统未上报"))
+
+    # 8. 多屏 / 带鱼屏比例提示
+    try:
+        monitors = list(check_monitors() or [])
+    except Exception:
+        monitors = []
+    target_mon = _monitor_containing_window(monitors, visible_win)
+    if target_mon is not None:
+        non_16_9 = not target_mon.aspect_ok
+        high_dpi_secondary = (
+            visible_win is not None
+            and len(monitors) > 1
+            and (not target_mon.is_primary)
+            and (target_mon.scale_pct is not None and target_mon.scale_pct > 100)
+        )
+        if non_16_9:
+            items.append(
+                EnvCheckItem(
+                    "显示器比例与多屏",
+                    "warn",
+                    f"目标显示器为 {target_mon.width}×{target_mon.height}（{target_mon.ratio_label}，非标准 16:9）",
+                    advice="若游戏全屏运行在非 16:9 显示器上，请在「设置」点击「一键规范 16:9 游戏窗口」切为标准窗口化。",
+                )
+            )
+        elif high_dpi_secondary:
+            items.append(
+                EnvCheckItem(
+                    "显示器比例与多屏",
+                    "warn",
+                    f"多屏环境（{len(monitors)} 屏）：游戏位于高缩放副屏（缩放 {target_mon.scale_pct}%）",
+                    advice="跨屏混用不同 DPI 缩放偶发坐标微偏，建议移至主屏或点击「一键规范 16:9 游戏窗口」。",
+                )
+            )
+        else:
+            multi_prefix = f"{len(monitors)} 屏 · " if len(monitors) > 1 else ""
+            items.append(
+                EnvCheckItem(
+                    "显示器比例与多屏",
+                    "ok",
+                    f"{multi_prefix}目标屏 {target_mon.width}×{target_mon.height}（{target_mon.ratio_label}）",
+                )
+            )
+    else:
+        items.append(EnvCheckItem("显示器比例与多屏", "ok", "常规显示环境"))
+
+    # 9. 运行配置摘要（启动器 / 捕获模式 / 性能与主题）
+    cfg_parts: list[str] = []
+    if found_launcher is not None:
+        cfg_parts.append(f"启动器={found_launcher.name}")
+    elif launcher_path:
+        cfg_parts.append(f"启动器={sanitize_text(str(launcher_path))}")
+    else:
+        cfg_parts.append("启动器=自动探测")
+    cfg_parts.append(f"捕获模式={capture_mode or 'auto'}")
+    if perf_profile:
+        cfg_parts.append(f"性能档位={perf_profile}")
+    if is_high_performance_mode():
+        cfg_parts.append("高性能并行OCR=开")
+    if theme_id:
+        cfg_parts.append(f"主题={theme_id}")
+    items.append(EnvCheckItem("运行配置摘要", "ok", " · ".join(cfg_parts)))
+
     return items
 
 
@@ -677,3 +1128,129 @@ def format_environment_check_report(items: list[EnvCheckItem], *, app_version: s
         if it.advice:
             lines.append(f"  建议：{it.advice}")
     return sanitize_text("\n".join(lines))
+
+
+def _sanitize_json_file_bytes(path: Path) -> bytes | None:
+    """读取 JSON 文件并返回脱敏后的 UTF-8 字节串；读取失败返回 None。"""
+    if not path.is_file():
+        return None
+    try:
+        raw_txt = path.read_text(encoding="utf-8", errors="replace")
+        parsed = json.loads(raw_txt)
+        clean = sanitize_json_data(parsed)
+        return json.dumps(clean, ensure_ascii=False, indent=2).encode("utf-8")
+    except Exception:
+        try:
+            return sanitize_text(path.read_text(encoding="utf-8", errors="replace")).encode("utf-8")
+        except OSError:
+            return None
+
+
+def export_diagnostic_bundle(
+    output_path: Path | None = None,
+    *,
+    app_root: Path | None = None,
+    data_dir: Path | None = None,
+    logs_dir: Path | None = None,
+    diagnostics_dir: Path | None = None,
+    env_items: list[EnvCheckItem] | None = None,
+    extra_summary: dict[str, Any] | None = None,
+    max_snapshots: int = 3,
+) -> Path:
+    """一键打包脱敏诊断包（.zip），严格白名单排除 notifier.json 与全部敏感密钥/UID/用户名路径。"""
+    root = Path(app_root) if app_root is not None else APP_ROOT
+    d_dir = Path(data_dir) if data_dir is not None else (root / "data" if app_root is not None else DATA_DIR)
+    l_dir = Path(logs_dir) if logs_dir is not None else (d_dir / "logs" if app_root is not None else LOGS_DIR)
+    diag_dir = (
+        Path(diagnostics_dir)
+        if diagnostics_dir is not None
+        else (root / ".tmp" / "diagnostics" if app_root is not None else DIAGNOSTICS_DIR)
+    )
+
+    if output_path is None:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = root / ".tmp" / f"SilverRoutine_Diag_{stamp}.zip"
+    else:
+        out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. 环境体检报告与运行摘要
+    items = list(env_items) if env_items is not None else run_environment_check()
+    env_lines = [format_environment_check_report(items, app_version=__version__)]
+    env_lines.append("")
+    env_lines.append("### 运行环境附加信息")
+    env_lines.append(f"- 导出时间：{datetime.now().isoformat(timespec='seconds')}")
+    env_lines.append(f"- 操作系统：{_detect_os_info()}")
+    if extra_summary:
+        for k, v in extra_summary.items():
+            if _is_sensitive_key(str(k)):
+                continue
+            env_lines.append(f"- {k}：{sanitize_text(str(v))}")
+    env_txt = sanitize_text("\n".join(env_lines)) + "\n"
+
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("env_check.txt", env_txt.encode("utf-8"))
+
+        # 2. 脱敏日志：latest.log + 最近 1 份 session_*.log
+        if l_dir.is_dir():
+            latest_log = l_dir / "latest.log"
+            if latest_log.is_file():
+                try:
+                    raw = latest_log.read_text(encoding="utf-8", errors="replace")
+                    zf.writestr("logs/latest.log", sanitize_text(raw).encode("utf-8"))
+                except OSError:
+                    pass
+            session_files = sorted(
+                (p for p in l_dir.iterdir() if p.is_file() and _LOG_FILE_RE.match(p.name)),
+                key=lambda p: p.name,
+                reverse=True,
+            )
+            if session_files:
+                newest_session = session_files[0]
+                try:
+                    raw = newest_session.read_text(encoding="utf-8", errors="replace")
+                    zf.writestr(f"logs/{newest_session.name}", sanitize_text(raw).encode("utf-8"))
+                except OSError:
+                    pass
+
+        # 3. 最近最多 max_snapshots 份脱敏失败快照（图片与 report.json 均二次核验脱敏）
+        limit = max(0, int(max_snapshots))
+        if limit > 0 and diag_dir.is_dir():
+            snap_dirs = sorted(
+                (p for p in diag_dir.iterdir() if p.is_dir() and _DIR_NAME_RE.match(p.name)),
+                key=lambda p: p.name,
+                reverse=True,
+            )[:limit]
+            for sdir in snap_dirs:
+                rp = sdir / "report.json"
+                rp_bytes = _sanitize_json_file_bytes(rp)
+                if rp_bytes is not None:
+                    zf.writestr(f"snapshots/{sdir.name}/report.json", rp_bytes)
+                fp = sdir / "frame.png"
+                if fp.is_file():
+                    try:
+                        img = _read_bgr(fp)
+                        remasked = mask_sensitive_regions(img)
+                        png_bytes = _encode_png(remasked)
+                        if png_bytes is not None:
+                            zf.writestr(f"snapshots/{sdir.name}/frame.png", png_bytes)
+                    except Exception:
+                        pass
+
+        # 4. 严格白名单脱敏配置（绝不打包 notifier.json 等推送密钥文件）
+        config_whitelist: tuple[tuple[Path, str], ...] = (
+            (d_dir / "launcher_prefs.json", "configs/launcher_prefs_sanitized.json"),
+            (d_dir / "pipelines.json", "configs/pipelines_sanitized.json"),
+            (d_dir / "activities" / "redvine.json", "configs/redvine_sanitized.json"),
+            (d_dir / "redvine.json", "configs/redvine_sanitized.json"),
+        )
+        written_arcnames: set[str] = set()
+        for src_cfg, arc_name in config_whitelist:
+            if arc_name in written_arcnames or src_cfg.name.lower() == "notifier.json":
+                continue
+            cfg_bytes = _sanitize_json_file_bytes(src_cfg)
+            if cfg_bytes is not None:
+                zf.writestr(arc_name, cfg_bytes)
+                written_arcnames.add(arc_name)
+
+    return out_path

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import queue
@@ -165,6 +166,7 @@ class OcrEngine:
         cache_mae_threshold: float = 1.5,
         cache_changed_ratio: float = 0.015,
         device: str | None = None,
+        ocr_threads: int = 2,
     ) -> None:
         self._engine: Any | None = None
         self._engine_threads: int = 0
@@ -172,6 +174,9 @@ class OcrEngine:
         self._pool_executor: ThreadPoolExecutor | None = None
         self._pool_engines: queue.Queue[Any] | None = None
         self._pool_workers: int = 0
+        self._ocr_threads = max(1, min(4, int(ocr_threads)))
+        self._loaded_threads = 0
+        self._pending_reload = False
         self.cache_enabled = bool(cache_enabled)
         self.cache_size = max(1, int(cache_size))
         self.cache_mae_threshold = max(0.0, float(cache_mae_threshold))
@@ -186,6 +191,78 @@ class OcrEngine:
     def active_provider(self) -> str:
         """返回当前 OCR 引擎实际启用的 ONNX Runtime 执行后端名称。"""
         return self._active_provider
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._engine is not None or self._pool_executor is not None
+
+    @property
+    def thread_limit(self) -> int:
+        return self._ocr_threads
+
+    def set_thread_limit(self, threads: int) -> int:
+        """限制 OpenCV 与 RapidOCR ONNX Runtime 线程上限；若模型已加载且线程变更则标记下次重载生效。"""
+        limit = max(1, min(4, int(threads)))
+        if not is_high_performance_mode():
+            try:
+                cv2.setNumThreads(limit)
+            except Exception:
+                pass
+        with self._lock:
+            changed = limit != self._ocr_threads
+            self._ocr_threads = limit
+            if changed and self._engine is not None and self._loaded_threads != limit:
+                self._pending_reload = True
+        return limit
+
+    def _release_pool_locked(self) -> bool:
+        """在持有 self._lock 时关闭并清空高性能并行 OCR 工作池。"""
+        had_pool = self._pool_executor is not None or self._pool_engines is not None
+        executor = self._pool_executor
+        engines = self._pool_engines
+        self._pool_executor = None
+        self._pool_engines = None
+        self._pool_workers = 0
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                executor.shutdown(wait=False)
+            except Exception:
+                pass
+        if engines is not None:
+            while True:
+                try:
+                    engines.get_nowait()
+                except queue.Empty:
+                    break
+                except Exception:
+                    break
+        return had_pool
+
+    def release_pool(self) -> bool:
+        """安全关闭并释放高性能并行 OCR 线程池与多实例模型，回收常驻内存。"""
+        with self._lock:
+            released = self._release_pool_locked()
+        if released:
+            gc.collect()
+        return released
+
+    def unload(self) -> bool:
+        """空闲期加锁释放已加载的 RapidOCR 实例及并行工作池并回收 RAM；下次 read() 自动透明懒重载。"""
+        with self._lock:
+            was_loaded = self._engine is not None
+            self._engine = None
+            self._engine_threads = 0
+            self._loaded_threads = 0
+            self._pending_reload = False
+            pool_released = self._release_pool_locked()
+            self._cache.clear()
+            self._cache_hits = 0
+            self._cache_misses = 0
+        if was_loaded or pool_released:
+            gc.collect()
+        return was_loaded or pool_released
 
     def cache_stats(self) -> dict[str, int | bool]:
         """返回当前 ROI OCR 指纹缓存统计（供诊断报告使用）。"""
@@ -249,13 +326,23 @@ class OcrEngine:
             raise
 
     def _load(self) -> Any:
-        want_threads = _default_cpu_threads()
+        if self._pending_reload and self._engine is not None:
+            self._engine = None
+            self._pending_reload = False
+            gc.collect()
         if self._engine is None:
+            want_threads = (
+                max(self._ocr_threads, _default_cpu_threads())
+                if is_high_performance_mode()
+                else max(1, min(4, int(self._ocr_threads)))
+            )
             self._engine, self._active_provider = self._build_rapidocr_instance(
                 threads=want_threads,
                 limit_side_len=960,
             )
             self._engine_threads = want_threads
+            self._loaded_threads = want_threads
+            self._pending_reload = False
         return self._engine
 
     def _ensure_pool(self) -> tuple[ThreadPoolExecutor, queue.Queue[Any]]:
@@ -474,6 +561,7 @@ class OcrEngine:
 
 _DEFAULT_OCR_LOCK = threading.Lock()
 _DEFAULT_OCR_ENGINE: OcrEngine | None = None
+_DEFAULT_OCR_THREADS: int = 2
 
 
 def get_default_ocr_engine() -> OcrEngine:
@@ -482,8 +570,42 @@ def get_default_ocr_engine() -> OcrEngine:
     if _DEFAULT_OCR_ENGINE is None:
         with _DEFAULT_OCR_LOCK:
             if _DEFAULT_OCR_ENGINE is None:
-                _DEFAULT_OCR_ENGINE = OcrEngine()
+                _DEFAULT_OCR_ENGINE = OcrEngine(ocr_threads=_DEFAULT_OCR_THREADS)
     return _DEFAULT_OCR_ENGINE
+
+
+def apply_perf_to_ocr(ocr_threads: int) -> int:
+    """将低配线程上限同步至 OpenCV 与默认 OcrEngine（不触发未初始化引擎的懒加载）。"""
+    global _DEFAULT_OCR_THREADS
+    limit = max(1, min(4, int(ocr_threads)))
+    _DEFAULT_OCR_THREADS = limit
+    try:
+        cv2.setNumThreads(limit)
+    except Exception:
+        pass
+    with _DEFAULT_OCR_LOCK:
+        eng = _DEFAULT_OCR_ENGINE
+    if eng is not None:
+        return eng.set_thread_limit(limit)
+    return limit
+
+
+def unload_default_ocr() -> bool:
+    """空闲时安全卸载默认 OcrEngine 实例及并行池回收内存（未初始化时为安全 no-op）。"""
+    with _DEFAULT_OCR_LOCK:
+        eng = _DEFAULT_OCR_ENGINE
+    if eng is None:
+        return False
+    return eng.unload()
+
+
+def release_default_ocr_pool() -> bool:
+    """关闭高性能识别模式时安全释放默认 OcrEngine 的并行 OCR 工作池内存。"""
+    with _DEFAULT_OCR_LOCK:
+        eng = _DEFAULT_OCR_ENGINE
+    if eng is None:
+        return False
+    return eng.release_pool()
 
 
 def load_template(path: str | Path) -> np.ndarray:

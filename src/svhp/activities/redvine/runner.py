@@ -1042,9 +1042,12 @@ def _wait_enter_redvine_after_teleport(
         ctx.sleep(0.35)
 
 
+_RV_ACTIVITY_LEFT = (0.02, 0.15, 0.36, 0.90)
+
+
 def _navigate_from_world(ctx: BotContext, cfg: RedvineConfig, *, teleport_timeout_s: float = 18.0) -> bool:
-    """从室外/室内大世界 HUD、Esc 菜单或大地图侧栏「快速移动」页自动导航至「红藤秘弈」。"""
-    from svhp.tasks.nav import detect_page, open_menu
+    """从室外/室内大世界 HUD、Esc 菜单、城中动向中途页或大地图侧栏「快速移动」页自动导航至「红藤秘弈」。"""
+    from svhp.tasks.nav import click_menu_entry, detect_page, ensure_menu_page1, open_menu
 
     frame = ctx.grab()
     # 1) 重试场景：若已停在大地图且右侧详情栏可见「快速移动」，直接接管传送
@@ -1058,8 +1061,34 @@ def _navigate_from_world(ctx: BotContext, cfg: RedvineConfig, *, teleport_timeou
 
     nav_state = detect_page(frame.image, ctx.ocr)
     in_hud = nav_state.page == "hud" or (nav_state.page != "menu" and _is_rv_world_hud(ctx, frame, detect_page))
+
+    # 1.5) 中途页面衔接：若已停在「城中动向 / 万能事务」目录页，直接从左侧目录栏继续导航
     if nav_state.page != "menu" and not in_hud:
-        return False
+        if ctx.dry_run:
+            return False
+        rv_direct = ctx.find_text(["红藤秘弈"], frame=frame, roi=_RV_ACTIVITY_LEFT, min_confidence=0.70)
+        affairs_direct = ctx.find_text(["万能事务"], frame=frame, roi=_RV_ACTIVITY_LEFT, min_confidence=0.70) or ctx.find_text(
+            ["万能事务"], frame=frame, roi=REDVINE_ROIS["activity_list"], min_confidence=0.70
+        )
+        if rv_direct is None and affairs_direct is None:
+            return False
+        if rv_direct is not None:
+            log.info("[红藤] 检测到已停在活动目录页，直接点击左侧「红藤秘弈」继续导航")
+            ctx.click_match(rv_direct, frame, cooldown_s=0.8)
+        else:
+            log.info("[红藤] 检测到已停在「城中动向」页，直接点击「万能事务」继续导航")
+            ctx.click_match(affairs_direct, frame, cooldown_s=0.8)
+            _, rv_hit = ctx.wait_for(
+                lambda f: ctx.find_text(["红藤秘弈"], frame=f, roi=_RV_ACTIVITY_LEFT, min_confidence=0.70)
+                or ctx.find_text(["红藤秘弈"], frame=f, roi=REDVINE_ROIS["activity_list"], min_confidence=0.70),
+                timeout_s=8.0,
+                poll_s=0.35,
+                desc="红藤秘弈目录入口",
+            )
+            ctx.click_match(rv_hit, cooldown_s=0.8)
+        ctx.click_text("快速移动", roi=REDVINE_ROIS["map_teleport"], timeout_s=8.0)
+        ctx.sleep(0.9)
+        return _wait_enter_redvine_after_teleport(ctx, detect_page, timeout_s=teleport_timeout_s)
 
     # 2) 若已在大世界且面前可见「红藤秘弈」3D 浮标/交互提示，直接就地走近按 F 进本（免重复开菜单传送）
     if in_hud:
@@ -1085,24 +1114,68 @@ def _navigate_from_world(ctx: BotContext, cfg: RedvineConfig, *, teleport_timeou
                 desc="Esc 菜单页",
             )
 
-    # Esc 菜单 -> 城中动向 -> 万能事务 -> 红藤秘弈 -> 快速移动
-    steps = (
-        ("城中动向", (0.12, 0.32, 0.48, 0.65)),
-        ("万能事务", REDVINE_ROIS["activity_list"]),
-        ("红藤秘弈", REDVINE_ROIS["activity_list"]),
-        ("快速移动", REDVINE_ROIS["map_teleport"]),
-    )
-    for label, roi in steps:
-        ctx.check_stop()
-        if ctx.dry_run:
-            log.info("[演练] 计划导航点击「%s」", label)
-            continue
-        ctx.click_text(label, roi=roi, timeout_s=8.0)
-        ctx.sleep(0.9)
-
     if ctx.dry_run:
+        for label in ("城中动向", "万能事务", "红藤秘弈", "快速移动"):
+            log.info("[演练] 计划导航点击「%s」", label)
         ctx.press("f")
         return True
+
+    # Esc 菜单第 1 页 -> 城中动向 -> 万能事务 -> 左侧目录「红藤秘弈」 -> 快速移动（均带防首击被吞补点）
+    ensure_menu_page1(ctx)
+    click_menu_entry(ctx, "城中动向")
+    ctx.sleep(0.75)
+
+    def _find_affairs(f):
+        return ctx.find_text(["万能事务"], frame=f, roi=_RV_ACTIVITY_LEFT, min_confidence=0.68) or ctx.find_text(
+            ["万能事务"], frame=f, roi=REDVINE_ROIS["activity_list"], min_confidence=0.68
+        )
+
+    try:
+        aff_frame, aff_hit = ctx.wait_for(_find_affairs, timeout_s=5.0, poll_s=0.35, desc="万能事务页签")
+    except TaskTimeoutError:
+        if detect_page(ctx.grab().image, ctx.ocr).page == "menu":
+            log.info("[红藤] 点击「城中动向」后仍停在 Esc 菜单，补点一次「城中动向」...")
+            ensure_menu_page1(ctx)
+            click_menu_entry(ctx, "城中动向")
+        aff_frame, aff_hit = ctx.wait_for(_find_affairs, timeout_s=6.0, poll_s=0.35, desc="万能事务页签")
+    ctx.click_match(aff_hit, aff_frame, cooldown_s=0.8)
+
+    def _find_redvine_entry(f):
+        return ctx.find_text(["红藤秘弈"], frame=f, roi=_RV_ACTIVITY_LEFT, min_confidence=0.68) or ctx.find_text(
+            ["红藤秘弈"], frame=f, roi=REDVINE_ROIS["activity_list"], min_confidence=0.68
+        )
+
+    try:
+        rv_frame, rv_hit = ctx.wait_for(_find_redvine_entry, timeout_s=5.0, poll_s=0.35, desc="红藤秘弈目录入口")
+    except TaskTimeoutError:
+        chk = ctx.grab()
+        retry_aff = _find_affairs(chk)
+        if retry_aff is not None:
+            log.info("[红藤] 点击「万能事务」后未出现「红藤秘弈」，补点一次「万能事务」...")
+            ctx.click_match(retry_aff, chk, cooldown_s=0.8)
+        rv_frame, rv_hit = ctx.wait_for(_find_redvine_entry, timeout_s=6.0, poll_s=0.35, desc="红藤秘弈目录入口")
+    ctx.click_match(rv_hit, rv_frame, cooldown_s=0.85)
+
+    try:
+        tp_frame, tp_hit = ctx.wait_for(
+            lambda f: ctx.find_text(["快速移动"], frame=f, roi=REDVINE_ROIS["map_teleport"], min_confidence=0.68),
+            timeout_s=5.0,
+            poll_s=0.35,
+            desc="地图「快速移动」按钮",
+        )
+    except TaskTimeoutError:
+        chk2 = ctx.grab()
+        retry_rv = _find_redvine_entry(chk2)
+        if retry_rv is not None:
+            log.info("[红藤] 点击「红藤秘弈」后仍停在目录页，补点一次「红藤秘弈」...")
+            ctx.click_match(retry_rv, chk2, cooldown_s=0.85)
+        tp_frame, tp_hit = ctx.wait_for(
+            lambda f: ctx.find_text(["快速移动"], frame=f, roi=REDVINE_ROIS["map_teleport"], min_confidence=0.68),
+            timeout_s=6.0,
+            poll_s=0.35,
+            desc="地图「快速移动」按钮",
+        )
+    ctx.click_match(tp_hit, tp_frame, cooldown_s=0.9)
 
     return _wait_enter_redvine_after_teleport(ctx, detect_page, timeout_s=teleport_timeout_s)
 

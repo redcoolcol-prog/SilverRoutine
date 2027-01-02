@@ -41,6 +41,9 @@ DEFAULT_REMOTE_VIEW_PORT = 17890
 MIN_REMOTE_VIEW_PORT = 1024
 MAX_REMOTE_VIEW_PORT = 65535
 FRAME_CACHE_TTL_S = 2.5
+LOW_BW_FRAME_CACHE_TTL_S = 5.0
+LOW_BW_MAX_WIDTH = 640
+LOW_BW_JPEG_QUALITY = 52
 MAX_PAIR_FAILS = 5
 PAIR_LOCKOUT_S = 60.0
 COOKIE_NAME = "sr_rv_sid"
@@ -587,6 +590,7 @@ class RemoteViewServer:
         port: int = DEFAULT_REMOTE_VIEW_PORT,
         local_only: bool = False,
         frame_cache_ttl_s: float = FRAME_CACHE_TTL_S,
+        low_bandwidth: bool = False,
         on_state_changed: Callable[[], None] | None = None,
     ) -> None:
         self._snapshot_provider = snapshot_provider
@@ -594,7 +598,13 @@ class RemoteViewServer:
         self._requested_port = self._clamp_port(port)
         self._bound_port: int = 0
         self._local_only = bool(local_only)
-        self._frame_cache_ttl_s = max(0.2, float(frame_cache_ttl_s))
+        self._base_frame_cache_ttl_s = max(0.2, float(frame_cache_ttl_s))
+        self._low_bandwidth = bool(low_bandwidth)
+        self._frame_cache_ttl_s = (
+            max(self._base_frame_cache_ttl_s, LOW_BW_FRAME_CACHE_TTL_S)
+            if self._low_bandwidth
+            else self._base_frame_cache_ttl_s
+        )
         self._on_state_changed = on_state_changed
 
         self._lock = threading.Lock()
@@ -637,6 +647,24 @@ class RemoteViewServer:
     def local_only(self) -> bool:
         with self._lock:
             return self._local_only
+
+    @property
+    def low_bandwidth(self) -> bool:
+        with self._lock:
+            return self._low_bandwidth
+
+    def set_low_bandwidth(self, enabled: bool) -> None:
+        """热切换手机远程看板省流压缩模式（5 秒帧缓存 + 640px 紧凑 JPEG，降低老 CPU 编码占用）。"""
+        flag = bool(enabled)
+        with self._lock:
+            self._low_bandwidth = flag
+            self._frame_cache_ttl_s = (
+                max(self._base_frame_cache_ttl_s, LOW_BW_FRAME_CACHE_TTL_S)
+                if flag
+                else self._base_frame_cache_ttl_s
+            )
+            self._frame_cache_bytes = None
+            self._frame_cache_ts = 0.0
 
     def connected_device_count(self) -> int:
         with self._lock:
@@ -781,7 +809,11 @@ class RemoteViewServer:
             snap = self._snapshot_provider()
         except Exception as exc:  # noqa: BLE001
             snap = RemoteViewSnapshot(status_text=f"读取状态异常：{exc}")
-        return snap.to_api_dict(frame_available=self._frame_provider is not None)
+        payload = snap.to_api_dict(frame_available=self._frame_provider is not None)
+        low_bw = self.low_bandwidth
+        payload["low_bandwidth"] = low_bw
+        payload["frame_refresh_ms"] = 5000 if low_bw else 3200
+        return payload
 
     def _get_frame_jpeg(self, *, force: bool = False) -> tuple[bytes | None, str, str]:
         """返回 (jpeg_bytes, clock_str, reason_if_none)，带节流缓存与单飞锁防并发重复抓帧编码。"""
@@ -814,7 +846,10 @@ class RemoteViewServer:
             if raw_img is None:
                 return None, "", reason or "游戏未运行或当前窗口已最小化"
 
-            jpeg = prepare_remote_jpeg(raw_img)
+            if self.low_bandwidth:
+                jpeg = prepare_remote_jpeg(raw_img, max_width=LOW_BW_MAX_WIDTH, quality=LOW_BW_JPEG_QUALITY)
+            else:
+                jpeg = prepare_remote_jpeg(raw_img)
             if jpeg is None:
                 return None, "", "画面编码失败"
             clock_str = datetime.now().strftime("%H:%M:%S")
@@ -1097,6 +1132,7 @@ def _render_mobile_html(*, paired: bool) -> str:
 <script>
 let isPaired = {initial_paired};
 let frameAuto = true;
+let frameRefreshMs = 3200;
 let statusTimer = null;
 let frameTimer = null;
 let statusBusy = false;
@@ -1177,6 +1213,11 @@ async function refreshStatus() {{
     const lb = document.getElementById('logsBox');
     lb.textContent = (d.logs && d.logs.length) ? d.logs.join('\\n') : '暂无动态';
     lb.scrollTop = lb.scrollHeight;
+    if (d.frame_refresh_ms && d.frame_refresh_ms !== frameRefreshMs) {{
+      frameRefreshMs = d.frame_refresh_ms;
+      clearInterval(frameTimer);
+      frameTimer = setInterval(() => {{ if (frameAuto) refreshFrame(false); }}, frameRefreshMs);
+    }}
   }} catch (e) {{
     document.getElementById('subTime').textContent = '暂时连不上电脑，等待重连…';
   }} finally {{
@@ -1231,7 +1272,7 @@ function startPolling() {{
   refreshStatus(); refreshFrame(true);
   clearInterval(statusTimer); clearInterval(frameTimer);
   statusTimer = setInterval(refreshStatus, 2500);
-  frameTimer = setInterval(() => {{ if (frameAuto) refreshFrame(false); }}, 3200);
+  frameTimer = setInterval(() => {{ if (frameAuto) refreshFrame(false); }}, frameRefreshMs);
 }}
 
 document.addEventListener('visibilitychange', () => {{

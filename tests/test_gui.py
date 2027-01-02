@@ -1149,3 +1149,498 @@ def test_no_wheel_guard_prevents_accidental_combo_and_spin_changes():
         assert sb.value() > 0
     finally:
         scroll.close()
+
+
+def test_gui_automas_sentinels_latest_log_and_close_game_on_error(tmp_path, monkeypatch):
+    """验证 AUTO-MAS 适配：latest.log 镜像、哨兵关键字、异常关游戏（不波及 F8 急停与电源动作）及退出安全落盘。"""
+    import re
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    import svhp.gui.window as win_mod
+    from svhp.gui.window import LauncherWindow
+    from svhp.scheduler import EXIT_BAD_ARGS, EXIT_ERROR, EXIT_OK, EXIT_USER_STOP, LaunchOptions
+    from svhp.window import WindowInfo
+
+    app = QApplication.instance() or QApplication([])
+    logs_dir = tmp_path / "logs"
+    fake_win = WindowInfo(
+        hwnd=2048,
+        title="SilverPalace",
+        class_name="UnrealWindow",
+        pid=9527,
+        exe_path=r"D:\Game\SilverPalaceClient-Win64-Shipping.exe",
+        rect=(0, 0, 1920, 1080),
+        ext_bounds=None,
+        client_origin=(0, 0),
+        client_size=(1920, 1080),
+        is_visible=True,
+        is_minimized=False,
+        is_foreground=True,
+    )
+    closed_windows: list[tuple[int, int]] = []
+    power_calls: list[str] = []
+    monkeypatch.setattr(win_mod, "find_game_windows", lambda include_minimized=True: [fake_win])
+    monkeypatch.setattr(
+        win_mod,
+        "close_window_gracefully",
+        lambda hwnd, pid=None: (closed_windows.append((int(hwnd), int(pid or 0))), True)[1],
+    )
+    monkeypatch.setattr(win_mod, "turn_off_display", lambda: (power_calls.append("display"), True)[1])
+    monkeypatch.setattr(win_mod, "suspend_computer", lambda: (power_calls.append("sleep"), True)[1])
+
+    win = LauncherWindow(
+        prefs_path=tmp_path / "prefs.json",
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+        logs_dir=logs_dir,
+    )
+    try:
+        latest_log = logs_dir / "latest.log"
+        assert latest_log.is_file()
+
+        # 1. 正常完成：写入 [SVHP:SUCCESS]
+        win._cli_run_active = True
+        win._cli_exit_after = False
+        win._cli_close_game_on_error = True
+        win._on_finished(True, "全部完成")
+        assert win.exit_code == EXIT_OK
+        assert closed_windows == []
+        txt_ok = latest_log.read_text(encoding="utf-8")
+        assert "[SVHP:SUCCESS]" in txt_ok and "行程完成" in txt_ok
+
+        # 2. 普通运行异常 + --close-game-on-error：
+        #    严格顺序：先完成异常战报推送 -> 再关闭游戏窗口 -> 最后写入 [SVHP:ERROR] 终结哨兵（杜绝 AUTO-MAS 提前抢跑）
+        sentinel_seen_during_close: list[bool] = []
+        orig_close_fn = win_mod.close_window_gracefully
+
+        def _order_check_close(hwnd, pid=None):
+            # 在关游戏执行瞬间，本次异常的 [SVHP:ERROR] 哨兵尚未写入 latest.log
+            sentinel_seen_during_close.append("[SVHP:ERROR]" in latest_log.read_text(encoding="utf-8"))
+            return orig_close_fn(hwnd, pid=pid)
+
+        monkeypatch.setattr(win_mod, "close_window_gracefully", _order_check_close)
+        win._active_post_action = "sleep_pc"
+        win._cli_run_active = True
+        win._cli_exit_after = False
+        win._cli_close_game_on_error = True
+        win._on_finished(False, "[SR-4002] 历练等待超时")
+        assert win.exit_code == EXIT_ERROR
+        assert closed_windows == [(2048, 9527)]
+        assert sentinel_seen_during_close == [False]
+        assert power_calls == []
+        txt_err = latest_log.read_text(encoding="utf-8")
+        assert "[SVHP:ERROR]" in txt_err and "已停止" in txt_err
+        assert "--close-game-on-error" in txt_err
+        assert txt_err.index("--close-game-on-error") < txt_err.index("[SVHP:ERROR]")
+
+        # 3. F8 手动急停（SR-9001）：写入 [SVHP:STOPPED] 且绝不关闭游戏窗口
+        closed_windows.clear()
+        win._cli_run_active = True
+        win._cli_exit_after = False
+        win._cli_close_game_on_error = True
+        win._on_finished(False, "[SR-9001] 检测到急停热键（F8）")
+        assert win.exit_code == EXIT_USER_STOP
+        assert closed_windows == []
+        txt_stop = latest_log.read_text(encoding="utf-8")
+        assert "[SVHP:STOPPED]" in txt_stop
+
+        # 4. 预检失败与 start_cli_auto_run 未预期异常兜底：写入 [SVHP:ERROR] 并设置对应退出码
+        win._cli_run_active = True
+        win._cli_exit_after = False
+        win._finish_cli_preflight_error("找不到方案", code=EXIT_BAD_ARGS)
+        assert win.exit_code == EXIT_BAD_ARGS
+        txt_pre = latest_log.read_text(encoding="utf-8")
+        assert "[SVHP:ERROR] 命令行自动启动中止：找不到方案" in txt_pre
+
+        monkeypatch.setattr(win, "start_run", lambda **_kw: (_ for _ in ()).throw(RuntimeError("模拟预检崩坏")))
+        assert win.start_cli_auto_run(LaunchOptions(run_mode="daily", delay_s=0, exit_after=False)) is False
+        assert win.exit_code == EXIT_ERROR
+        assert "模拟预检崩坏" in latest_log.read_text(encoding="utf-8")
+
+        # 5. schedule_cli_auto_run 正确记录 close_game_on_error，并在 delay_s=0 时立即落盘首行启动日志
+        win.schedule_cli_auto_run(LaunchOptions(run_mode="daily", delay_s=30, close_game_on_error=True))
+        assert win._cli_close_game_on_error is True
+        win.request_stop()
+        assert win._cli_close_game_on_error is False
+        assert win.exit_code == EXIT_USER_STOP
+
+        # 6. latest.log 每一非空行都严格符合 YYYY-MM-DD HH:MM:SS 规范
+        all_lines = [ln for ln in latest_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert all_lines
+        assert all(re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ", ln) for ln in all_lines)
+    finally:
+        win.quit_application()
+        assert win._session_log._fh is None
+        assert win._session_log._latest_fh is None
+        app.processEvents()
+
+
+def test_v1034_themes_hot_switch_and_light_theme_contrast(tmp_path):
+    """验证 v1.0.34 三套主题（雾都鎏金/天青曜墨/月白素笺）Token 化、图标隔离、零重启热切换与持久化。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QImage, QPainter
+    from PySide6.QtWidgets import QApplication
+
+    from svhp.gui import LauncherWindow, theme as T
+    from svhp.gui.prefs import log_to_html
+    from svhp.gui.widgets import Backdrop, paint_liquid_glass, paint_ornate_frame, paint_silver_frame
+
+    app = QApplication.instance() or QApplication([])
+    prefs_path = tmp_path / "prefs.json"
+
+    # 1) 图标缓存按 theme_id 隔离，三套主题目录独立且文件存在
+    icon_dirs = set()
+    for tid in T.THEME_ORDER:
+        urls = T._theme_icon_urls(tid)
+        assert urls["check"] and Path(urls["check"]).is_file()
+        assert tid in urls["check"]
+        icon_dirs.add(Path(urls["check"]).parent)
+    assert len(icon_dirs) == 3
+
+    # 2) 三套主题 QPainter 几何分流绘制（ornate / chamfer / minimal + 液态玻璃 + Backdrop 缓存）均无异常
+    bd = Backdrop()
+    bd.resize(360, 240)
+    canvas = QImage(360, 240, QImage.Format.Format_ARGB32)
+    old_tid = T.current_theme_id()
+    old_glass = T.is_liquid_glass()
+    try:
+        for tid in T.THEME_ORDER:
+            spec = T.set_theme(tid)
+            assert T.IVORY == spec.ivory and T.GOLD == spec.gold
+            assert spec.log_section in log_to_html("12:00:00 === 分节标题 ===")
+            for glass in (False, True):
+                T.set_liquid_glass(glass)
+                qss = T.stylesheet(liquid_glass=glass, theme_id=tid)
+                assert spec.ivory in qss
+                p = QPainter(canvas)
+                bd.paint_scene(p, bd.rect())
+                paint_ornate_frame(p, QRectF(8, 8, 120, 80), T.qc(T.GOLD), notch=True)
+                paint_silver_frame(p, QRectF(140, 8, 120, 80), highlight=True)
+                paint_liquid_glass(p, QRectF(8, 100, 180, 90), highlight=True)
+                p.end()
+    finally:
+        T.set_theme(old_tid)
+        T.set_liquid_glass(old_glass)
+        bd.close()
+
+    # 3) 主窗口零重启热切换主题并持久化恢复
+    win = LauncherWindow(
+        prefs_path=prefs_path,
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    try:
+        assert win.selected_theme_id() == "victorian_gold"
+        assert set(win.theme_cards.keys()) == {"victorian_gold", "celadon_ink", "moonlight_porcelain"}
+
+        win.apply_theme("celadon_ink")
+        assert win.selected_theme_id() == "celadon_ink"
+        assert T.current_theme().frame_style == "chamfer"
+        assert win.theme_cards["celadon_ink"].isChecked() is True
+        assert T.THEMES["celadon_ink"].gold in win.styleSheet()
+
+        win.apply_theme("moonlight_porcelain")
+        assert win.selected_theme_id() == "moonlight_porcelain"
+        assert T.is_light_theme() is True
+        assert T.current_theme().frame_style == "minimal"
+        assert win.theme_cards["moonlight_porcelain"].isChecked() is True
+        assert T.THEMES["moonlight_porcelain"].ivory in win.styleSheet()
+    finally:
+        win.close()
+        app.processEvents()
+
+    # 重启恢复上次所选主题
+    win2 = LauncherWindow(
+        prefs_path=prefs_path,
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    try:
+        assert win2.selected_theme_id() == "moonlight_porcelain"
+        assert T.current_theme_id() == "moonlight_porcelain"
+    finally:
+        win2.apply_theme("victorian_gold", save=False)
+        win2.close()
+        app.processEvents()
+
+
+def test_v1034_window_sizing_sidebar_drawer_settings_tabs_and_diag_bundle(tmp_path):
+    """验证屏幕自适应尺寸记忆、侧边栏折叠、抽屉滑出、设置 5 分组标签、动效风格与 GUI 诊断包导出。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import zipfile
+
+    from PySide6.QtWidgets import QApplication
+
+    from svhp.gui.window import (
+        SIDEBAR_COLLAPSED_W,
+        SIDEBAR_EXPANDED_W,
+        LauncherWindow,
+        compute_initial_window_size,
+    )
+    from svhp.gui.widgets import AnimatedStackedWidget, global_transition_style
+
+    # 1) 自适应窗口初始尺寸与防越界夹紧
+    assert compute_initial_window_size(1920, 1040) == (1360, 900)  # 宽屏 (>=1600) 默认 1360×900
+    assert compute_initial_window_size(1440, 900) == (1260, 828)   # 常规屏 1260×840 按 92% 夹紧高度
+    assert compute_initial_window_size(1280, 760) == (1178, 720)   # 小屏夹紧在 92% 且保底 720
+    assert compute_initial_window_size(1366, 768, saved_w=2400, saved_h=1400) == (1311, 737)  # 换小屏自动防越界
+
+    app = QApplication.instance() or QApplication([])
+    prefs_path = tmp_path / "prefs.json"
+    win = LauncherWindow(
+        prefs_path=prefs_path,
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+        logs_dir=tmp_path / "logs",
+    )
+    try:
+        # 2) 设置 5 分组顶部分栏标签（且不引入 settings_stack 保持兼容）
+        assert not hasattr(win, "settings_stack")
+        assert win.settings_tab_bar.count() == 5
+        assert isinstance(win.settings_tabs_stack, AnimatedStackedWidget)
+        assert win.settings_tabs_stack.count() == 5
+        win.settings_tab_bar.setCurrentIndex(1)
+        assert win.settings_tabs_stack.currentIndex() == 1
+        win.settings_tab_bar.setCurrentIndex(4)
+        assert win.settings_tabs_stack.currentIndex() == 4
+
+        # 3) 切页动效风格切换与持久化
+        assert win.selected_transition_style() == "parallax"
+        win.combo_transition_style.setCurrentIndex(win.combo_transition_style.findData("sweep"))
+        assert win.selected_transition_style() == "sweep"
+        assert global_transition_style() == "sweep"
+        win.combo_transition_style.setCurrentIndex(win.combo_transition_style.findData("none"))
+        assert global_transition_style() == "none"
+
+        # 4) 侧边栏折叠 212px <-> 68px 并记忆
+        assert win._sidebar.width() == SIDEBAR_EXPANDED_W
+        win.toggle_sidebar()
+        assert win._sidebar_collapsed is True
+        assert win._sidebar.width() == SIDEBAR_COLLAPSED_W
+        assert all(btn.is_collapsed for btn in win._nav_buttons)
+
+        # 5) 右侧配置抽屉（历练排班 & 每日送礼）
+        assert not win.config_drawer.is_open
+        win.open_stamina_drawer()
+        assert win.config_drawer.active_key == "stamina"
+        assert win.config_drawer.is_open
+        assert not win.config_drawer.isHidden()
+        win.open_gift_drawer()
+        assert win.config_drawer.active_key == "gift"
+        assert win.config_drawer.is_open
+        win.config_drawer.close_drawer()
+        assert not win.config_drawer.is_open
+        assert win.config_drawer.isHidden()
+
+        # 6) GUI 一键导出脱敏诊断包入口
+        assert hasattr(win, "btn_export_diag_bundle")
+        assert hasattr(win, "btn_resume_export_diag")
+        out_zip = tmp_path / "diag_out.zip"
+        exported = win.export_diagnostic_bundle_ui(output_path=out_zip, prompt_open=False)
+        assert exported == out_zip and out_zip.is_file()
+        with zipfile.ZipFile(out_zip, "r") as zf:
+            assert "env_check.txt" in zf.namelist()
+    finally:
+        win.close()
+        app.processEvents()
+
+    # 重启验证侧边栏折叠状态与动效风格均持久化恢复
+    win2 = LauncherWindow(
+        prefs_path=prefs_path,
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    try:
+        assert win2._sidebar_collapsed is True
+        assert win2._sidebar.width() == SIDEBAR_COLLAPSED_W
+        assert win2.selected_transition_style() == "none"
+    finally:
+        # 还原默认全局状态避免污染后续用例
+        win2.combo_transition_style.setCurrentIndex(win2.combo_transition_style.findData("parallax"))
+        win2.close()
+        app.processEvents()
+
+
+def test_v1034_stage3_perf_presets_custom_override_and_hardware_hint(tmp_path):
+    """验证 Stage 3 三档性能预设、高级微调切 custom、旧配置兼容、雷达 ultra_power 档与硬件感知建议。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from svhp.config import RADAR_FPS_TIERS
+    from svhp.gui.prefs import (
+        PERF_PRESETS,
+        detect_low_spec_hardware,
+        load_launcher_prefs,
+        normalize_perf_config,
+    )
+    from svhp.gui.widgets import global_transition_style
+    from svhp.gui.window import LauncherWindow
+    from svhp.tasks.daily import DAILY_STEPS
+
+    assert "ultra_power" in RADAR_FPS_TIERS
+    assert RADAR_FPS_TIERS["ultra_power"][1] == 0.125
+
+    # 硬件感知只读判断（≤4 核或 ≤8GB 内存给出温和提示，高配不提示）
+    low1, msg1 = detect_low_spec_hardware(cpu_count=4, total_ram_gb=16.0)
+    assert low1 is True and "4 线程" in msg1
+    low2, msg2 = detect_low_spec_hardware(cpu_count=12, total_ram_gb=8.0)
+    assert low2 is True and "8 GB" in msg2
+    low3, msg3 = detect_low_spec_hardware(cpu_count=16, total_ram_gb=32.0)
+    assert low3 is False and msg3 == ""
+
+    # 旧版 launcher_prefs.json 无 perf 字段时默认 balanced，100% 向下兼容
+    prefs_path = tmp_path / "prefs.json"
+    prefs_path.write_text('{"selected_steps":["stamina"]}', encoding="utf-8")
+    legacy = load_launcher_prefs([s.id for s in DAILY_STEPS], prefs_path)
+    assert legacy.perf == PERF_PRESETS["balanced"]
+    assert normalize_perf_config(None).profile == "balanced"
+
+    app = QApplication.instance() or QApplication([])
+    win = LauncherWindow(
+        prefs_path=prefs_path,
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    try:
+        # 切换至低配极速档：动效瞬切、关闭液态玻璃、悬浮窗 400ms 节流、远程看板省流、OCR 空闲卸载 5 分钟
+        cfg_low = win.apply_perf_profile("low_spec")
+        assert cfg_low.profile == "low_spec"
+        assert global_transition_style() == "none"
+        assert win._log_overlay.throttle_ms == 400
+        assert win._remote_view_server.low_bandwidth is True
+        assert cfg_low.below_normal_priority is True
+        assert cfg_low.ocr_threads == 1
+        assert cfg_low.poll_interval_scale == 1.7
+        assert cfg_low.idle_unload_ocr_min == 5
+        assert cfg_low.radar_fps_tier == "ultra_power"
+
+        # 展开高级微调并改一项 -> 自动切为 custom 并持久化
+        assert win.perf_adv_panel.isHidden()
+        win._toggle_perf_adv()
+        assert not win.perf_adv_panel.isHidden()
+        win.spin_perf_idle_unload.setValue(10)
+        assert win.selected_perf_config().profile == "custom"
+        assert win.selected_perf_config().idle_unload_ocr_min == 10
+    finally:
+        win.close()
+        app.processEvents()
+
+    # 重启恢复自定义性能配置
+    win2 = LauncherWindow(
+        prefs_path=prefs_path,
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    try:
+        assert win2.selected_perf_config().profile == "custom"
+        assert win2.selected_perf_config().idle_unload_ocr_min == 10
+        assert win2._remote_view_server.low_bandwidth is True
+        assert win2._log_overlay.throttle_ms == 400
+    finally:
+        win2.apply_perf_profile("balanced", save=False)
+        win2.close()
+        app.processEvents()
+
+
+def test_v1034_stage4_weekly_bar_automas_path_check_and_panel_theme_polish(tmp_path):
+    """验证 Stage 4 今日行程周常状态条、AUTO-MAS 路径自检与 latest.log 复制，以及雷达面板热切收边。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtWidgets import QApplication
+
+    from svhp.gui.schedule_dialog import ScheduleTaskDialog, check_automas_app_root_path
+    from svhp.gui.window import LauncherWindow
+    from svhp.progress import load_weekly_progress
+
+    # 1) AUTO-MAS 路径轻量自检
+    ok_clean, msg_clean = check_automas_app_root_path(Path("D:/SilverRoutine"))
+    assert ok_clean is True and msg_clean == ""
+    ok_cn, msg_cn = check_automas_app_root_path(tmp_path / "中文目录" / "Silver Routine")
+    assert ok_cn is False and "中文" in msg_cn and "空格" in msg_cn
+
+    app = QApplication.instance() or QApplication([])
+
+    # 2) ScheduleTaskDialog 展示路径自检告警并提供 latest.log 绝对路径一键复制
+    bad_root = tmp_path / "中文 路径"
+    bad_root.mkdir()
+    dlg = ScheduleTaskDialog(
+        schedules_path=tmp_path / "schedules.json",
+        app_root=bad_root,
+        schtasks_runner=lambda _cmd: (0, "", ""),
+    )
+    try:
+        assert not dlg.lbl_automas_path_warn.isHidden()
+        assert hasattr(dlg, "btn_copy_latest_log")
+        copied_log = dlg._copy_latest_log_path()
+        assert copied_log.endswith("latest.log")
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            assert cb.text() == copied_log
+    finally:
+        dlg.close()
+        app.processEvents()
+
+    # 3) 今日行程本周周常状态条勾选/持久化/重置 + 编排面板导入导出 + 雷达面板主题热切收边
+    prefs_path = tmp_path / "prefs.json"
+    win = LauncherWindow(
+        prefs_path=prefs_path,
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    try:
+        assert hasattr(win, "weekly_progress_bar")
+        assert set(win.weekly_task_checks.keys()) == {"hilbert_weekly", "battle_pass_weekly", "coffee_weekly"}
+        win.weekly_task_checks["hilbert_weekly"].setChecked(True)
+        wk_prog = load_weekly_progress(win._weekly_progress_path, reset_hour=win.selected_daily_reset_hour())
+        assert wk_prog.is_done("hilbert_weekly") is True
+        win.reset_weekly_progress_ui()
+        assert win.weekly_task_checks["hilbert_weekly"].isChecked() is False
+
+        # Pipeline 面板抄作业导出与导入（同名自动加后缀，不覆写原方案）
+        before_cnt = len(win.pipeline_panel.store.profiles)
+        exported = win.pipeline_panel.export_active_profile_to_clipboard(show_dialog=False)
+        imported_prof = win.pipeline_panel.import_profile_from_text(exported)
+        assert len(win.pipeline_panel.store.profiles) == before_cnt + 1
+        assert "(导入)" in imported_prof.name
+
+        # 主题热切至月白素笺，校验雷达热键按钮已无硬编码深色 rgba(16, 22, 43, 225)
+        win.apply_theme("moonlight_porcelain")
+        radar_panel = win._activities_page.get_panel("map_radar")
+        assert radar_panel is not None
+        assert radar_panel.hotkey_buttons
+        for btn in radar_panel.hotkey_buttons.values():
+            assert "rgba(16, 22, 43" not in btn.styleSheet()
+    finally:
+        win.apply_theme("victorian_gold", save=False)
+        win.close()
+        app.processEvents()
+
+
+def test_low_spec_profile_auto_disables_high_performance_mode(tmp_path):
+    """验证性能中心联动：切换至低配极速档位时自动关闭高性能并行 OCR 模式并释放并行池。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from svhp.config import is_high_performance_mode, set_performance_mode
+    from svhp.gui.window import LauncherWindow
+
+    app = QApplication.instance() or QApplication([])
+    prev = is_high_performance_mode()
+    win = LauncherWindow(
+        prefs_path=tmp_path / "prefs.json",
+        progress_path=tmp_path / "progress.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+        logs_dir=tmp_path / "logs",
+    )
+    try:
+        win.cb_high_performance.setChecked(True)
+        assert is_high_performance_mode() is True
+        win.apply_perf_profile("low_spec")
+        assert win.cb_high_performance.isChecked() is False
+        assert is_high_performance_mode() is False
+    finally:
+        set_performance_mode(prev)
+        win.close()
+        app.processEvents()

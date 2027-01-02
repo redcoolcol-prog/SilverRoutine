@@ -430,6 +430,7 @@ def test_portable_staging_zip_slip_guard_and_handover_mock(tmp_path):
     script_text = script_bytes.decode("utf-8-sig")
     assert "$TargetPid = 99999" in script_text
     assert "_internal.old" in script_text
+    assert "Move-WithRetry" in script_text
     assert len(spawned) == 1 and "-File" in spawned[0]
 
     # 3) 安装版命令行参数验证
@@ -833,3 +834,270 @@ def test_configured_pubkey_and_github_blocked_jsdelivr_full_patch_flow(tmp_path)
     assert dl.sha256 == patch_sha
     assert dl.file_path.read_bytes() == patch_bytes
     assert all("cdn.jsdelivr.net" in u and "@release-channel/" in u for u in visited_urls)
+
+
+def test_runtime_hash_ignores_self_version_and_consume_last_update_error(tmp_path):
+    from svhp.updater import (
+        LAST_UPDATE_ERROR_LOG_REL,
+        compute_runtime_hash,
+        consume_last_update_error,
+    )
+
+    spec_p = tmp_path / "svhp.spec"
+    spec_p.write_text("# spec v1\n", encoding="utf-8")
+    lock_v32 = tmp_path / "uv32.lock"
+    lock_v33 = tmp_path / "uv33.lock"
+    lock_dep = tmp_path / "uv_dep.lock"
+
+    base_tpl = (
+        'version = 1\n\n'
+        '[[package]]\nname = "numpy"\nversion = "{np_ver}"\n\n'
+        '[[package]]\nname = "svhp"\nversion = "{self_ver}"\n'
+        'source = {{ editable = "." }}\n'
+    )
+    lock_v32.write_text(base_tpl.format(np_ver="2.1.0", self_ver="1.0.32"), encoding="utf-8")
+    lock_v33.write_text(base_tpl.format(np_ver="2.1.0", self_ver="1.0.33"), encoding="utf-8")
+    lock_dep.write_text(base_tpl.format(np_ver="2.2.0", self_ver="1.0.33"), encoding="utf-8")
+
+    h32 = compute_runtime_hash(lock_v32, spec_p, py_minor="3.12")
+    h33 = compute_runtime_hash(lock_v33, spec_p, py_minor="3.12")
+    h_dep = compute_runtime_hash(lock_dep, spec_p, py_minor="3.12")
+    assert h32 == h33  # 仅升 svhp 自身版本号时指纹保持稳定，命中 <1MB 轻量补丁
+    assert h_dep != h33  # 第三方依赖变化时指纹必变，强制走完整包
+
+    # 消费上次便携版更新失败回滚日志（读一次即清除）
+    assert consume_last_update_error(tmp_path) is None
+    err_file = tmp_path / LAST_UPDATE_ERROR_LOG_REL
+    err_file.parent.mkdir(parents=True, exist_ok=True)
+    err_file.write_text("便携版覆盖更新失败：文件被占用\n", encoding="utf-8")
+    assert "文件被占用" in (consume_last_update_error(tmp_path) or "")
+    assert not err_file.exists()
+    assert consume_last_update_error(tmp_path) is None
+
+
+def test_launch_update_handover_uses_create_no_window_for_powershell(tmp_path):
+    """回归：PowerShell 5.1 使用 DETACHED_PROCESS 会以退出码 0 静默跳过脚本，必须改用 CREATE_NO_WINDOW。"""
+    import hashlib
+    import subprocess
+    import sys
+    import zipfile
+    from svhp.updater import DownloadedUpdate, ReleaseAsset, launch_update_handover
+
+    app_root = tmp_path / "桌面" / "SilverRoutine"
+    (app_root / "_internal").mkdir(parents=True)
+    (app_root / "_internal" / "runtime_meta.json").write_text(
+        json.dumps({"runtime_hash": "abcdef0123456789", "base_version": "1.0.32"}),
+        encoding="utf-8",
+    )
+    data_dir = app_root / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "launcher_prefs.json").write_text("{}", encoding="utf-8")
+
+    portable_zip = tmp_path / "SilverRoutine-Portable-1.0.33.zip"
+    with zipfile.ZipFile(portable_zip, "w") as zf:
+        zf.writestr("SilverRoutine/SilverRoutine.exe", b"new-exe")
+        zf.writestr("SilverRoutine/_internal/ver.txt", b"1.0.33")
+
+    patch_zip = tmp_path / "SilverRoutine-Patch-1.0.33.zip"
+    with zipfile.ZipFile(patch_zip, "w") as zf:
+        zf.writestr("patch_meta.json", json.dumps({"version": "1.0.33", "runtime_hash": "abcdef0123456789"}))
+        zf.writestr("svhp/__init__.py", '__version__ = "1.0.33"\n')
+
+    setup_exe = tmp_path / "SilverRoutine-Setup-1.0.33.exe"
+    setup_exe.write_bytes(b"MZ-setup")
+
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_spawn(cmd, **kw):
+        calls.append((list(cmd), dict(kw)))
+
+    portable_res = launch_update_handover(
+        DownloadedUpdate(
+            asset=ReleaseAsset(
+                portable_zip.name,
+                f"https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.33/{portable_zip.name}",
+                "portable",
+            ),
+            file_path=portable_zip,
+            sha256=hashlib.sha256(portable_zip.read_bytes()).hexdigest(),
+            total_bytes=portable_zip.stat().st_size,
+        ),
+        mode="portable",
+        app_root=app_root,
+        data_dir=data_dir,
+        current_version="1.0.32",
+        pid=12345,
+        spawn_process=fake_spawn,
+    )
+    launch_update_handover(
+        DownloadedUpdate(
+            asset=ReleaseAsset(
+                patch_zip.name,
+                f"https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.33/{patch_zip.name}",
+                "patch",
+            ),
+            file_path=patch_zip,
+            sha256=hashlib.sha256(patch_zip.read_bytes()).hexdigest(),
+            total_bytes=patch_zip.stat().st_size,
+        ),
+        mode="portable",
+        app_root=app_root,
+        data_dir=data_dir,
+        current_version="1.0.32",
+        pid=12345,
+        spawn_process=fake_spawn,
+    )
+    launch_update_handover(
+        DownloadedUpdate(
+            asset=ReleaseAsset(
+                setup_exe.name,
+                f"https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.33/{setup_exe.name}",
+                "setup",
+            ),
+            file_path=setup_exe,
+            sha256=hashlib.sha256(setup_exe.read_bytes()).hexdigest(),
+            total_bytes=setup_exe.stat().st_size,
+        ),
+        mode="installer",
+        app_root=app_root,
+        data_dir=data_dir,
+        current_version="1.0.32",
+        pid=12345,
+        spawn_process=fake_spawn,
+    )
+
+    assert len(calls) == 3
+    portable_kw, patch_kw, installer_kw = calls[0][1], calls[1][1], calls[2][1]
+    for ps_kw in (portable_kw, patch_kw):
+        assert ps_kw["stdin"] == subprocess.DEVNULL
+        assert ps_kw["stdout"] == subprocess.DEVNULL
+        assert ps_kw["stderr"] == subprocess.DEVNULL
+        assert ps_kw["cwd"] == str((app_root / ".tmp" / "update").resolve())
+        if sys.platform == "win32":
+            flags = int(ps_kw["creationflags"])
+            assert flags & subprocess.CREATE_NO_WINDOW
+            assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
+            assert not (flags & subprocess.DETACHED_PROCESS)
+    if sys.platform == "win32":
+        inst_flags = int(installer_kw["creationflags"])
+        assert inst_flags & subprocess.DETACHED_PROCESS
+        assert inst_flags & subprocess.CREATE_NEW_PROCESS_GROUP
+
+    # 校验便携替换脚本将 Start-Process 与文件替换回滚分离，且防止新旧 EXE/_internal 混搭
+    script_text = portable_res.script_path.read_text(encoding="utf-8-sig")
+    assert "$MovedNewExe = $true" in script_text
+    assert "便携版文件已完成替换，但自动重启失败" in script_text
+
+
+@pytest.mark.parametrize("pre_ver", ["1.0.34-beta.1", "1.0.34a1", "1.0.34rc1", "v1.0.34-beta.2"])
+def test_prerelease_to_stable_upgrade_flow(tmp_path, pre_ver: str):
+    """回归：QQ 群抢先测试版（beta/alpha/rc）在 1.0.34 正式版发布后能准确检出新版并平滑原地升级。"""
+    import importlib.util
+    import zipfile
+    from svhp.updater import (
+        ReleaseAsset,
+        UpdateCheckResult,
+        cleanup_old_update_artifacts,
+        select_update_asset,
+    )
+
+    # 1) 版本号比较：所有 1.0.34 预发布版均严格小于 1.0.34 正式版
+    assert is_newer_version("1.0.34", pre_ver) is True
+    assert is_newer_version("v1.0.34", pre_ver) is True
+    assert is_newer_version(pre_ver, "1.0.34") is False
+
+    # 2) 只读检查更新接口：抢先测试版检查正式版 Release 能准确检出 has_update=True
+    def stable_release_opener(req: urllib.request.Request, timeout: float = 0.0):
+        payload = {
+            "tag_name": "v1.0.34",
+            "html_url": "https://github.com/redcoolcol-prog/SilverRoutine/releases/tag/v1.0.34",
+            "body": "## SilverRoutine v1.0.34 正式版\n- 多主题、强动效与低配无损优化",
+            "assets": [
+                {
+                    "name": "SilverRoutine-Patch-1.0.34.zip",
+                    "browser_download_url": "https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.34/SilverRoutine-Patch-1.0.34.zip",
+                    "size": 524288,
+                },
+                {
+                    "name": "SilverRoutine-Setup-1.0.34.exe",
+                    "browser_download_url": "https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.34/SilverRoutine-Setup-1.0.34.exe",
+                    "size": 120_000_000,
+                },
+                {
+                    "name": "SilverRoutine-Portable-1.0.34.zip",
+                    "browser_download_url": "https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.34/SilverRoutine-Portable-1.0.34.zip",
+                    "size": 130_000_000,
+                },
+            ],
+        }
+        return _FakeResponse(json.dumps(payload).encode("utf-8"), url=req.full_url)
+
+    checked = check_for_updates(pre_ver, opener=stable_release_opener)
+    assert checked.ok is True
+    assert checked.has_update is True
+    assert checked.latest_version == "v1.0.34"
+
+    # 3) 热更补丁与安装包选择策略：runtime_hash 一致优先 patch，不一致按安装形态选 setup / portable
+    rh = "a1b2c3d4e5f60708"
+    res = UpdateCheckResult(
+        ok=True,
+        current_version=pre_ver,
+        latest_version="v1.0.34",
+        has_update=True,
+        runtime_hash=rh,
+        assets=(
+            ReleaseAsset(
+                "SilverRoutine-Patch-1.0.34.zip",
+                "https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.34/SilverRoutine-Patch-1.0.34.zip",
+                "patch",
+                size=524288,
+            ),
+            ReleaseAsset(
+                "SilverRoutine-Setup-1.0.34.exe",
+                "https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.34/SilverRoutine-Setup-1.0.34.exe",
+                "setup",
+                size=120_000_000,
+            ),
+            ReleaseAsset(
+                "SilverRoutine-Portable-1.0.34.zip",
+                "https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.34/SilverRoutine-Portable-1.0.34.zip",
+                "portable",
+                size=130_000_000,
+            ),
+        ),
+    )
+    assert select_update_asset(res, "installer", local_runtime_hash=rh).kind == "patch"
+    assert select_update_asset(res, "portable", local_runtime_hash=rh).kind == "patch"
+    assert select_update_asset(res, "installer", local_runtime_hash="deadbeef00000000").kind == "setup"
+    assert select_update_asset(res, "portable", local_runtime_hash="deadbeef00000000").kind == "portable"
+
+    # 4) 补丁挂载器：base_version 为预发布版本时应激活 1.0.34 正式版补丁；完整升到 1.0.34 后自动清理旧补丁
+    app_root = tmp_path / f"app_{pre_ver}"
+    (app_root / "_internal").mkdir(parents=True)
+    (app_root / "_internal" / "runtime_meta.json").write_text(
+        json.dumps({"runtime_hash": rh, "base_version": normalize_version_tag(pre_ver)}),
+        encoding="utf-8",
+    )
+    patch_cur = app_root / "patches" / "current"
+    (patch_cur / "svhp").mkdir(parents=True)
+    (patch_cur / "patch_meta.json").write_text(
+        json.dumps({"version": "1.0.34", "runtime_hash": rh}),
+        encoding="utf-8",
+    )
+    (patch_cur / "svhp" / "__init__.py").write_text('__version__ = "1.0.34"\n', encoding="utf-8")
+
+    entry_spec = importlib.util.spec_from_file_location("svhp_gui_entry_pre_test", "scripts/gui_entry.py")
+    assert entry_spec and entry_spec.loader
+    entry_mod = importlib.util.module_from_spec(entry_spec)
+    entry_spec.loader.exec_module(entry_mod)
+    finder = entry_mod.activate_patch_overlay(app_root)
+    assert finder is not None
+    entry_mod.deactivate_patch_overlay(finder)
+
+    (app_root / "_internal" / "runtime_meta.json").write_text(
+        json.dumps({"runtime_hash": rh, "base_version": "1.0.34"}),
+        encoding="utf-8",
+    )
+    removed = cleanup_old_update_artifacts(app_root)
+    assert any("patches/current" in x for x in removed)
+    assert not patch_cur.exists()

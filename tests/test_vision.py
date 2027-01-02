@@ -241,3 +241,100 @@ def test_performance_mode_toggle_and_ocr_read_many():
             ocr_par._pool_executor.shutdown(wait=True)
     finally:
         set_performance_mode(prev)
+
+
+def test_ocr_engine_thread_limit_unload_and_lazy_reload(monkeypatch):
+    """验证 OcrEngine 线程限流、加锁安全卸载释放内存与下次 read() 透明懒重载（纯离线 mock）。"""
+    import numpy as np
+    from svhp.vision import OcrEngine, apply_perf_to_ocr
+
+    load_calls: list[int] = []
+
+    class _FakeInner:
+        def __call__(self, _rgb):
+            class _R:
+                txts = ["测试文本"]
+                scores = [0.99]
+                boxes = [[[0, 0], [40, 0], [40, 20], [0, 20]]]
+
+            return _R()
+
+    eng = OcrEngine(ocr_threads=2)
+
+    def _fake_load():
+        if eng._pending_reload and eng._engine is not None:
+            eng._engine = None
+            eng._pending_reload = False
+        if eng._engine is None:
+            load_calls.append(eng.thread_limit)
+            eng._engine = _FakeInner()
+            eng._loaded_threads = eng.thread_limit
+        return eng._engine
+
+    monkeypatch.setattr(eng, "_load", _fake_load)
+    img = np.zeros((100, 200, 3), dtype=np.uint8)
+
+    # 未加载时 unload 安全返回 False
+    assert eng.is_loaded is False
+    assert eng.unload() is False
+
+    # 首次 read 懒加载
+    res1 = eng.read(img, use_cache=False)
+    assert res1 and res1[0].text == "测试文本"
+    assert eng.is_loaded is True
+    assert load_calls == [2]
+
+    # 降为 1 线程后标记待重载，再次 read 自动按新线程数重载
+    assert eng.set_thread_limit(1) == 1
+    assert eng.thread_limit == 1
+    res2 = eng.read(img, use_cache=False)
+    assert res2 and load_calls == [2, 1]
+
+    # 空闲卸载释放引用并清空缓存，下次 read 自动透明重载
+    assert eng.unload() is True
+    assert eng.is_loaded is False
+    assert eng.cache_stats()["size"] == 0
+    res3 = eng.read(img, use_cache=False)
+    assert res3 and eng.is_loaded is True
+    assert load_calls == [2, 1, 1]
+
+    # 进程级助手夹紧边界且不报错
+    assert apply_perf_to_ocr(1) == 1
+    assert apply_perf_to_ocr(99) == 4
+    assert apply_perf_to_ocr(2) == 2
+
+
+def test_ocr_engine_release_pool_and_fast_capture_mode_compat():
+    """验证并行 OCR 池释放（release_pool / unload）及 fast_capture_mode 兼容 MSS/离线图源。"""
+    import queue
+    from concurrent.futures import ThreadPoolExecutor
+    from svhp.capture import ImageFileSource, MssClientSource, fast_capture_mode
+    from svhp.vision import OcrEngine
+
+    eng = OcrEngine(cache_enabled=False)
+    q: queue.Queue = queue.Queue()
+    q.put(object())
+    eng._pool_engines = q
+    eng._pool_executor = ThreadPoolExecutor(max_workers=1)
+    eng._pool_workers = 1
+    assert eng.is_loaded is True
+    assert eng.release_pool() is True
+    assert eng.is_loaded is False
+    assert eng.release_pool() is False
+
+    # unload() 也必须同步释放并行池
+    q2: queue.Queue = queue.Queue()
+    q2.put(object())
+    eng._pool_engines = q2
+    eng._pool_executor = ThreadPoolExecutor(max_workers=1)
+    eng._pool_workers = 1
+    assert eng.unload() is True
+    assert eng.is_loaded is False
+
+    # fast_capture_mode 对 ImageFileSource 与 MssClientSource 安全无异常
+    img_src = ImageFileSource(np.zeros((1080, 1920, 3), dtype=np.uint8))
+    mss_src = MssClientSource(12345)
+    with fast_capture_mode(img_src, 0.016):
+        pass
+    with fast_capture_mode(mss_src, 0.016):
+        pass

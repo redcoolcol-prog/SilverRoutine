@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import html
+import os
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -30,7 +31,7 @@ from svhp.diagnostics import EnvCheckItem, format_environment_check_report
 from svhp.gui import theme as T
 from svhp.gui.prefs import load_app_icon
 from svhp.gui.theme import font
-from svhp.gui.widgets import Backdrop, GoldButton, OrnateCard, TitleBar
+from svhp.gui.widgets import Backdrop, GoldButton, OrnateCard, TitleBar, global_transition_style
 from svhp.updater import (
     DownloadedUpdate,
     InstallMode,
@@ -76,6 +77,55 @@ _DISCLAIMER_ITEMS: tuple[tuple[str, str], ...] = (
 )
 
 
+class _DialogFadeInFilter(QObject):
+    """弹窗首次显示时的轻量淡入动效（180ms OutCubic；低配/none/offscreen 自动瞬显）。"""
+
+    def __init__(self, dialog: QDialog, target_opacity: float) -> None:
+        super().__init__(dialog)
+        self._dialog = dialog
+        self._target = float(target_opacity)
+        self._played = False
+        self._anim: QVariantAnimation | None = None
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if event.type() != QEvent.Type.Show:
+            return False
+        dlg = getattr(self, "_dialog", None)
+        if dlg is not None and watched is dlg and not getattr(self, "_played", True):
+            self._played = True
+            dlg.removeEventFilter(self)
+            if (
+                global_transition_style() == "none"
+                or os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+            ):
+                dlg.setWindowOpacity(self._target)
+            else:
+                dlg.setWindowOpacity(0.0)
+                anim = QVariantAnimation(dlg)
+                anim.setDuration(180)
+                anim.setStartValue(0.0)
+                anim.setEndValue(self._target)
+                anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                anim.valueChanged.connect(lambda v: dlg.setWindowOpacity(float(v)))
+                anim.start()
+                self._anim = anim
+        return False
+
+
+def attach_dialog_fade_in(dialog: QDialog, *, target_opacity: float | None = None) -> None:
+    """为自定义弹窗挂载轻量淡入动效，并自动匹配液态玻璃透明度。"""
+    target = (0.96 if T.is_liquid_glass() else 1.0) if target_opacity is None else float(target_opacity)
+    dialog.setWindowOpacity(target)
+    if (
+        global_transition_style() == "none"
+        or os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+    ):
+        return
+    flt = _DialogFadeInFilter(dialog, target)
+    dialog.installEventFilter(flt)
+    dialog._fade_in_filter = flt  # type: ignore[attr-defined]
+
+
 def _label(
     text: str,
     kind: str,
@@ -105,7 +155,7 @@ class DisclaimerDialog(QDialog):
             self.setWindowIcon(app_icon)
         self.setFixedSize(650, 540)
         self.setStyleSheet(T.stylesheet())
-        self.setWindowOpacity(0.96 if T.is_liquid_glass() else 1.0)
+        attach_dialog_fade_in(self)
 
         root_lay = QVBoxLayout(self)
         root_lay.setContentsMargins(0, 0, 0, 0)
@@ -212,7 +262,7 @@ def build_environment_check_dialog(
     if not app_icon.isNull():
         dlg.setWindowIcon(app_icon)
     dlg.setStyleSheet(T.stylesheet())
-    dlg.setWindowOpacity(0.96 if T.is_liquid_glass() else 1.0)
+    attach_dialog_fade_in(dlg)
 
     root_lay = QVBoxLayout(dlg)
     root_lay.setContentsMargins(0, 0, 0, 0)
@@ -360,7 +410,7 @@ class StyledMessageDialog(QDialog):
         if not app_icon.isNull():
             self.setWindowIcon(app_icon)
         self.setStyleSheet(T.stylesheet())
-        self.setWindowOpacity(0.96 if T.is_liquid_glass() else 1.0)
+        attach_dialog_fade_in(self)
         self.setMinimumWidth(440)
         self.setMaximumWidth(560)
 
@@ -573,7 +623,7 @@ class PromptTextDialog(QDialog):
         if not app_icon.isNull():
             self.setWindowIcon(app_icon)
         self.setStyleSheet(T.stylesheet())
-        self.setWindowOpacity(0.96 if T.is_liquid_glass() else 1.0)
+        attach_dialog_fade_in(self)
         self.setFixedWidth(460)
 
         root_lay = QVBoxLayout(self)
@@ -745,7 +795,7 @@ class UpdateDownloadDialog(QDialog):
             self.setWindowIcon(app_icon)
         self.setFixedSize(620, 490)
         self.setStyleSheet(T.stylesheet())
-        self.setWindowOpacity(0.96 if T.is_liquid_glass() else 1.0)
+        attach_dialog_fade_in(self)
 
         root_lay = QVBoxLayout(self)
         root_lay.setContentsMargins(0, 0, 0, 0)
@@ -1109,7 +1159,7 @@ class WeeklyScheduleDialog(QDialog):
         if not app_icon.isNull():
             self.setWindowIcon(app_icon)
         self.setStyleSheet(T.stylesheet())
-        self.setWindowOpacity(0.96 if T.is_liquid_glass() else 1.0)
+        attach_dialog_fade_in(self)
         self.setFixedWidth(520)
 
         root_lay = QVBoxLayout(self)

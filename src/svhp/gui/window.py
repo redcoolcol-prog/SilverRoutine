@@ -13,8 +13,8 @@ from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, Qt, QTimer, QUrl, QVariantAnimation, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -59,8 +59,10 @@ from svhp.config import (
     NOTIFIER_CONFIG_PATH,
     OFFLINE_MAP_GITHUB_URL,
     PIPELINES_PATH,
+    RADAR_FPS_TIERS,
     REPO_ROOT,
     SCHEDULES_PATH,
+    WEEKLY_PROGRESS_PATH,
     is_high_performance_mode,
     set_performance_mode,
 )
@@ -68,6 +70,7 @@ from svhp.updater import (
     UpdateCheckResult,
     check_for_updates,
     cleanup_old_update_artifacts,
+    consume_last_update_error,
     detect_install_mode,
     format_version_tag,
     normalize_mirror_template,
@@ -77,10 +80,12 @@ from svhp.diagnostics import (
     EnvCheckItem,
     SessionLogWriter,
     build_issue_diagnostic_summary,
+    export_diagnostic_bundle,
     run_environment_check,
     save_failure_snapshot,
 )
-from svhp.engine import BotContext, StopRequested, TaskTimeoutError
+from svhp.engine import BotContext, StopRequested, TaskTimeoutError, process_priority_guard
+from svhp.vision import apply_perf_to_ocr, release_default_ocr_pool, unload_default_ocr
 from svhp.errors import extract_error_code, format_error_message
 from svhp.gui import theme as T
 from svhp.gui.activities_page import ActivitiesPage
@@ -108,18 +113,29 @@ from svhp.gui.prefs import (
     CAPTURE_MODES,
     DEFAULT_CAPTURE_MODE,
     DEFAULT_STAMINA_WARN_THRESHOLD,
+    DEFAULT_TRANSITION_STYLE,
     LOG_OVERLAY_MODES,
+    PERF_PRESETS,
+    PERF_PROFILE_LABELS,
     POST_RUN_ACTIONS,
+    TRANSITION_STYLES,
     LauncherPrefs,
+    PerfConfig,
+    detect_low_spec_hardware,
     format_elapsed_duration,
+    infer_perf_profile,
     load_app_icon,
     load_launcher_prefs,
     load_selected_steps,
     log_to_html,
     normalize_capture_mode,
     normalize_log_overlay_mode,
+    normalize_perf_config,
     normalize_post_run_action,
     normalize_stamina_warn_threshold,
+    normalize_transition_style,
+    normalize_window_dim,
+    perf_preset,
     post_run_action_label,
     resolve_app_icon_path,
     save_launcher_prefs,
@@ -137,12 +153,17 @@ from svhp.gui.widgets import (
     NavButton,
     OrnateCard,
     SectionHeader,
+    SegmentedTabBar,
     Sidebar,
+    SlideOverDrawer,
     StatusTile,
     StepCard,
+    ThemePreviewCard,
     TitleBar,
     WeeklyBarChart,
+    global_transition_style,
     install_no_wheel_guard,
+    set_global_transition_style,
 )
 from svhp.input import Win32Input, is_stop_hotkey_pressed
 from svhp.launcher import detect_launcher_path, ensure_game_running, launcher_from_exe_path, resolve_launcher_path
@@ -175,10 +196,14 @@ from svhp.notifier import (
     should_dispatch,
 )
 from svhp.progress import (
+    WEEKLY_TASK_SPECS,
     last_interrupted_step,
     load_daily_progress,
+    load_weekly_progress,
     logical_date_str,
+    mark_weekly_task_done,
     reset_daily_progress,
+    reset_weekly_progress,
 )
 from svhp.remote_view import RemoteViewServer, RemoteViewSnapshot
 from svhp.scheduler import (
@@ -303,11 +328,73 @@ class _QtLogHandler(logging.Handler):
             pass
 
 
+MIN_WINDOW_WIDTH = 1060
+MIN_WINDOW_HEIGHT = 720
+SIDEBAR_EXPANDED_W = 212
+SIDEBAR_COLLAPSED_W = 68
+
+_THEME_TOKEN_NAMES: tuple[str, ...] = (
+    "GOLD_HI",
+    "GOLD",
+    "GOLD_LO",
+    "IVORY",
+    "MIST",
+    "SILVER",
+    "SILVER_LO",
+    "JADE",
+    "AMBER",
+    "CRIMSON",
+    "AZURE",
+    "ROYAL",
+    "NAVY",
+    "NIGHT",
+    "INK",
+)
+
+
+def compute_initial_window_size(
+    avail_w: int,
+    avail_h: int,
+    *,
+    saved_w: int = 0,
+    saved_h: int = 0,
+) -> tuple[int, int]:
+    """按屏幕可用工作区自适应计算初始窗口尺寸，或对已记忆尺寸做防越界夹紧。"""
+    aw = max(640, int(avail_w or 1920))
+    ah = max(480, int(avail_h or 1040))
+    min_w = min(MIN_WINDOW_WIDTH, aw)
+    min_h = min(MIN_WINDOW_HEIGHT, ah)
+    max_w = max(min_w, int(round(aw * 0.96)))
+    max_h = max(min_h, int(round(ah * 0.96)))
+
+    if int(saved_w or 0) > 0 and int(saved_h or 0) > 0:
+        w = max(min_w, min(max_w, int(saved_w)))
+        h = max(min_h, min(max_h, int(saved_h)))
+        return w, h
+
+    # 首次启动无已保存尺寸：2K/4K 宽屏 1360×900，常规 1080p 1260×840，小屏夹紧在 92% 内
+    target_w, target_h = (1360, 900) if aw >= 1600 else (1260, 840)
+    cap_w = max(min_w, int(round(aw * 0.92)))
+    cap_h = max(min_h, int(round(ah * 0.92)))
+    return max(min_w, min(cap_w, target_w)), max(min_h, min(cap_h, target_h))
+
+
+def _match_theme_token(color: str) -> str:
+    low = str(color or "").strip().lower()
+    for name in _THEME_TOKEN_NAMES:
+        if str(getattr(T, name, "")).lower() == low:
+            return name
+    return ""
+
+
 def _label(text: str, kind: str, size: float, color: str, *, bold: bool = False, align=Qt.AlignmentFlag.AlignLeft) -> QLabel:
     lbl = QLabel(text)
     lbl.setFont(font(kind, size, bold=bold))
     lbl.setStyleSheet(f"color:{color}; background: transparent;")
     lbl.setAlignment(align)
+    tok = _match_theme_token(color)
+    if tok:
+        lbl.setProperty("_svhp_color_token", tok)
     return lbl
 
 
@@ -330,6 +417,9 @@ class LauncherWindow(QMainWindow):
         install_no_wheel_guard()
         self._prefs_path = Path(prefs_path) if prefs_path is not None else LAUNCHER_PREFS_PATH
         self._progress_path = Path(progress_path) if progress_path is not None else DAILY_PROGRESS_PATH
+        self._weekly_progress_path = (
+            WEEKLY_PROGRESS_PATH if prefs_path is None else (self._prefs_path.parent / "weekly_progress.json")
+        )
         self._ledger_path = Path(ledger_path) if ledger_path is not None else DAILY_LEDGER_PATH
         self._logs_dir = Path(logs_dir) if logs_dir is not None else (self._prefs_path.parent / "logs")
         self._pipelines_path = (
@@ -370,7 +460,7 @@ class LauncherWindow(QMainWindow):
         )
         self._stamina_override_path = self._prefs_path.parent / "stamina_targets.json"
         apply_stamina_target_overrides(self._stamina_override_path)
-        self._session_log = SessionLogWriter(self._logs_dir)
+        self._session_log = SessionLogWriter(self._logs_dir, mirror_latest=True)
         self._env_check_dlg: QDialog | None = None
         self._current_step_id: str = ""
         self._loading_prefs = True
@@ -406,12 +496,36 @@ class LauncherWindow(QMainWindow):
         self._initial_stamina_warn_threshold = normalize_stamina_warn_threshold(prefs.stamina_warn_threshold)
         self._initial_log_overlay_mode = normalize_log_overlay_mode(prefs.log_overlay_mode)
         self._initial_capture_mode = normalize_capture_mode(prefs.capture_mode)
+        self._theme_id = T.normalize_theme_id(prefs.theme_id)
+        self._transition_style = normalize_transition_style(prefs.transition_style)
+        self._saved_window_w = normalize_window_dim(prefs.window_width, min_val=800)
+        self._saved_window_h = normalize_window_dim(prefs.window_height, min_val=600)
+        self._sidebar_collapsed = bool(prefs.sidebar_collapsed)
+        self._perf_config: PerfConfig = normalize_perf_config(prefs.perf)
+        if self._perf_config.disable_glass:
+            self._initial_liquid_glass = False
+        if self._perf_config.disable_animations:
+            self._transition_style = "none"
         self._wgc_crash_recovered = consume_wgc_crash_sentinel(self._prefs_path.parent)
-        self._initial_high_performance_mode = bool(prefs.high_performance_mode)
+        self._initial_high_performance_mode = (
+            bool(prefs.high_performance_mode) and self._perf_config.profile != "low_spec"
+        )
         if not is_high_performance_mode() or self._initial_high_performance_mode:
             set_performance_mode(self._initial_high_performance_mode)
         self._initial_update_mirror_url = normalize_mirror_template(prefs.update_mirror_url)
-        self._log_overlay = FloatingLogOverlay(mode=self._initial_log_overlay_mode)
+        T.set_theme(self._theme_id)
+        T.set_liquid_glass(self._initial_liquid_glass)
+        set_global_transition_style(self._transition_style)
+        apply_perf_to_ocr(self._perf_config.ocr_threads)
+        self._remote_view_server.set_low_bandwidth(self._perf_config.remote_view_low_bandwidth)
+        self._log_overlay = FloatingLogOverlay(
+            mode=self._initial_log_overlay_mode,
+            throttle_ms=self._perf_config.overlay_throttle_ms,
+        )
+        self._deferred_log_html: list[str] = []
+        self._idle_ocr_timer = QTimer(self)
+        self._idle_ocr_timer.setSingleShot(True)
+        self._idle_ocr_timer.timeout.connect(self._on_idle_unload_ocr)
         self._pending_update: UpdateCheckResult | None = None
         self._update_check_scheduled = False
         self._update_checking = False
@@ -431,19 +545,33 @@ class LauncherWindow(QMainWindow):
         self._cli_run_active: bool = False
         self._cli_exit_after: bool = False
         self._cli_no_countdown: bool = False
+        self._cli_close_game_on_error: bool = False
         self._exit_code: int = EXIT_OK
         self._auto_start_timer: QTimer | None = None
-        T.set_liquid_glass(self._initial_liquid_glass)
 
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.setWindowTitle(f"SilverRoutine · 白银之城日常行令 v{__version__}")
         app_icon = load_app_icon()
         if not app_icon.isNull():
             self.setWindowIcon(app_icon)
-        self.setStyleSheet(T.stylesheet(liquid_glass=self._initial_liquid_glass))
+        self.setStyleSheet(T.stylesheet(liquid_glass=self._initial_liquid_glass, theme_id=self._theme_id))
         self.setWindowOpacity(0.96 if self._initial_liquid_glass else 1.0)
-        self.resize(1140, 820)
-        self.setMinimumSize(1040, 740)
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            ag = screen.availableGeometry()
+            init_w, init_h = compute_initial_window_size(
+                ag.width(), ag.height(), saved_w=self._saved_window_w, saved_h=self._saved_window_h
+            )
+        else:
+            init_w, init_h = compute_initial_window_size(
+                1920, 1040, saved_w=self._saved_window_w, saved_h=self._saved_window_h
+            )
+        self.setMinimumSize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+        self.resize(init_w, init_h)
+        self._resize_save_timer = QTimer(self)
+        self._resize_save_timer.setSingleShot(True)
+        self._resize_save_timer.setInterval(500)
+        self._resize_save_timer.timeout.connect(self._persist_window_geometry)
 
         self._bridge = _Bridge()
         self._bridge.log_line.connect(self._append_log)
@@ -477,23 +605,38 @@ class LauncherWindow(QMainWindow):
             cleaned = cleanup_old_update_artifacts(APP_ROOT)
             if cleaned:
                 self._append_log(f"已自动清理上次更新残留文件：{', '.join(cleaned)}")
+            last_upd_err = consume_last_update_error(APP_ROOT)
+            if last_upd_err:
+                self._append_log(f"上次自动更新未生效并已自动回滚：{last_upd_err}", logging.WARNING)
+                QTimer.singleShot(
+                    700,
+                    lambda msg=last_upd_err: show_warning(
+                        self,
+                        "上次自动更新未生效（已自动回滚）",
+                        f"上次覆盖更新未能替换程序文件，软件已自动回滚并保留当前版本 v{__version__}：\n\n"
+                        f"{msg}\n\n"
+                        "建议：请关闭可能占用程序目录的杀毒软件/资源管理器窗口后重试更新，"
+                        "或前往 GitHub 发布页下载安装包/便携包手动覆盖。",
+                    ),
+                )
 
     # ---------- 界面搭建 ----------
     def _build_ui(self) -> None:
         root = Backdrop()
+        self._root_backdrop = root
         self.setCentralWidget(root)
         outer = QVBoxLayout(root)
         outer.setContentsMargins(1, 1, 1, 1)
         outer.setSpacing(0)
-        title = TitleBar("SILVER ROUTINE  ·  DAILY  DOSSIER")
-        title.btn_min.clicked.connect(self.showMinimized)
-        title.btn_close.clicked.connect(self.close)
-        outer.addWidget(title)
+        self._title_bar = TitleBar("SILVER ROUTINE  ·  DAILY  DOSSIER")
+        self._title_bar.btn_min.clicked.connect(self.showMinimized)
+        self._title_bar.btn_close.clicked.connect(self.close)
+        outer.addWidget(self._title_bar)
 
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
-        self.pages = AnimatedStackedWidget(orientation="vertical", duration_ms=220, slide_px=22)
+        self.pages = AnimatedStackedWidget(orientation="vertical")
         body.addWidget(self._build_sidebar())
 
         content_col = QVBoxLayout()
@@ -503,6 +646,9 @@ class LauncherWindow(QMainWindow):
         content_col.addWidget(self.pages, 1)
         body.addLayout(content_col, 1)
         outer.addLayout(body, 1)
+
+        # 右侧滑出配置抽屉（挂在主窗口中心画布上，覆盖所有内容，点空白或 Esc 收起）
+        self.config_drawer = SlideOverDrawer(root, panel_width=468)
 
         self._activity_host = ActivityHost(
             log=self._append_log,
@@ -528,6 +674,15 @@ class LauncherWindow(QMainWindow):
         self.pages.addWidget(codex_page)
         self._grip = QSizeGrip(root)
         self._grip.setFixedSize(14, 14)
+
+        # 快捷键 Ctrl+B 切换侧边栏折叠状态
+        self._shortcut_sidebar = QShortcut(QKeySequence("Ctrl+B"), self)
+        self._shortcut_sidebar.activated.connect(self.toggle_sidebar)
+
+        # 初始定位侧边栏弹性指示条与折叠态
+        if self._sidebar_collapsed:
+            self.set_sidebar_collapsed(True, animate=False, save=False)
+        QTimer.singleShot(0, self, self._sync_sidebar_indicator_instant)
         if self._wgc_crash_recovered:
             self._append_log(
                 "检测到上次启动任务时 WGC 原生画面捕获异常退出，已自动切换为「兼容模式（mss 前台抓图）」防闪退；"
@@ -578,20 +733,42 @@ class LauncherWindow(QMainWindow):
 
     def _build_sidebar(self) -> QWidget:
         side = Sidebar()
-        side.setFixedWidth(212)
+        self._sidebar = side
+        side.setFixedWidth(SIDEBAR_COLLAPSED_W if self._sidebar_collapsed else SIDEBAR_EXPANDED_W)
         lay = QVBoxLayout(side)
-        lay.setContentsMargins(0, 26, 0, 18)
+        lay.setContentsMargins(0, 14, 0, 16)
         lay.setSpacing(2)
-        lay.addWidget(Emblem(76), 0, Qt.AlignmentFlag.AlignHCenter)
-        lay.addSpacing(10)
+
+        # 顶栏折叠开关（支持 Ctrl+B 一键切换 212px <-> 68px 窄轨）
+        top_ctrl = QHBoxLayout()
+        top_ctrl.setContentsMargins(10, 0, 10, 6)
+        top_ctrl.addStretch(1)
+        self.btn_toggle_sidebar = GoldButton("«", compact=True)
+        self.btn_toggle_sidebar.setFixedSize(32, 26)
+        self.btn_toggle_sidebar.setMinimumWidth(32)
+        self.btn_toggle_sidebar.setToolTip("折叠 / 展开侧边栏（Ctrl+B）")
+        self.btn_toggle_sidebar.clicked.connect(self.toggle_sidebar)
+        top_ctrl.addWidget(self.btn_toggle_sidebar)
+        lay.addLayout(top_ctrl)
+
+        self._side_emblem = Emblem(68)
+        lay.addWidget(self._side_emblem, 0, Qt.AlignmentFlag.AlignHCenter)
+        lay.addSpacing(8)
         center = Qt.AlignmentFlag.AlignHCenter
-        lay.addWidget(_label("白银之城", "serif", 17, T.GOLD_HI, bold=True, align=center))
-        lay.addWidget(_label("SilverRoutine", "script", 21, T.GOLD, align=center))
-        lay.addWidget(_label("日常行令 · 纯视觉助手", "sans", 8.6, T.MIST, align=center))
-        lay.addSpacing(20)
+        self._side_brand_box = QWidget()
+        self._side_brand_box.setStyleSheet("background: transparent;")
+        bl = QVBoxLayout(self._side_brand_box)
+        bl.setContentsMargins(4, 0, 4, 0)
+        bl.setSpacing(2)
+        bl.addWidget(_label("白银之城", "serif", 16.5, T.GOLD_HI, bold=True, align=center))
+        bl.addWidget(_label("SilverRoutine", "script", 20, T.GOLD, align=center))
+        bl.addWidget(_label("日常行令 · 纯视觉助手", "sans", 8.5, T.MIST, align=center))
+        lay.addWidget(self._side_brand_box)
+        lay.addSpacing(14)
 
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
+        self._nav_buttons: list[NavButton] = []
         for i, (icon_id, cn, en) in enumerate((
             ("itinerary", "今日行程", "ITINERARY"),
             ("pipeline", "任务编排", "PIPELINE"),
@@ -602,29 +779,84 @@ class LauncherWindow(QMainWindow):
         )):
             btn = NavButton(icon_id, cn, en)
             self.nav_group.addButton(btn, i)
+            self._nav_buttons.append(btn)
             lay.addWidget(btn)
             if i == 0:
                 btn.setChecked(True)
-        self.nav_group.idClicked.connect(self.pages.setCurrentIndex)
+        self.nav_group.idClicked.connect(self._on_nav_clicked)
         lay.addStretch(1)
 
-        foot = QVBoxLayout()
-        foot.setContentsMargins(24, 0, 16, 0)
+        self._side_foot_box = QWidget()
+        self._side_foot_box.setStyleSheet("background: transparent;")
+        foot = QVBoxLayout(self._side_foot_box)
+        foot.setContentsMargins(20, 0, 14, 0)
         foot.setSpacing(5)
-        self.lbl_side_admin = _label("", "sans", 8.8, T.MIST)
+        self.lbl_side_admin = _label("", "sans", 8.6, T.MIST)
         foot.addWidget(self.lbl_side_admin)
-        f8 = _label(f'<span style="color:{T.CRIMSON}">◆</span>&nbsp; F8 · 全局急停', "sans", 8.8, T.IVORY)
+        f8 = _label(f'<span style="color:{T.CRIMSON}">◆</span>&nbsp; F8 · 全局急停', "sans", 8.6, T.IVORY)
         f8.setTextFormat(Qt.TextFormat.RichText)
         foot.addWidget(f8)
-        foot.addWidget(_label(f"v{__version__} · MIT · 纯视觉", "mono", 8, T.SILVER_LO))
-        lay.addLayout(foot)
+        foot.addWidget(_label(f"v{__version__} · MIT · 纯视觉", "mono", 7.8, T.SILVER_LO))
+        lay.addWidget(self._side_foot_box)
+
+        self._sidebar_anim = QVariantAnimation(self)
+        self._sidebar_anim.setDuration(220)
+        self._sidebar_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._sidebar_anim.valueChanged.connect(lambda v: self._sidebar.setFixedWidth(int(round(float(v)))))
         return side
+
+    def _sync_sidebar_indicator_instant(self) -> None:
+        if hasattr(self, "_sidebar") and hasattr(self, "nav_group"):
+            btn = self.nav_group.checkedButton()
+            self._sidebar.animate_indicator_to(btn, animate=False)
+
+    def _on_nav_clicked(self, index: int) -> None:
+        if hasattr(self, "config_drawer") and self.config_drawer.isVisible():
+            self.config_drawer.close_drawer()
+        self.pages.setCurrentIndex(index)
+        btn = self.nav_group.button(index)
+        if btn is not None and hasattr(self, "_sidebar"):
+            self._sidebar.animate_indicator_to(btn, animate=True)
+
+    def toggle_sidebar(self) -> None:
+        self.set_sidebar_collapsed(not self._sidebar_collapsed, animate=True, save=True)
+
+    def set_sidebar_collapsed(self, collapsed: bool, *, animate: bool = True, save: bool = True) -> None:
+        val = bool(collapsed)
+        self._sidebar_collapsed = val
+        target_w = SIDEBAR_COLLAPSED_W if val else SIDEBAR_EXPANDED_W
+        if hasattr(self, "btn_toggle_sidebar"):
+            self.btn_toggle_sidebar.setText("»" if val else "«")
+        if hasattr(self, "_side_brand_box"):
+            self._side_brand_box.setVisible(not val)
+        if hasattr(self, "_side_foot_box"):
+            self._side_foot_box.setVisible(not val)
+        if hasattr(self, "_side_emblem"):
+            self._side_emblem.setFixedSize(36 if val else 68, 36 if val else 68)
+        for btn in getattr(self, "_nav_buttons", ()):
+            btn.set_collapsed(val)
+
+        if hasattr(self, "_sidebar"):
+            if not animate or global_transition_style() == "none" or not self.isVisible():
+                if hasattr(self, "_sidebar_anim"):
+                    self._sidebar_anim.stop()
+                self._sidebar.setFixedWidth(target_w)
+            else:
+                self._sidebar_anim.stop()
+                self._sidebar_anim.setStartValue(float(self._sidebar.width()))
+                self._sidebar_anim.setEndValue(float(target_w))
+                self._sidebar_anim.start()
+            QTimer.singleShot(0, self, self._sync_sidebar_indicator_instant)
+        if save and not self._loading_prefs:
+            self._on_prefs_changed()
 
     def _switch_page(self, index: int) -> None:
         self.pages.setCurrentIndex(index)
         btn = self.nav_group.button(index)
         if btn is not None:
             btn.setChecked(True)
+            if hasattr(self, "_sidebar"):
+                self._sidebar.animate_indicator_to(btn, animate=True)
 
     def _page(self) -> tuple[QWidget, QVBoxLayout]:
         page = QWidget()
@@ -632,6 +864,24 @@ class LauncherWindow(QMainWindow):
         lay.setContentsMargins(28, 14, 28, 18)
         lay.setSpacing(12)
         return page, lay
+
+    def open_stamina_drawer(self) -> None:
+        """从右侧滑出「历练目标与多本排班」配置抽屉。"""
+        if hasattr(self, "config_drawer"):
+            self.config_drawer.open_content(
+                "stamina",
+                title="历练目标与排班配置",
+                subtitle="支持单目标连刷、5 大分类多本配额队列、命名预设与按星期自动切换",
+            )
+
+    def open_gift_drawer(self) -> None:
+        """从右侧滑出「每日送礼偏好与补货」配置抽屉。"""
+        if hasattr(self, "config_drawer"):
+            self.config_drawer.open_content(
+                "gift",
+                title="每日送礼与补货偏好",
+                subtitle="指定/跳过同谋角色，以及可选的「内幕交换」古董币保底补货策略",
+            )
 
     def _build_itinerary(self) -> QWidget:
         page, outer_lay = self._page()
@@ -641,39 +891,253 @@ class LauncherWindow(QMainWindow):
             f"{now.month} 月 {now.day} 日 · 周{_WEEKDAYS[now.weekday()]}　｜　未开游戏自动拉起启动器，结束后自动切回原窗口，全程 F8 急停",
         ))
 
-        # 中部自适应滚动区：展开大量多本排班或后续新增功能卡片时永不挤压步骤卡与日志框
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        scroll.viewport().setStyleSheet("background: transparent;")
-        inner = QWidget()
-        inner.setStyleSheet("background: transparent;")
-        lay = QVBoxLayout(inner)
-        lay.setContentsMargins(0, 2, 6, 4)
-        lay.setSpacing(12)
-
+        # 顶栏精简状态铭牌（3 格）
         tiles = QHBoxLayout()
-        tiles.setSpacing(12)
+        tiles.setSpacing(10)
         self.tile_window = StatusTile("WINDOW", "游戏窗口")
         self.tile_admin = StatusTile("PRIVILEGE", "运行权限")
         self.tile_launcher = StatusTile("LAUNCHER", "启动器 · 点此修改", clickable=True)
         self.tile_launcher.clicked.connect(lambda: self._switch_page(_PAGE_SETTINGS))
         for t in (self.tile_window, self.tile_admin, self.tile_launcher):
             tiles.addWidget(t, 1)
-        lay.addLayout(tiles)
+        outer_lay.addLayout(tiles)
 
-        head = QHBoxLayout()
+        # 主体：左右双栏工作台（左栏任务清单 ~62%，右栏固定行动控台 ~38%）
+        columns = QHBoxLayout()
+        columns.setContentsMargins(0, 2, 0, 0)
+        columns.setSpacing(14)
+
+        # ==================== 左栏：任务清单区 ====================
+        left_col = QVBoxLayout()
+        left_col.setContentsMargins(0, 0, 0, 0)
+        left_col.setSpacing(10)
+
+        # 左栏顶部：紧凑本周周常完成状态条（支持手动勾选/重置，周一刷新时刻自动跨周归零）
+        self.weekly_progress_bar = OrnateCard(notch=False, alpha=158, variant="silver")
+        wbl = QHBoxLayout(self.weekly_progress_bar)
+        wbl.setContentsMargins(14, 6, 14, 6)
+        wbl.setSpacing(10)
+        self.lbl_weekly_prog_title = _label("本周周常", "sans", 8.6, T.GOLD_HI, bold=True)
+        wbl.addWidget(self.lbl_weekly_prog_title)
+        self.weekly_task_checks: dict[str, DiamondCheck] = {}
+        for wk_key, wk_lbl in WEEKLY_TASK_SPECS:
+            cb = DiamondCheck(wk_lbl)
+            cb.setMinimumHeight(26)
+            cb.setToolTip(f"勾选或取消「{wk_lbl}」本周完成标记（用于任务编排「本周未满执行」条件跳过）")
+            cb.toggled.connect(lambda checked, k=wk_key: self._on_weekly_task_toggled(k, checked))
+            self.weekly_task_checks[wk_key] = cb
+            wbl.addWidget(cb)
+        wbl.addStretch(1)
+        self.btn_reset_weekly = GoldButton("重置本周", compact=True)
+        self.btn_reset_weekly.setFixedHeight(26)
+        self.btn_reset_weekly.setMinimumWidth(76)
+        self.btn_reset_weekly.setToolTip("手动清空本周全部周常完成标记")
+        self.btn_reset_weekly.clicked.connect(self.reset_weekly_progress_ui)
+        wbl.addWidget(self.btn_reset_weekly)
+        left_col.addWidget(self.weekly_progress_bar)
+
+        # 顶部紧凑行程概览与快捷工具行（预留周常进度展示区）
+        head_bar = OrnateCard(notch=False, alpha=160, variant="silver")
+        head = QHBoxLayout(head_bar)
+        head.setContentsMargins(14, 7, 14, 7)
         head.setSpacing(8)
-        head.addWidget(_label("行程清单", "serif", 12, T.GOLD_HI, bold=True))
-        self.lbl_count = _label("", "sans", 8.8, T.MIST)
+        head.addWidget(_label("行程清单", "serif", 11.5, T.GOLD_HI, bold=True))
+        self.lbl_count = _label("", "sans", 8.6, T.MIST)
         head.addWidget(self.lbl_count)
         head.addStretch(1)
-        head.addWidget(_label("历练目标", "sans", 8.8, T.MIST))
+        self.btn_open_stamina_drawer = GoldButton("历练排班 ⚙", compact=True)
+        self.btn_open_stamina_drawer.setFixedHeight(28)
+        self.btn_open_stamina_drawer.setMinimumWidth(94)
+        self.btn_open_stamina_drawer.setToolTip("打开右侧抽屉配置历练目标、多本排班、预设与周历自动切换")
+        self.btn_open_stamina_drawer.clicked.connect(self.open_stamina_drawer)
+        head.addWidget(self.btn_open_stamina_drawer)
+        self.btn_open_gift_drawer = GoldButton("送礼偏好 ⚙", compact=True)
+        self.btn_open_gift_drawer.setFixedHeight(28)
+        self.btn_open_gift_drawer.setMinimumWidth(94)
+        self.btn_open_gift_drawer.setToolTip("打开右侧抽屉配置每日送礼角色名单与古董币补货策略")
+        self.btn_open_gift_drawer.clicked.connect(self.open_gift_drawer)
+        head.addWidget(self.btn_open_gift_drawer)
+        links = QLabel(
+            f'<a href="all" style="color:{T.GOLD};text-decoration:none">◆ 全选</a>&nbsp;&nbsp;'
+            f'<a href="none" style="color:{T.SILVER};text-decoration:none">◇ 清空</a>'
+        )
+        links.setFont(font("sans", 8.6))
+        links.linkActivated.connect(lambda key: self._select_all(key == "all"))
+        self._links = links
+        head.addWidget(links)
+        left_col.addWidget(head_bar)
+
+        # 左栏中部：5 张精炼行程卡（无框滚动防极端小屏裁切）
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        left_scroll.viewport().setStyleSheet("background: transparent;")
+        cards_wrap = QWidget()
+        cards_wrap.setStyleSheet("background: transparent;")
+        cards_lay = QVBoxLayout(cards_wrap)
+        cards_lay.setContentsMargins(0, 0, 4, 2)
+        cards_lay.setSpacing(9)
+
+        self.step_cards: dict[str, StepCard] = {}
+        for i, step in enumerate(DAILY_STEPS):
+            card = StepCard(i + 1, step.name, STEP_COPY.get(step.id, step.id))
+            card.setChecked(step.id in self._initial_selected)
+            card.toggled.connect(self._on_prefs_changed)
+            if step.id == "stamina":
+                card.set_has_config(True, label="配置", tooltip="打开历练目标、多本排班与周历预设抽屉")
+                card.config_clicked.connect(self.open_stamina_drawer)
+            elif step.id == "gift":
+                card.set_has_config(True, label="配置", tooltip="打开每日送礼名单与内幕交换补货抽屉")
+                card.config_clicked.connect(self.open_gift_drawer)
+            self.step_cards[step.id] = card
+            cards_lay.addWidget(card)
+        cards_lay.addStretch(1)
+        left_scroll.setWidget(cards_wrap)
+        left_col.addWidget(left_scroll, 1)
+
+        # 断点续跑与导出诊断包条（仅当天有中断失败或部分完成记录时显示）
+        self.resume_bar = OrnateCard(notch=False, alpha=175, variant="silver")
+        rl = QHBoxLayout(self.resume_bar)
+        rl.setContentsMargins(14, 8, 14, 8)
+        rl.setSpacing(8)
+        self.lbl_resume = _label("", "sans", 8.8, T.GOLD_HI)
+        self.lbl_resume.setWordWrap(True)
+        rl.addWidget(self.lbl_resume, 1)
+        self.btn_resume_export_diag = GoldButton("导出诊断包", compact=True)
+        self.btn_resume_export_diag.setMinimumWidth(92)
+        self.btn_resume_export_diag.setToolTip("一键打包脱敏体检报告、最新日志与失败快照（.zip），自动剔除推送密钥与个人路径")
+        self.btn_resume_export_diag.clicked.connect(lambda: self.export_diagnostic_bundle_ui())
+        self.btn_resume_reset = GoldButton("重置进度", compact=True)
+        self.btn_resume_reset.setMinimumWidth(84)
+        self.btn_resume_reset.clicked.connect(self.reset_today_progress)
+        self.btn_resume = GoldButton("从断点继续", primary=True, compact=True)
+        self.btn_resume.setMinimumWidth(116)
+        self.btn_resume.clicked.connect(lambda: self.start_run(resume=True))
+        rl.addWidget(self.btn_resume_export_diag)
+        rl.addWidget(self.btn_resume_reset)
+        rl.addWidget(self.btn_resume)
+        self.resume_bar.setVisible(False)
+        left_col.addWidget(self.resume_bar)
+
+        # ==================== 右栏：固定行动控台 ====================
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(10)
+
+        # 1) 行动出发与收尾控台卡
+        action_card = OrnateCard(notch=True, alpha=180, variant="gold")
+        al = QVBoxLayout(action_card)
+        al.setContentsMargins(16, 14, 16, 14)
+        al.setSpacing(10)
+        al.addWidget(_label("行动控台 · COMMAND", "sans", 9.0, T.GOLD_HI, bold=True))
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_start = GoldButton("开始日常", primary=True)
+        self.btn_start.setMinimumWidth(138)
+        self.btn_start.clicked.connect(self.start_run)
+        self.btn_stop = GoldButton("停 止")
+        self.btn_stop.setMinimumWidth(88)
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self.request_stop)
+        btn_row.addWidget(self.btn_start, 3)
+        btn_row.addWidget(self.btn_stop, 2)
+        al.addLayout(btn_row)
+
+        self.cb_close_after = DiamondCheck("完成后自动关闭游戏")
+        self.cb_close_after.setToolTip("勾选后日常完成将自动关闭游戏；可在下方下拉选择熄屏、休眠或退出软件等省心收尾动作")
+        self.cb_close_after.setChecked(self._initial_close_after)
+        self.cb_close_after.toggled.connect(self._on_close_after_toggled)
+        al.addWidget(self.cb_close_after)
+
+        post_row = QHBoxLayout()
+        post_row.setSpacing(8)
+        post_row.addWidget(_label("收尾动作", "sans", 8.6, T.MIST))
+        self.combo_post_action = QComboBox()
+        self.combo_post_action.setToolTip("日常全部完成后执行的省心收尾动作（退出/熄屏/休眠均带可取消倒计时防误触，异常或 F8 急停绝不触发）")
+        for act_key, act_label in POST_RUN_ACTIONS:
+            self.combo_post_action.addItem(act_label, act_key)
+        pidx = self.combo_post_action.findData(self._initial_post_action)
+        if pidx >= 0:
+            self.combo_post_action.setCurrentIndex(pidx)
+        self.combo_post_action.currentIndexChanged.connect(self._on_post_action_changed)
+        post_row.addWidget(self.combo_post_action, 1)
+        al.addLayout(post_row)
+        right_col.addWidget(action_card)
+
+        # 2) 精力估算与回满倒计时速览卡
+        stamina_card = OrnateCard(notch=False, alpha=165, variant="silver")
+        stl = QVBoxLayout(stamina_card)
+        stl.setContentsMargins(16, 11, 16, 11)
+        stl.setSpacing(4)
+        st_hdr = QHBoxLayout()
+        st_hdr.addWidget(_label("精力预估 · RECOVERY", "sans", 8.6, T.SILVER, bold=True))
+        st_hdr.addStretch(1)
+        st_link = QLabel(f'<a href="dossier" style="color:{T.GOLD};text-decoration:none">卷宗详情 ›</a>')
+        st_link.setFont(font("sans", 8.3))
+        st_link.linkActivated.connect(lambda _k: self._switch_page(_PAGE_DOSSIER))
+        st_hdr.addWidget(st_link)
+        stl.addLayout(st_hdr)
+        self.lbl_side_stamina_now = _label("待记录 · 清体力后推算", "sans", 10.2, T.IVORY, bold=True)
+        self.lbl_side_stamina_full = _label("完成一次清体力后自动推算回满时刻", "sans", 8.4, T.MIST)
+        self.lbl_side_stamina_full.setWordWrap(True)
+        stl.addWidget(self.lbl_side_stamina_now)
+        stl.addWidget(self.lbl_side_stamina_full)
+        right_col.addWidget(stamina_card)
+
+        # 3) 简洁版实时动态日志卡
+        brief = OrnateCard(notch=False, alpha=155, variant="silver")
+        brief.setMinimumHeight(180)
+        vl = QVBoxLayout(brief)
+        vl.setContentsMargins(14, 10, 14, 10)
+        vl.setSpacing(6)
+        log_hdr = QHBoxLayout()
+        log_hdr.setSpacing(8)
+        log_hdr.addWidget(_label("最新动态 · LATEST", "sans", 8.8, T.SILVER, bold=True))
+        log_hdr.addStretch(1)
+        log_links = QLabel(
+            f'<a href="clear" style="color:{T.MIST};text-decoration:none">清空</a>&nbsp;&nbsp;&nbsp;'
+            f'<a href="dossier" style="color:{T.GOLD};text-decoration:none">展开全量日志 ›</a>'
+        )
+        log_links.setFont(font("sans", 8.4))
+        log_links.linkActivated.connect(
+            lambda key: (self.log_brief.clear() if key == "clear" else self._switch_page(_PAGE_DOSSIER))
+        )
+        log_hdr.addWidget(log_links)
+        vl.addLayout(log_hdr)
+        self.log_brief = QPlainTextEdit()
+        self.log_brief.setReadOnly(True)
+        self.log_brief.setMaximumBlockCount(300)
+        self.log_brief.setPlaceholderText("点击「开始日常」后将自动启动游戏并清理所选行程，此处实时滚动日志……")
+        vl.addWidget(self.log_brief, 1)
+        right_col.addWidget(brief, 1)
+
+        columns.addLayout(left_col, 62)
+        columns.addLayout(right_col, 38)
+        outer_lay.addLayout(columns, 1)
+
+        # ==================== 注册右侧滑出配置抽屉内容页 ====================
+        # 抽屉页 1：历练目标、多本排班、命名预设与周历自动切换
+        stamina_drawer_page = QWidget()
+        stamina_drawer_page.setStyleSheet("background: transparent;")
+        sd_lay = QVBoxLayout(stamina_drawer_page)
+        sd_lay.setContentsMargins(0, 0, 0, 0)
+        sd_lay.setSpacing(10)
+
+        target_card = OrnateCard(notch=False, alpha=165, variant="silver")
+        tc_lay = QVBoxLayout(target_card)
+        tc_lay.setContentsMargins(14, 12, 14, 12)
+        tc_lay.setSpacing(8)
+        tc_lay.addWidget(_label("单目标连刷设置", "serif", 10.8, T.GOLD_HI, bold=True))
+
         init_spec = resolve_stamina_target(self._initial_stamina_target)
+        row_cat = QHBoxLayout()
+        row_cat.setSpacing(8)
+        row_cat.addWidget(_label("副本分类", "sans", 8.8, T.MIST))
         self.combo_stamina_cat = QComboBox()
-        self.combo_stamina_cat.setMinimumWidth(96)
+        self.combo_stamina_cat.setMinimumWidth(110)
         self.combo_stamina_cat.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_stamina_cat.setMinimumContentsLength(4)
         for cat in list_stamina_categories():
@@ -682,124 +1146,116 @@ class LauncherWindow(QMainWindow):
         if cat_idx >= 0:
             self.combo_stamina_cat.setCurrentIndex(cat_idx)
         self.combo_stamina_cat.currentIndexChanged.connect(self._on_stamina_category_changed)
-        head.addWidget(self.combo_stamina_cat)
+        row_cat.addWidget(self.combo_stamina_cat, 1)
+        tc_lay.addLayout(row_cat)
 
+        row_tgt = QHBoxLayout()
+        row_tgt.setSpacing(8)
+        row_tgt.addWidget(_label("目标副本", "sans", 8.8, T.MIST))
         self.combo_stamina = QComboBox()
         self.combo_stamina.setMinimumWidth(168)
         self.combo_stamina.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_stamina.setMinimumContentsLength(10)
         self._populate_stamina_combo(self.combo_stamina, init_spec.category, selected=init_spec.name)
         self.combo_stamina.currentIndexChanged.connect(self._on_stamina_target_changed)
-        head.addWidget(self.combo_stamina)
-        self.cb_stamina_schedule = DiamondCheck("排班")
+        row_tgt.addWidget(self.combo_stamina, 1)
+        tc_lay.addLayout(row_tgt)
+
+        self.cb_stamina_schedule = DiamondCheck("启用多副本配额排班（关闭时沿用上方单目标连刷）")
         self.cb_stamina_schedule.setToolTip("启用后按多副本配额轮换刷取；关闭时沿用单一目标连刷")
         self.cb_stamina_schedule.setChecked(self._initial_schedule_enabled)
         self.cb_stamina_schedule.toggled.connect(self._on_stamina_schedule_toggled)
-        head.addWidget(self.cb_stamina_schedule)
-        head.addSpacing(4)
-        links = QLabel(
-            f'<a href="all" style="color:{T.GOLD};text-decoration:none">◆ 全选</a>&nbsp;&nbsp;&nbsp;'
-            f'<a href="none" style="color:{T.SILVER};text-decoration:none">◇ 清空</a>'
-        )
-        links.setFont(font("sans", 8.8))
-        links.linkActivated.connect(lambda key: self._select_all(key == "all"))
-        self._links = links
-        head.addWidget(links)
-        lay.addLayout(head)
+        tc_lay.addWidget(self.cb_stamina_schedule)
+        sd_lay.addWidget(target_card)
 
-        # 可选多副本自由排班面板（支持全 5 大分类 25 个副本自由组合与轮数微调）
+        # 多副本自由排班面板（属性名与所有子控件 100% 保持原样兼容）
         self.stamina_queue_bar = OrnateCard(notch=False, alpha=165, variant="silver")
         q_outer = QVBoxLayout(self.stamina_queue_bar)
-        q_outer.setContentsMargins(16, 10, 16, 10)
+        q_outer.setContentsMargins(14, 12, 14, 12)
         q_outer.setSpacing(8)
+        q_outer.addWidget(_label("多本排班配额与命名预设", "serif", 10.8, T.GOLD_HI, bold=True))
 
-        ql_top = QHBoxLayout()
-        ql_top.setSpacing(8)
-        ql_top.addWidget(_label("排班配额", "sans", 9.2, T.GOLD_HI, bold=True))
+        ql_top1 = QHBoxLayout()
+        ql_top1.setSpacing(6)
         self.combo_queue_cat = QComboBox()
-        self.combo_queue_cat.setMinimumWidth(96)
+        self.combo_queue_cat.setMinimumWidth(92)
         for cat in list_stamina_categories():
             self.combo_queue_cat.addItem(cat, cat)
-        # 排班添加器默认定位到高优先级「行装整顿」，方便玩家一键加入新副本
         qcat_idx = self.combo_queue_cat.findData("行装整顿")
         if qcat_idx >= 0:
             self.combo_queue_cat.setCurrentIndex(qcat_idx)
         self.combo_queue_cat.currentIndexChanged.connect(self._on_queue_category_changed)
-        ql_top.addWidget(self.combo_queue_cat)
+        ql_top1.addWidget(self.combo_queue_cat)
 
         self.combo_queue_target = QComboBox()
-        self.combo_queue_target.setMinimumWidth(180)
+        self.combo_queue_target.setMinimumWidth(148)
         self._populate_stamina_combo(
             self.combo_queue_target,
             str(self.combo_queue_cat.currentData() or list_stamina_categories()[0]),
         )
-        ql_top.addWidget(self.combo_queue_target)
+        ql_top1.addWidget(self.combo_queue_target, 1)
+        q_outer.addLayout(ql_top1)
 
+        ql_top2 = QHBoxLayout()
+        ql_top2.setSpacing(6)
         self.spin_queue_rounds = QSpinBox()
-        self.spin_queue_rounds.setFixedWidth(82)
+        self.spin_queue_rounds.setFixedWidth(80)
         self.spin_queue_rounds.setRange(1, MAX_ROUNDS_SAFE)
         self.spin_queue_rounds.setSuffix(" 轮")
         self.spin_queue_rounds.setValue(1)
-        ql_top.addWidget(self.spin_queue_rounds)
+        ql_top2.addWidget(self.spin_queue_rounds)
 
         self.btn_queue_add = GoldButton("+ 加入", compact=True)
-        self.btn_queue_add.setMinimumWidth(78)
+        self.btn_queue_add.setMinimumWidth(72)
         self.btn_queue_add.clicked.connect(self._on_queue_add_clicked)
-        ql_top.addWidget(self.btn_queue_add)
-        ql_top.addStretch(1)
+        ql_top2.addWidget(self.btn_queue_add)
+        ql_top2.addStretch(1)
 
         self.btn_queue_clear = GoldButton("清空", compact=True)
-        self.btn_queue_clear.setMinimumWidth(68)
+        self.btn_queue_clear.setMinimumWidth(62)
         self.btn_queue_clear.clicked.connect(self.clear_stamina_queue)
-        ql_top.addWidget(self.btn_queue_clear)
+        ql_top2.addWidget(self.btn_queue_clear)
 
         self.btn_queue_preset = GoldButton("默认 1-2-1", compact=True)
-        self.btn_queue_preset.setMinimumWidth(98)
+        self.btn_queue_preset.setMinimumWidth(92)
         self.btn_queue_preset.clicked.connect(self._apply_default_queue)
-        ql_top.addWidget(self.btn_queue_preset)
-        q_outer.addLayout(ql_top)
+        ql_top2.addWidget(self.btn_queue_preset)
+        q_outer.addLayout(ql_top2)
 
-        # 多套命名排班预设工具栏（一键切换 / 存为新预设 / 删除预设）
         ql_preset = QHBoxLayout()
-        ql_preset.setSpacing(8)
-        ql_preset.addWidget(_label("排班预设", "sans", 8.8, T.MIST))
+        ql_preset.setSpacing(6)
+        ql_preset.addWidget(_label("预设", "sans", 8.6, T.MIST))
         self.combo_queue_preset = QComboBox()
-        self.combo_queue_preset.setMinimumWidth(180)
+        self.combo_queue_preset.setMinimumWidth(140)
         self.combo_queue_preset.setToolTip("选择已保存的命名排班方案立即套用；可存多套如「周一清周本」「平日刷圣遗物」")
         self.combo_queue_preset.activated.connect(self._on_preset_combo_activated)
-        ql_preset.addWidget(self.combo_queue_preset)
+        ql_preset.addWidget(self.combo_queue_preset, 1)
         self.btn_queue_save_preset = GoldButton("存为预设", compact=True)
-        self.btn_queue_save_preset.setMinimumWidth(84)
+        self.btn_queue_save_preset.setMinimumWidth(78)
         self.btn_queue_save_preset.setToolTip("将当前排班队列保存为命名预设（同名将更新）")
         self.btn_queue_save_preset.clicked.connect(self._prompt_save_stamina_preset)
         ql_preset.addWidget(self.btn_queue_save_preset)
-        self.btn_queue_del_preset = GoldButton("删除预设", compact=True)
-        self.btn_queue_del_preset.setMinimumWidth(84)
+        self.btn_queue_del_preset = GoldButton("删除", compact=True)
+        self.btn_queue_del_preset.setMinimumWidth(58)
         self.btn_queue_del_preset.clicked.connect(self._delete_selected_stamina_preset)
         ql_preset.addWidget(self.btn_queue_del_preset)
-        ql_preset.addStretch(1)
-        self.btn_reload_targets = GoldButton("重载外部副本表", compact=True)
-        self.btn_reload_targets.setMinimumWidth(120)
-        self.btn_reload_targets.setToolTip("热加载 data/stamina_targets.json 外部副本覆盖表，无需重启软件")
-        self.btn_reload_targets.clicked.connect(self.reload_stamina_targets)
-        ql_preset.addWidget(self.btn_reload_targets)
         q_outer.addLayout(ql_preset)
         self._refresh_stamina_preset_combo()
 
-        # 周历自动排班工具栏（按周一~周日自动切换排班预设 + 跨日刷新时刻 + 状态提示条）
-        ql_weekly = QHBoxLayout()
-        ql_weekly.setSpacing(8)
-        self.cb_weekly_schedule = DiamondCheck("按星期自动切换预设")
+        # 周历自动排班工具栏
+        self.cb_weekly_schedule = DiamondCheck("按星期自动切换预设（周一～周日）")
         self.cb_weekly_schedule.setToolTip(
             "开启后按周一～周日自动匹配对应的排班预设；当前会话若手动修改排班将视为临时覆盖，不被强行刷回"
         )
         self.cb_weekly_schedule.setChecked(self._initial_weekly_enabled)
         self.cb_weekly_schedule.toggled.connect(self._on_weekly_schedule_toggled)
-        ql_weekly.addWidget(self.cb_weekly_schedule)
+        q_outer.addWidget(self.cb_weekly_schedule)
 
-        ql_weekly.addWidget(_label("每日刷新", "sans", 8.6, T.MIST))
+        ql_weekly = QHBoxLayout()
+        ql_weekly.setSpacing(6)
+        ql_weekly.addWidget(_label("每日刷新", "sans", 8.5, T.MIST))
         self.combo_daily_reset_hour = QComboBox()
-        self.combo_daily_reset_hour.setMinimumWidth(112)
+        self.combo_daily_reset_hour.setMinimumWidth(104)
         self.combo_daily_reset_hour.setToolTip("决定凌晨几点算作新的一天（同时用于按星期切预设和今日断点续跑），游戏一般为 04:00")
         for rh in DAILY_RESET_HOUR_OPTIONS:
             lbl_rh = f"{rh:02d}:00（推荐）" if rh == DEFAULT_DAILY_RESET_HOUR else f"{rh:02d}:00"
@@ -810,15 +1266,19 @@ class LauncherWindow(QMainWindow):
         self.combo_daily_reset_hour.currentIndexChanged.connect(self._on_daily_reset_hour_changed)
         ql_weekly.addWidget(self.combo_daily_reset_hour)
 
-        self.btn_weekly_map_cfg = GoldButton("设置每周对应预设", compact=True)
-        self.btn_weekly_map_cfg.setMinimumWidth(128)
+        self.btn_weekly_map_cfg = GoldButton("周历映射", compact=True)
+        self.btn_weekly_map_cfg.setMinimumWidth(84)
         self.btn_weekly_map_cfg.setToolTip("为周一到周日分别指定默认套用的排班预设")
         self.btn_weekly_map_cfg.clicked.connect(self.open_weekly_schedule_dialog)
         ql_weekly.addWidget(self.btn_weekly_map_cfg)
-        ql_weekly.addStretch(1)
+        self.btn_reload_targets = GoldButton("重载副本表", compact=True)
+        self.btn_reload_targets.setMinimumWidth(88)
+        self.btn_reload_targets.setToolTip("热加载 data/stamina_targets.json 外部副本覆盖表，无需重启软件")
+        self.btn_reload_targets.clicked.connect(self.reload_stamina_targets)
+        ql_weekly.addWidget(self.btn_reload_targets)
         q_outer.addLayout(ql_weekly)
 
-        self.lbl_weekly_status = _label("", "sans", 8.6, T.GOLD_HI)
+        self.lbl_weekly_status = _label("", "sans", 8.5, T.GOLD_HI)
         self.lbl_weekly_status.setTextFormat(Qt.TextFormat.RichText)
         self.lbl_weekly_status.setWordWrap(True)
         self.lbl_weekly_status.linkActivated.connect(self._on_weekly_status_link)
@@ -829,7 +1289,7 @@ class LauncherWindow(QMainWindow):
         self._queue_items_host.setStyleSheet("background: transparent;")
         self._queue_items_grid = QGridLayout(self._queue_items_host)
         self._queue_items_grid.setContentsMargins(0, 0, 0, 0)
-        self._queue_items_grid.setHorizontalSpacing(14)
+        self._queue_items_grid.setHorizontalSpacing(10)
         self._queue_items_grid.setVerticalSpacing(6)
         self._queue_items_scroll = QScrollArea()
         self._queue_items_scroll.setWidgetResizable(True)
@@ -838,7 +1298,8 @@ class LauncherWindow(QMainWindow):
         self._queue_items_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self._queue_items_scroll.viewport().setStyleSheet("background: transparent;")
         self._queue_items_scroll.setWidget(self._queue_items_host)
-        self._queue_items_scroll.setMaximumHeight(112)
+        self._queue_items_scroll.setMinimumHeight(90)
+        self._queue_items_scroll.setMaximumHeight(220)
         q_outer.addWidget(self._queue_items_scroll)
 
         self.queue_spins: dict[str, QSpinBox] = {}
@@ -846,36 +1307,31 @@ class LauncherWindow(QMainWindow):
         self._queue_order: list[str] = []
         self._rebuild_queue_items(list(self._initial_stamina_queue))
 
-        self.lbl_queue_preview = _label("", "mono", 8.8, T.SILVER)
+        self.lbl_queue_preview = _label("", "mono", 8.6, T.SILVER)
         self.lbl_queue_preview.setWordWrap(True)
         q_outer.addWidget(self.lbl_queue_preview)
 
         self.stamina_queue_bar.setVisible(self._initial_schedule_enabled)
         self.combo_stamina_cat.setEnabled(not self._initial_schedule_enabled)
         self.combo_stamina.setEnabled(not self._initial_schedule_enabled)
-        lay.addWidget(self.stamina_queue_bar)
+        sd_lay.addWidget(self.stamina_queue_bar)
+        self.config_drawer.register_content("stamina", stamina_drawer_page)
 
-        grid = QGridLayout()
-        grid.setSpacing(11)
-        self.step_cards: dict[str, StepCard] = {}
-        total = len(DAILY_STEPS)
-        for i, step in enumerate(DAILY_STEPS):
-            card = StepCard(i + 1, step.name, STEP_COPY.get(step.id, step.id))
-            card.setChecked(step.id in self._initial_selected)
-            card.toggled.connect(self._on_prefs_changed)
-            self.step_cards[step.id] = card
-            span = 2 if (total % 2 == 1 and i == total - 1) else 1
-            grid.addWidget(card, i // 2, i % 2, 1, span)
-        lay.addLayout(grid)
+        # 抽屉页 2：每日送礼偏好与内幕交换自动补货
+        gift_drawer_page = QWidget()
+        gift_drawer_page.setStyleSheet("background: transparent;")
+        gd_lay = QVBoxLayout(gift_drawer_page)
+        gd_lay.setContentsMargins(0, 0, 0, 0)
+        gd_lay.setSpacing(10)
 
-        # 自动送礼轻量配置条（仅勾选「每日送礼」时展开；仅消耗背包礼物，不花古董币）
         self.gift_bar = OrnateCard(notch=False, alpha=165, variant="silver")
         gl_outer = QVBoxLayout(self.gift_bar)
-        gl_outer.setContentsMargins(16, 10, 16, 10)
-        gl_outer.setSpacing(6)
+        gl_outer.setContentsMargins(14, 12, 14, 12)
+        gl_outer.setSpacing(8)
+        gl_outer.addWidget(_label("每日送礼偏好", "serif", 10.8, T.GOLD_HI, bold=True))
+
         gl_top = QHBoxLayout()
-        gl_top.setSpacing(10)
-        gl_top.addWidget(_label("每日送礼偏好", "sans", 9.0, T.GOLD_HI, bold=True))
+        gl_top.setSpacing(8)
         gl_top.addWidget(_label("人数", "sans", 8.6, T.SILVER))
         self.spin_gift_people = QSpinBox()
         self.spin_gift_people.setRange(1, MAX_GIFT_PEOPLE)
@@ -892,34 +1348,31 @@ class LauncherWindow(QMainWindow):
         self.spin_gift_each.setFixedWidth(78)
         self.spin_gift_each.valueChanged.connect(self._on_prefs_changed)
         gl_top.addWidget(self.spin_gift_each)
-        self.cb_gift_allow_normal = DiamondCheck("喜欢/专属不足时用普通礼物凑满")
-        self.cb_gift_allow_normal.setChecked(self._initial_gift.allow_normal_gift)
-        self.cb_gift_allow_normal.toggled.connect(self._on_prefs_changed)
-        gl_top.addWidget(self.cb_gift_allow_normal)
         gl_top.addStretch(1)
         gl_outer.addLayout(gl_top)
 
-        gl_bot = QHBoxLayout()
-        gl_bot.setSpacing(8)
-        gl_bot.addWidget(_label("指定角色", "sans", 8.5, T.MIST))
+        self.cb_gift_allow_normal = DiamondCheck("喜欢/专属不足时用普通礼物凑满")
+        self.cb_gift_allow_normal.setChecked(self._initial_gift.allow_normal_gift)
+        self.cb_gift_allow_normal.toggled.connect(self._on_prefs_changed)
+        gl_outer.addWidget(self.cb_gift_allow_normal)
+
+        gl_outer.addWidget(_label("指定角色（留空按同谋顺序）", "sans", 8.5, T.MIST))
         self.edit_gift_targets = QLineEdit("、".join(self._initial_gift.target_names))
-        self.edit_gift_targets.setPlaceholderText("留空按同谋顺序（如：阿芙、厄什栗）")
+        self.edit_gift_targets.setPlaceholderText("例如：阿芙、厄什栗")
         self.edit_gift_targets.editingFinished.connect(self._on_prefs_changed)
-        gl_bot.addWidget(self.edit_gift_targets, 1)
-        gl_bot.addWidget(_label("跳过角色", "sans", 8.5, T.MIST))
+        gl_outer.addWidget(self.edit_gift_targets)
+
+        gl_outer.addWidget(_label("跳过角色（可选：永不送礼对象）", "sans", 8.5, T.MIST))
         self.edit_gift_skips = QLineEdit("、".join(self._initial_gift.skip_names))
-        self.edit_gift_skips.setPlaceholderText("可选：永不送礼对象")
+        self.edit_gift_skips.setPlaceholderText("留空不跳过任何角色")
         self.edit_gift_skips.editingFinished.connect(self._on_prefs_changed)
-        gl_bot.addWidget(self.edit_gift_skips, 1)
-        gl_outer.addLayout(gl_bot)
+        gl_outer.addWidget(self.edit_gift_skips)
 
         # 古董币自动购买补货（默认关闭，保护古董币余额）
-        gl_buy = QHBoxLayout()
-        gl_buy.setSpacing(8)
         self.cb_gift_auto_buy = DiamondCheck("缺喜欢礼物时去「内幕交换」自动买")
         self.cb_gift_auto_buy.setChecked(self._initial_gift.auto_buy)
         self.cb_gift_auto_buy.toggled.connect(self._on_gift_buy_toggled)
-        gl_buy.addWidget(self.cb_gift_auto_buy)
+        gl_outer.addWidget(self.cb_gift_auto_buy)
 
         self.combo_gift_buy_prio = QComboBox()
         for pkey, plbl in BUY_PRIORITIES:
@@ -928,9 +1381,11 @@ class LauncherWindow(QMainWindow):
         if pidx >= 0:
             self.combo_gift_buy_prio.setCurrentIndex(pidx)
         self.combo_gift_buy_prio.currentIndexChanged.connect(self._on_prefs_changed)
-        gl_buy.addWidget(self.combo_gift_buy_prio, 1)
+        gl_outer.addWidget(self.combo_gift_buy_prio)
 
-        gl_buy.addWidget(_label("保底留", "sans", 8.4, T.MIST))
+        gl_buy_nums = QHBoxLayout()
+        gl_buy_nums.setSpacing(8)
+        gl_buy_nums.addWidget(_label("保底留", "sans", 8.4, T.MIST))
         self.spin_gift_reserve = QSpinBox()
         self.spin_gift_reserve.setRange(0, MAX_COIN_VALUE)
         self.spin_gift_reserve.setSingleStep(10000)
@@ -938,9 +1393,8 @@ class LauncherWindow(QMainWindow):
         self.spin_gift_reserve.setValue(self._initial_gift.coin_reserve)
         self.spin_gift_reserve.setFixedWidth(104)
         self.spin_gift_reserve.valueChanged.connect(self._on_prefs_changed)
-        gl_buy.addWidget(self.spin_gift_reserve)
-
-        gl_buy.addWidget(_label("单次限额", "sans", 8.4, T.MIST))
+        gl_buy_nums.addWidget(self.spin_gift_reserve)
+        gl_buy_nums.addWidget(_label("单次限额", "sans", 8.4, T.MIST))
         self.spin_gift_limit = QSpinBox()
         self.spin_gift_limit.setRange(0, MAX_COIN_VALUE)
         self.spin_gift_limit.setSingleStep(10000)
@@ -948,91 +1402,13 @@ class LauncherWindow(QMainWindow):
         self.spin_gift_limit.setValue(self._initial_gift.coin_limit)
         self.spin_gift_limit.setFixedWidth(104)
         self.spin_gift_limit.valueChanged.connect(self._on_prefs_changed)
-        gl_buy.addWidget(self.spin_gift_limit)
-        gl_outer.addLayout(gl_buy)
+        gl_buy_nums.addWidget(self.spin_gift_limit)
+        gl_buy_nums.addStretch(1)
+        gl_outer.addLayout(gl_buy_nums)
         self._sync_gift_buy_widgets()
         self.gift_bar.setVisible("gift" in self._initial_selected)
-        lay.addWidget(self.gift_bar)
-
-        # 断点续跑提示条（仅当天有中断失败或部分完成记录时显示）
-        self.resume_bar = OrnateCard(notch=False, alpha=175, variant="silver")
-        rl = QHBoxLayout(self.resume_bar)
-        rl.setContentsMargins(16, 8, 16, 8)
-        rl.setSpacing(10)
-        self.lbl_resume = _label("", "sans", 9.2, T.GOLD_HI)
-        rl.addWidget(self.lbl_resume, 1)
-        self.btn_resume_reset = GoldButton("重置进度", compact=True)
-        self.btn_resume_reset.setMinimumWidth(92)
-        self.btn_resume_reset.clicked.connect(self.reset_today_progress)
-        self.btn_resume = GoldButton("从断点继续", primary=True, compact=True)
-        self.btn_resume.setMinimumWidth(124)
-        self.btn_resume.clicked.connect(lambda: self.start_run(resume=True))
-        rl.addWidget(self.btn_resume_reset)
-        rl.addWidget(self.btn_resume)
-        self.resume_bar.setVisible(False)
-        lay.addWidget(self.resume_bar)
-
-        brief = OrnateCard(notch=False, alpha=155, variant="silver")
-        brief.setMinimumHeight(138)
-        vl = QVBoxLayout(brief)
-        vl.setContentsMargins(16, 10, 16, 10)
-        vl.setSpacing(6)
-        log_hdr = QHBoxLayout()
-        log_hdr.setSpacing(10)
-        log_hdr.addWidget(_label("最新动态 · LATEST", "sans", 9.0, T.SILVER, bold=True))
-        log_hdr.addStretch(1)
-        log_links = QLabel(
-            f'<a href="clear" style="color:{T.MIST};text-decoration:none">清空</a>&nbsp;&nbsp;&nbsp;'
-            f'<a href="dossier" style="color:{T.GOLD};text-decoration:none">完整卷宗 ›</a>'
-        )
-        log_links.setFont(font("sans", 8.5))
-        log_links.linkActivated.connect(
-            lambda key: (self.log_brief.clear() if key == "clear" else self._switch_page(_PAGE_DOSSIER))
-        )
-        log_hdr.addWidget(log_links)
-        vl.addLayout(log_hdr)
-        self.log_brief = QPlainTextEdit()
-        self.log_brief.setReadOnly(True)
-        self.log_brief.setMinimumHeight(92)
-        self.log_brief.setMaximumBlockCount(300)
-        self.log_brief.setPlaceholderText("点击「开始日常」后将自动启动游戏并清理所选行程，此处实时滚动日志……")
-        vl.addWidget(self.log_brief)
-        lay.addWidget(brief, 1)
-
-        scroll.setWidget(inner)
-        outer_lay.addWidget(scroll, 1)
-
-        # 底部常驻主行动栏（固定在滚动区外，无论排班多长「开始日常 / 停止」永远触手可及）
-        bar = OrnateCard(notch=False, alpha=175, variant="silver")
-        bl = QHBoxLayout(bar)
-        bl.setContentsMargins(18, 11, 18, 11)
-        bl.setSpacing(10)
-        self.cb_close_after = DiamondCheck("完成后自动关闭游戏")
-        self.cb_close_after.setToolTip("勾选后日常完成将自动关闭游戏；可在右侧下拉选择熄屏、休眠或退出软件等省心收尾动作")
-        self.cb_close_after.setChecked(self._initial_close_after)
-        self.cb_close_after.toggled.connect(self._on_close_after_toggled)
-        self.combo_post_action = QComboBox()
-        self.combo_post_action.setMinimumWidth(164)
-        self.combo_post_action.setToolTip("日常全部完成后执行的省心收尾动作（退出/熄屏/休眠均带可取消倒计时防误触，异常或 F8 急停绝不触发）")
-        for act_key, act_label in POST_RUN_ACTIONS:
-            self.combo_post_action.addItem(act_label, act_key)
-        pidx = self.combo_post_action.findData(self._initial_post_action)
-        if pidx >= 0:
-            self.combo_post_action.setCurrentIndex(pidx)
-        self.combo_post_action.currentIndexChanged.connect(self._on_post_action_changed)
-        self.btn_stop = GoldButton("停 止")
-        self.btn_stop.setMinimumWidth(104)
-        self.btn_stop.setEnabled(False)
-        self.btn_start = GoldButton("开始日常", primary=True)
-        self.btn_start.setMinimumWidth(156)
-        self.btn_start.clicked.connect(self.start_run)
-        self.btn_stop.clicked.connect(self.request_stop)
-        bl.addWidget(self.cb_close_after)
-        bl.addWidget(self.combo_post_action)
-        bl.addStretch(1)
-        bl.addWidget(self.btn_stop)
-        bl.addWidget(self.btn_start)
-        outer_lay.addWidget(bar)
+        gd_lay.addWidget(self.gift_bar)
+        self.config_drawer.register_content("gift", gift_drawer_page)
 
         self._loading_prefs = False
         if self._initial_schedule_enabled and self._initial_weekly_enabled:
@@ -1041,6 +1417,7 @@ class LauncherWindow(QMainWindow):
         self._sync_stamina_card_copy()
         self._update_count()
         self.refresh_resume_banner()
+        self.refresh_weekly_progress_bar()
         return page
 
     def _build_pipeline_page(self) -> QWidget:
@@ -1100,126 +1477,108 @@ class LauncherWindow(QMainWindow):
         self._update_pipeline_footer()
         return page
 
-    def _build_combat(self) -> QWidget:
-        outer = QWidget()
-        outer_lay = QVBoxLayout(outer)
-        outer_lay.setContentsMargins(0, 0, 0, 0)
+    def _make_settings_tab_scroll(self) -> tuple[QScrollArea, QVBoxLayout]:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        page = QWidget()
-        page.setStyleSheet("background: transparent;")
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 4, 6, 6)
+        scroll.viewport().setStyleSheet("background: transparent;")
+        inner = QWidget()
+        inner.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(0, 6, 6, 8)
         lay.setSpacing(12)
+        scroll.setWidget(inner)
+        return scroll, lay
+
+    def _build_combat(self) -> QWidget:
+        """构建设置中心 5 分组顶部分栏标签内容（基础与窗口 / 外观与动效 / 性能与低配 / 定时与联动 / 更新与诊断）。"""
+        outer = QWidget()
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        outer_lay.setSpacing(10)
+
+        self.settings_tab_bar = SegmentedTabBar(
+            ("基础与窗口", "外观与动效", "性能与低配", "定时与联动", "更新与诊断")
+        )
+        outer_lay.addWidget(self.settings_tab_bar)
+
+        # 横向视差/流光切页栈（注意：不命名为 settings_stack 以保持与历史测试兼容）
+        self.settings_tabs_stack = AnimatedStackedWidget(orientation="horizontal")
+        self.settings_tab_bar.currentChanged.connect(self.settings_tabs_stack.setCurrentIndex)
+        outer_lay.addWidget(self.settings_tabs_stack, 1)
+
         cfg = normalize_combat_config(self._initial_combat)
         self._loading_prefs = True
 
-        # 卡片零：官方启动器绑定（由首页收口至设置页，保留一键探查与手动选择）
+        # ==================== Tab 0：基础与窗口 ====================
+        tab_basic, lay_basic = self._make_settings_tab_scroll()
+
         launch_card = OrnateCard(notch=False, alpha=170, variant="silver")
         ll = QVBoxLayout(launch_card)
-        ll.setContentsMargins(22, 16, 22, 16)
-        ll.setSpacing(10)
-        ll.addWidget(_label("官方启动器绑定", "serif", 11.5, T.GOLD_HI, bold=True))
+        ll.setContentsMargins(20, 14, 20, 14)
+        ll.setSpacing(9)
+        ll.addWidget(_label("官方启动器与游戏窗口", "serif", 11.2, T.GOLD_HI, bold=True))
         row_l = QHBoxLayout()
-        row_l.setSpacing(10)
-        self.lbl_launcher_path = _label("当前路径：自动探测中…", "mono", 8.8, T.SILVER)
+        row_l.setSpacing(8)
+        self.lbl_launcher_path = _label("当前路径：自动探测中…", "mono", 8.6, T.SILVER)
         self.lbl_launcher_path.setWordWrap(True)
         self.btn_auto_launcher = GoldButton("自动探查", compact=True)
-        self.btn_auto_launcher.setMinimumWidth(102)
+        self.btn_auto_launcher.setMinimumWidth(94)
         self.btn_auto_launcher.setToolTip("自动扫描注册表/运行进程/常见目录并绑定官方启动器")
         self.btn_auto_launcher.clicked.connect(self.auto_detect_launcher)
         self.btn_manual_launcher = GoldButton("手动选择", compact=True)
-        self.btn_manual_launcher.setMinimumWidth(102)
+        self.btn_manual_launcher.setMinimumWidth(94)
         self.btn_manual_launcher.setToolTip("手动指定官方启动器 Launcher.exe 路径")
         self.btn_manual_launcher.clicked.connect(self.pick_launcher_path)
+        self.btn_settings_fix_16_9 = GoldButton("规范 16:9 窗口", compact=True)
+        self.btn_settings_fix_16_9.setMinimumWidth(116)
+        self.btn_settings_fix_16_9.setToolTip("将窗口化《白银之城》客户区一键调整为适配当前显示器的标准 16:9 比例并居中")
+        self.btn_settings_fix_16_9.clicked.connect(self.resize_game_window_to_16_9)
         row_l.addWidget(self.lbl_launcher_path, 1)
         row_l.addWidget(self.btn_auto_launcher)
         row_l.addWidget(self.btn_manual_launcher)
+        row_l.addWidget(self.btn_settings_fix_16_9)
         ll.addLayout(row_l)
-        lay.addWidget(launch_card)
 
-        # 卡片零点五：定时自动运行
-        sched_card = OrnateCard(notch=False, alpha=170, variant="silver")
-        schl = QVBoxLayout(sched_card)
-        schl.setContentsMargins(22, 16, 22, 16)
-        schl.setSpacing(8)
-        schl.addWidget(_label("定时自动运行", "serif", 11.5, T.GOLD_HI, bold=True))
-        row_sch = QHBoxLayout()
-        row_sch.setSpacing(10)
-        self.lbl_schedule_hint = _label("", "sans", 8.8, T.SILVER)
-        self.lbl_schedule_hint.setWordWrap(True)
-        self.btn_schedule_task = GoldButton("管理定时计划", compact=True)
-        self.btn_schedule_task.setMinimumWidth(136)
-        self.btn_schedule_task.setToolTip("管理每天或每周的自动运行时间，并可直接试跑验证")
-        self.btn_schedule_task.clicked.connect(self.open_schedule_task_dialog)
-        row_sch.addWidget(self.lbl_schedule_hint, 1)
-        row_sch.addWidget(self.btn_schedule_task)
-        schl.addLayout(row_sch)
-        self._refresh_schedule_summary()
-        lay.addWidget(sched_card)
-
-        # 卡片零点七五：手机通知提醒
-        notify_card = OrnateCard(notch=False, alpha=170, variant="silver")
-        nl = QVBoxLayout(notify_card)
-        nl.setContentsMargins(22, 16, 22, 16)
-        nl.setSpacing(8)
-        nl.addWidget(_label("手机通知提醒", "serif", 11.5, T.GOLD_HI, bold=True))
-        row_ntf = QHBoxLayout()
-        row_ntf.setSpacing(10)
-        self.lbl_notifier_summary = _label(self._notifier_config.summary_text(), "sans", 8.8, T.SILVER)
-        self.lbl_notifier_summary.setWordWrap(True)
-        self.btn_notifier_config = GoldButton("设置手机通知", compact=True)
-        self.btn_notifier_config.setMinimumWidth(122)
-        self.btn_notifier_config.setToolTip("绑定微信、iPhone Bark、飞书、钉钉或企业微信，在手机接收运行结果")
-        self.btn_notifier_config.clicked.connect(self.open_notifier_dialog)
-        self.btn_notifier_test = GoldButton("发送测试消息", compact=True)
-        self.btn_notifier_test.setMinimumWidth(116)
-        self.btn_notifier_test.setToolTip("立即给已启用的接收方式发一条测试通知，确认手机可以收到")
-        self.btn_notifier_test.clicked.connect(self.test_remote_notify)
-        row_ntf.addWidget(self.lbl_notifier_summary, 1)
-        row_ntf.addWidget(self.btn_notifier_config)
-        row_ntf.addWidget(self.btn_notifier_test)
-        nl.addLayout(row_ntf)
-        lay.addWidget(notify_card)
-
-        # 卡片零点九：手机远程查看（只读网页看板，默认关闭）
-        rv_card = OrnateCard(notch=False, alpha=170, variant="silver")
-        rvl = QVBoxLayout(rv_card)
-        rvl.setContentsMargins(22, 16, 22, 16)
-        rvl.setSpacing(8)
-        rvl.addWidget(_label("手机远程查看（只读网页看板）", "serif", 11.5, T.GOLD_HI, bold=True))
-        row_rv = QHBoxLayout()
-        row_rv.setSpacing(10)
-        self.lbl_remote_view_summary = _label(
-            "未开启 · 开启后可用手机浏览器随时查看实时进度与游戏画面（只读不可操控，左下角 UID 自动遮挡）",
-            "sans",
-            8.8,
-            T.SILVER,
+        row_cap = QHBoxLayout()
+        row_cap.setSpacing(10)
+        row_cap.addWidget(_label("画面捕获模式", "sans", 9.2, T.IVORY))
+        self.combo_capture_mode = QComboBox()
+        self.combo_capture_mode.setMinimumWidth(310)
+        self.combo_capture_mode.setToolTip(
+            "默认「自动」优先使用 WGC 后台捕获，若本机显卡/系统不兼容导致启动闪退会自动降级为 mss；\n"
+            "若仍遇点开始任务闪退，请直接切为「兼容模式（mss 前台捕获）」即可稳定运行。"
         )
-        self.lbl_remote_view_summary.setWordWrap(True)
-        self.btn_remote_view = GoldButton("手机远程查看", compact=True)
-        self.btn_remote_view.setMinimumWidth(136)
-        self.btn_remote_view.setToolTip("开启或管理本地只读手机查看网页与 6 位配对码")
-        self.btn_remote_view.clicked.connect(self.open_remote_view_dialog)
-        row_rv.addWidget(self.lbl_remote_view_summary, 1)
-        row_rv.addWidget(self.btn_remote_view)
-        rvl.addLayout(row_rv)
-        lay.addWidget(rv_card)
+        for cap_key, cap_lbl in CAPTURE_MODES:
+            self.combo_capture_mode.addItem(cap_lbl, cap_key)
+        cidx_cap = self.combo_capture_mode.findData(self._initial_capture_mode)
+        if cidx_cap >= 0:
+            self.combo_capture_mode.setCurrentIndex(cidx_cap)
+        self.combo_capture_mode.currentIndexChanged.connect(self._on_capture_mode_changed)
+        row_cap.addWidget(self.combo_capture_mode)
+        row_cap.addStretch(1)
+        ll.addLayout(row_cap)
+
+        self.cb_retry_failed_step = DiamondCheck("单步偶发超时或异常时，自动安全回到大世界并重试 1 次（推荐）")
+        self.cb_retry_failed_step.setToolTip("仅对偶发超时/吞点击等可恢复异常生效；遇到 F8 急停、登录/验证码或付费拦截绝不重试")
+        self.cb_retry_failed_step.setChecked(self._initial_retry_failed_step)
+        self.cb_retry_failed_step.toggled.connect(self._on_prefs_changed)
+        ll.addWidget(self.cb_retry_failed_step)
+        lay_basic.addWidget(launch_card)
 
         mode_card = OrnateCard(notch=False, alpha=170, variant="silver")
         ml = QVBoxLayout(mode_card)
-        ml.setContentsMargins(22, 16, 22, 16)
-        ml.setSpacing(11)
-        ml.addWidget(_label("切人与输出逻辑", "serif", 11.5, T.GOLD_HI, bold=True))
+        ml.setContentsMargins(20, 14, 20, 14)
+        ml.setSpacing(10)
+        ml.addWidget(_label("日常战斗策略与简化战斗防呆", "serif", 11.2, T.GOLD_HI, bold=True))
 
         row_mode = QHBoxLayout()
         row_mode.setSpacing(12)
-        row_mode.addWidget(_label("战斗逻辑模式", "sans", 9.5, T.IVORY))
+        row_mode.addWidget(_label("战斗逻辑模式", "sans", 9.3, T.IVORY))
         self.combo_combat_mode = QComboBox()
-        self.combo_combat_mode.setMinimumWidth(340)
+        self.combo_combat_mode.setMinimumWidth(320)
         for key, text in COMBAT_MODES:
             self.combo_combat_mode.addItem(text, key)
         idx = self.combo_combat_mode.findData(cfg.mode)
@@ -1230,10 +1589,10 @@ class LauncherWindow(QMainWindow):
         ml.addLayout(row_mode)
 
         row_main = QHBoxLayout()
-        row_main.setSpacing(12)
-        row_main.addWidget(_label("主C输出位　", "sans", 9.5, T.IVORY))
+        row_main.setSpacing(10)
+        row_main.addWidget(_label("主C输出位", "sans", 9.3, T.IVORY))
         self.combo_main_slot = QComboBox()
-        self.combo_main_slot.setMinimumWidth(200)
+        self.combo_main_slot.setMinimumWidth(188)
         for slot in (1, 2, 3, 4):
             self.combo_main_slot.addItem(f"{slot} 号位（最终站场主输出）", slot)
         midx = self.combo_main_slot.findData(cfg.main_slot)
@@ -1241,10 +1600,10 @@ class LauncherWindow(QMainWindow):
             self.combo_main_slot.setCurrentIndex(midx)
         self.combo_main_slot.currentIndexChanged.connect(self._on_main_slot_changed)
         row_main.addWidget(self.combo_main_slot)
-        row_main.addSpacing(12)
-        row_main.addWidget(_label("领奖消耗倍率", "sans", 9.5, T.IVORY))
+        row_main.addSpacing(10)
+        row_main.addWidget(_label("领奖消耗倍率", "sans", 9.3, T.IVORY))
         self.combo_claim_mode = QComboBox()
-        self.combo_claim_mode.setMinimumWidth(196)
+        self.combo_claim_mode.setMinimumWidth(186)
         for key, text in CLAIM_MODES:
             self.combo_claim_mode.addItem(text, key)
         cidx = self.combo_claim_mode.findData(cfg.claim_mode)
@@ -1256,10 +1615,10 @@ class LauncherWindow(QMainWindow):
         ml.addLayout(row_main)
 
         row_stage = QHBoxLayout()
-        row_stage.setSpacing(12)
-        row_stage.addWidget(_label("历练难度阶级", "sans", 9.5, T.IVORY))
+        row_stage.setSpacing(10)
+        row_stage.addWidget(_label("历练难度阶级", "sans", 9.3, T.IVORY))
         self.combo_stage_tier = QComboBox()
-        self.combo_stage_tier.setMinimumWidth(200)
+        self.combo_stage_tier.setMinimumWidth(188)
         for tier_val, tier_text in STAGE_TIERS:
             self.combo_stage_tier.addItem(tier_text, tier_val)
         tidx = self.combo_stage_tier.findData(cfg.stage_tier)
@@ -1268,42 +1627,34 @@ class LauncherWindow(QMainWindow):
         self.combo_stage_tier.currentIndexChanged.connect(self._on_prefs_changed)
         row_stage.addWidget(self.combo_stage_tier)
         row_stage.addWidget(
-            _label("通用按「一阶~六阶」匹配，未解锁目标阶时自动回退至最高已解锁阶", "sans", 8.6, T.MIST),
+            _label("按「一阶~六阶」匹配，未解锁目标阶时自动回退至最高已解锁阶", "sans", 8.5, T.MIST),
             1,
         )
         ml.addLayout(row_stage)
 
-        tip = _label(
-            "说明：「主C站场 + 队友放Q」会以所选主C位为主输出，按设定间隔轮流切出勾选的队友放 E/Q 后立刻切回主C；"
-            "「官方简化模式」下也会按需切队友放Q并回到主C（留空或间隔设为 0 则全程驻场不切人）。",
-            "sans", 8.8, T.MIST,
-        )
-        tip.setWordWrap(True)
-        ml.addWidget(tip)
-
         row_guard = QHBoxLayout()
         row_guard.setSpacing(10)
-        self.lbl_simplified_guard = _label("", "sans", 8.8, T.JADE)
+        self.lbl_simplified_guard = _label("", "sans", 8.6, T.JADE)
         self.lbl_simplified_guard.setWordWrap(True)
         self.btn_recheck_simplified = GoldButton("下次重检简化设置", compact=True)
-        self.btn_recheck_simplified.setMinimumWidth(148)
+        self.btn_recheck_simplified.setMinimumWidth(142)
         self.btn_recheck_simplified.setToolTip("重置首次防呆标记，下次运行日常时重新核验并开启游戏内「简化模式」与 5 项战斗辅助")
         self.btn_recheck_simplified.clicked.connect(self._reset_simplified_combat_check)
         row_guard.addWidget(self.lbl_simplified_guard, 1)
         row_guard.addWidget(self.btn_recheck_simplified)
         ml.addLayout(row_guard)
         self._sync_simplified_guard_label()
-        lay.addWidget(mode_card)
+        lay_basic.addWidget(mode_card)
 
         sub_card = OrnateCard(notch=False, alpha=170, variant="silver")
         sl = QVBoxLayout(sub_card)
-        sl.setContentsMargins(22, 16, 22, 16)
-        sl.setSpacing(11)
-        sl.addWidget(_label("队友轮转放Q与应对设置", "serif", 11.5, T.GOLD_HI, bold=True))
+        sl.setContentsMargins(20, 14, 20, 14)
+        sl.setSpacing(9)
+        sl.addWidget(_label("队友轮转放Q、子弹时间与深夜调时", "serif", 11.2, T.GOLD_HI, bold=True))
 
         row_subs = QHBoxLayout()
-        row_subs.setSpacing(16)
-        row_subs.addWidget(_label("参与放Q的队友位：", "sans", 9.5, T.IVORY))
+        row_subs.setSpacing(14)
+        row_subs.addWidget(_label("参与放Q的队友位：", "sans", 9.2, T.IVORY))
         self.sub_q_checks: dict[int, DiamondCheck] = {}
         for slot in (1, 2, 3, 4):
             cb = DiamondCheck(f"{slot} 号位")
@@ -1314,79 +1665,133 @@ class LauncherWindow(QMainWindow):
         row_subs.addStretch(1)
         sl.addLayout(row_subs)
 
-        row_interval = QHBoxLayout()
-        row_interval.setSpacing(12)
-        row_interval.addWidget(_label("队友切出巡检间隔（放E试Q，0=不切）", "sans", 9.5, T.IVORY))
+        row_nums = QHBoxLayout()
+        row_nums.setSpacing(12)
+        row_nums.addWidget(_label("队友切出巡检间隔", "sans", 9.0, T.IVORY))
         self.spin_sub_q_interval = QSpinBox()
         self.spin_sub_q_interval.setRange(0, 120)
         self.spin_sub_q_interval.setSuffix(" 秒")
         self.spin_sub_q_interval.setValue(int(round(cfg.sub_q_interval_s)))
         self.spin_sub_q_interval.valueChanged.connect(self._on_prefs_changed)
-        row_interval.addWidget(self.spin_sub_q_interval)
-        row_interval.addStretch(1)
-        sl.addLayout(row_interval)
-
-        self.cb_auto_defend = DiamondCheck("自动应对子弹时间提示\n黄光弹出「化解」自动按右键，红光弹出「闪避」自动按 Shift")
-        self.cb_auto_defend.setChecked(cfg.auto_defend)
-        self.cb_auto_defend.toggled.connect(self._on_prefs_changed)
-        sl.addWidget(self.cb_auto_defend)
-
-        row_timeout = QHBoxLayout()
-        row_timeout.setSpacing(12)
-        row_timeout.addWidget(_label("战后寻光团超时上限（防远距超时）", "sans", 9.5, T.IVORY))
+        row_nums.addWidget(self.spin_sub_q_interval)
+        row_nums.addSpacing(12)
+        row_nums.addWidget(_label("战后寻光团超时上限", "sans", 9.0, T.IVORY))
         self.spin_reward_timeout = QSpinBox()
         self.spin_reward_timeout.setRange(20, 180)
         self.spin_reward_timeout.setSuffix(" 秒")
         self.spin_reward_timeout.setValue(int(round(cfg.reward_timeout_s)))
         self.spin_reward_timeout.valueChanged.connect(self._on_prefs_changed)
-        row_timeout.addWidget(self.spin_reward_timeout)
-        row_timeout.addStretch(1)
-        sl.addLayout(row_timeout)
+        row_nums.addWidget(self.spin_reward_timeout)
+        row_nums.addStretch(1)
+        sl.addLayout(row_nums)
 
-        self.cb_auto_night_time = DiamondCheck(
-            "清体力前自动将游戏时间调至深夜 0:00（推荐）\n"
-            "仅在白天/黄昏（04:00~21:59）自动调整，已在深夜（22:00~03:59）自动跳过，避免室外晴天干扰光团识别"
-        )
+        self.cb_auto_defend = DiamondCheck("自动应对子弹时间提示（黄光「化解」右键 / 红光「闪避」Shift）")
+        self.cb_auto_defend.setChecked(cfg.auto_defend)
+        self.cb_auto_defend.toggled.connect(self._on_prefs_changed)
+        sl.addWidget(self.cb_auto_defend)
+
+        self.cb_auto_night_time = DiamondCheck("清体力前自动将游戏时间调至深夜 0:00（已在深夜自动跳过，避免晴天干扰光团识别）")
         self.cb_auto_night_time.setChecked(cfg.auto_night_time)
         self.cb_auto_night_time.toggled.connect(self._on_prefs_changed)
         sl.addWidget(self.cb_auto_night_time)
-        lay.addWidget(sub_card)
+        lay_basic.addWidget(sub_card)
+        lay_basic.addStretch(1)
+        self.settings_tabs_stack.addWidget(tab_basic)
 
-        # 卡片三：容错自愈、系统托盘提醒与界面风格
-        visual_card = OrnateCard(notch=False, alpha=170, variant="silver")
-        vl_vis = QVBoxLayout(visual_card)
-        vl_vis.setContentsMargins(22, 16, 22, 16)
-        vl_vis.setSpacing(8)
-        vl_vis.addWidget(_label("容错自愈、系统托盘提醒与界面风格", "serif", 11.5, T.GOLD_HI, bold=True))
-        self.cb_high_performance = DiamondCheck(
-            "高性能识别模式（推荐高配电脑：多线程并行 OCR / 60fps 捕获 / 极速界面判定与操作）"
+        # ==================== Tab 1：外观与动效 ====================
+        tab_visual, lay_visual = self._make_settings_tab_scroll()
+
+        theme_card = OrnateCard(notch=False, alpha=170, variant="gold")
+        thl = QVBoxLayout(theme_card)
+        thl.setContentsMargins(20, 14, 20, 14)
+        thl.setSpacing(10)
+        thl.addWidget(_label("多主题皮肤（零重启即时切换）", "serif", 11.2, T.GOLD_HI, bold=True))
+        thl.addWidget(
+            _label(
+                "点击下方任意皮肤卡片即刻全界面热切换：经典「雾都鎏金」、前卫东方机能「天青曜墨」与日间浅色「月白素笺」。",
+                "sans",
+                8.6,
+                T.MIST,
+            )
         )
-        self.cb_high_performance.setToolTip(
-            "启用后将自动开启 4 路并发 RapidOCR 推理池、60fps WGC 捕获与极速点击/转向节奏；\n"
-            "可大幅缩短希尔伯特旅馆与全局页面识别延迟，推荐多核 CPU 高配电脑开启。"
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(12)
+        self.theme_card_group = QButtonGroup(self)
+        self.theme_card_group.setExclusive(True)
+        self.theme_cards: dict[str, ThemePreviewCard] = {}
+        for tid in T.THEME_ORDER:
+            spec = T.THEMES[tid]
+            card = ThemePreviewCard(spec)
+            card.setChecked(tid == self._theme_id)
+            card.clicked.connect(lambda _checked=False, k=tid: self.apply_theme(k))
+            self.theme_card_group.addButton(card)
+            self.theme_cards[tid] = card
+            theme_row.addWidget(card, 1)
+        thl.addLayout(theme_row)
+
+        self.cb_liquid_glass = DiamondCheck("启用液态玻璃视觉效果")
+        self.cb_liquid_glass.setToolTip("默认关闭；开启后将切换为半透明折射玻璃卡片与棱镜高光边界，三套主题均实时生效")
+        self.cb_liquid_glass.setChecked(self._initial_liquid_glass)
+        self.cb_liquid_glass.toggled.connect(self._on_liquid_glass_toggled)
+        thl.addWidget(self.cb_liquid_glass)
+        lay_visual.addWidget(theme_card)
+
+        motion_card = OrnateCard(notch=False, alpha=170, variant="silver")
+        mvl = QVBoxLayout(motion_card)
+        mvl.setContentsMargins(20, 14, 20, 14)
+        mvl.setSpacing(10)
+        mvl.addWidget(_label("动效风格、悬浮日志与系统托盘", "serif", 11.2, T.GOLD_HI, bold=True))
+
+        row_tr = QHBoxLayout()
+        row_tr.setSpacing(12)
+        row_tr.addWidget(_label("页面切换动效风格", "sans", 9.2, T.IVORY))
+        self.combo_transition_style = QComboBox()
+        self.combo_transition_style.setMinimumWidth(290)
+        self.combo_transition_style.setToolTip("控制主导航纵向切页、设置/玩法横向切页、侧边栏指示条与抽屉的过渡风格")
+        for tr_key, tr_lbl in TRANSITION_STYLES:
+            self.combo_transition_style.addItem(tr_lbl, tr_key)
+        tr_idx = self.combo_transition_style.findData(self._transition_style)
+        if tr_idx >= 0:
+            self.combo_transition_style.setCurrentIndex(tr_idx)
+        self.combo_transition_style.currentIndexChanged.connect(self._on_transition_style_changed)
+        row_tr.addWidget(self.combo_transition_style)
+        row_tr.addStretch(1)
+        mvl.addLayout(row_tr)
+
+        row_log_ov = QHBoxLayout()
+        row_log_ov.setSpacing(12)
+        row_log_ov.addWidget(_label("运行期悬浮状态日志", "sans", 9.2, T.IVORY))
+        self.combo_log_overlay = QComboBox()
+        self.combo_log_overlay.setMinimumWidth(330)
+        self.combo_log_overlay.setToolTip(
+            "自动运行时在游戏画面内或窗口外沿展示精简高层进度（屏蔽鼠标坐标与底层按键）；\n"
+            "内置 Win32 防截屏隐身 + 鼠标穿透，绝不遮挡 OCR 识图或抢占点击。"
         )
-        self.cb_high_performance.setChecked(self._initial_high_performance_mode)
-        self.cb_high_performance.toggled.connect(self._on_high_performance_toggled)
-        vl_vis.addWidget(self.cb_high_performance)
-        self.cb_retry_failed_step = DiamondCheck("单步偶发超时或异常时，自动安全回到大世界并重试 1 次（推荐）")
-        self.cb_retry_failed_step.setToolTip("仅对偶发超时/吞点击等可恢复异常生效；遇到 F8 急停、登录/验证码或付费拦截绝不重试")
-        self.cb_retry_failed_step.setChecked(self._initial_retry_failed_step)
-        self.cb_retry_failed_step.toggled.connect(self._on_prefs_changed)
-        vl_vis.addWidget(self.cb_retry_failed_step)
+        for mode_key, mode_lbl in LOG_OVERLAY_MODES:
+            self.combo_log_overlay.addItem(mode_lbl, mode_key)
+        oidx = self.combo_log_overlay.findData(self._initial_log_overlay_mode)
+        if oidx >= 0:
+            self.combo_log_overlay.setCurrentIndex(oidx)
+        self.combo_log_overlay.currentIndexChanged.connect(self._on_log_overlay_mode_changed)
+        row_log_ov.addWidget(self.combo_log_overlay)
+        row_log_ov.addStretch(1)
+        mvl.addLayout(row_log_ov)
+
         self.cb_minimize_to_tray = DiamondCheck("点击窗口关闭按钮时最小化到系统托盘常驻（右键托盘图标可快速出发或退出）")
         self.cb_minimize_to_tray.setToolTip("开启后点右上角 × 会缩进系统托盘持续推算精力回满倒计时；如需彻底关闭请右键托盘图标选择「彻底退出」")
         self.cb_minimize_to_tray.setChecked(self._initial_minimize_to_tray)
         self.cb_minimize_to_tray.toggled.connect(self._on_prefs_changed)
-        vl_vis.addWidget(self.cb_minimize_to_tray)
+        mvl.addWidget(self.cb_minimize_to_tray)
+
         self.cb_notify_on_finish = DiamondCheck("任务完成、异常停止或精力临满时，发送桌面通知并温和闪烁任务栏")
         self.cb_notify_on_finish.setToolTip("仅在软件不在前台或常驻托盘时发送系统气泡通知与任务栏闪烁，绝不强抢焦点")
         self.cb_notify_on_finish.setChecked(self._initial_notify_on_finish)
         self.cb_notify_on_finish.toggled.connect(self._on_prefs_changed)
-        vl_vis.addWidget(self.cb_notify_on_finish)
+        mvl.addWidget(self.cb_notify_on_finish)
 
         row_st_warn = QHBoxLayout()
         row_st_warn.setSpacing(12)
-        row_st_warn.addWidget(_label("精力溢出前桌面提醒阈值", "sans", 9.5, T.IVORY))
+        row_st_warn.addWidget(_label("精力溢出前桌面提醒阈值", "sans", 9.2, T.IVORY))
         self.combo_stamina_warn = QComboBox()
         self.combo_stamina_warn.setMinimumWidth(230)
         self.combo_stamina_warn.setToolTip("基于最近一次清体力记录按每 6 分钟 +1 推算；达到阈值时在桌面气泡提醒一次避免精力溢出")
@@ -1412,62 +1817,306 @@ class LauncherWindow(QMainWindow):
         self.combo_stamina_warn.currentIndexChanged.connect(self._on_prefs_changed)
         row_st_warn.addWidget(self.combo_stamina_warn)
         row_st_warn.addStretch(1)
-        vl_vis.addLayout(row_st_warn)
+        mvl.addLayout(row_st_warn)
+        lay_visual.addWidget(motion_card)
+        lay_visual.addStretch(1)
+        self.settings_tabs_stack.addWidget(tab_visual)
 
-        row_log_ov = QHBoxLayout()
-        row_log_ov.setSpacing(12)
-        row_log_ov.addWidget(_label("运行期悬浮状态日志", "sans", 9.5, T.IVORY))
-        self.combo_log_overlay = QComboBox()
-        self.combo_log_overlay.setMinimumWidth(330)
-        self.combo_log_overlay.setToolTip(
-            "自动运行时在游戏画面内或窗口外沿展示精简高层进度（屏蔽鼠标坐标与底层按键）；\n"
-            "内置 Win32 防截屏隐身 + 鼠标穿透，绝不遮挡 OCR 识图或抢占点击。"
+        # ==================== Tab 2：性能与低配 ====================
+        tab_perf, lay_perf = self._make_settings_tab_scroll()
+
+        # 轻量只读硬件感知建议条（仅在低配硬件且当前非 low_spec 档时显示，绝不强改用户配置）
+        is_low_hw, hw_hint = detect_low_spec_hardware()
+        self.low_spec_hint_bar = OrnateCard(notch=False, alpha=175, variant="gold")
+        hwl = QHBoxLayout(self.low_spec_hint_bar)
+        hwl.setContentsMargins(16, 10, 16, 10)
+        hwl.setSpacing(10)
+        self.lbl_low_spec_hint = _label(hw_hint or "已启用硬件感知提示", "sans", 8.8, T.GOLD_HI)
+        self.lbl_low_spec_hint.setWordWrap(True)
+        self.btn_apply_low_spec_hint = GoldButton("一键启用低配极速", primary=True, compact=True)
+        self.btn_apply_low_spec_hint.setMinimumWidth(142)
+        self.btn_apply_low_spec_hint.clicked.connect(lambda: self.apply_perf_profile("low_spec"))
+        hwl.addWidget(self.lbl_low_spec_hint, 1)
+        hwl.addWidget(self.btn_apply_low_spec_hint)
+        self._hw_is_low_spec = is_low_hw
+        self.low_spec_hint_bar.setVisible(is_low_hw and self._perf_config.profile != "low_spec")
+        lay_perf.addWidget(self.low_spec_hint_bar)
+
+        perf_card = OrnateCard(notch=False, alpha=170, variant="silver")
+        pfl = QVBoxLayout(perf_card)
+        pfl.setContentsMargins(20, 15, 20, 15)
+        pfl.setSpacing(10)
+
+        p_hdr = QHBoxLayout()
+        p_hdr.addWidget(_label("低配电脑无损性能优化（零功能删减铁律）", "serif", 11.2, T.GOLD_HI, bold=True))
+        p_hdr.addStretch(1)
+        self.lbl_perf_profile_badge = _label("", "mono", 8.6, T.JADE, bold=True)
+        p_hdr.addWidget(self.lbl_perf_profile_badge)
+        pfl.addLayout(p_hdr)
+
+        perf_desc = _label(
+            "所有档位保留 100% 全部日常、城中玩法、防呆与识图功能；战斗 QTE / 希尔伯特子弹时间 / 红藤实时读牌显式豁免降速。\n"
+            "仅通过渲染降耗、进程优先级让核、OCR 线程限流、非实时轮询放宽及空闲回收 OCR 内存保护核显与老旧设备流畅运行。",
+            "sans",
+            8.7,
+            T.MIST,
         )
-        for mode_key, mode_lbl in LOG_OVERLAY_MODES:
-            self.combo_log_overlay.addItem(mode_lbl, mode_key)
-        oidx = self.combo_log_overlay.findData(self._initial_log_overlay_mode)
-        if oidx >= 0:
-            self.combo_log_overlay.setCurrentIndex(oidx)
-        self.combo_log_overlay.currentIndexChanged.connect(self._on_log_overlay_mode_changed)
-        row_log_ov.addWidget(self.combo_log_overlay)
-        row_log_ov.addStretch(1)
-        vl_vis.addLayout(row_log_ov)
+        perf_desc.setWordWrap(True)
+        pfl.addWidget(perf_desc)
 
-        row_cap = QHBoxLayout()
-        row_cap.setSpacing(12)
-        row_cap.addWidget(_label("画面捕获模式　　　", "sans", 9.5, T.IVORY))
-        self.combo_capture_mode = QComboBox()
-        self.combo_capture_mode.setMinimumWidth(330)
-        self.combo_capture_mode.setToolTip(
-            "默认「自动」优先使用 WGC 后台捕获，若本机显卡/系统不兼容导致启动闪退会自动降级为 mss；\n"
-            "若仍遇点开始任务闪退，请直接切为「兼容模式（mss 前台捕获）」即可稳定运行。"
+        # 三档一键预设按钮行
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(10)
+        self.perf_profile_btns: dict[str, GoldButton] = {}
+        preset_tips = {
+            "quality": "全动效 + 液态玻璃可用 + 悬浮窗实时刷新 + 雷达 20 FPS",
+            "balanced": "推荐默认：平滑动效 + OCR 2 线程 + 悬浮窗 120ms 节流 + 雷达 16 FPS",
+            "low_spec": "核显/老机推荐：瞬切零动效 + 关玻璃 + BELOW_NORMAL 优先级 + OCR 1 线程 + 空闲 5 分钟回收 OCR + 雷达 8 FPS + 远程省流",
+        }
+        for pkey, plbl in PERF_PROFILE_LABELS:
+            btn = GoldButton(plbl, primary=(self._perf_config.profile == pkey), compact=True)
+            btn.setMinimumWidth(118)
+            btn.setToolTip(preset_tips[pkey])
+            btn.clicked.connect(lambda _c=False, k=pkey: self.apply_perf_profile(k))
+            self.perf_profile_btns[pkey] = btn
+            preset_row.addWidget(btn)
+        preset_row.addStretch(1)
+        self.btn_toggle_perf_adv = GoldButton("高级性能微调 ▾", compact=True)
+        self.btn_toggle_perf_adv.setMinimumWidth(124)
+        self.btn_toggle_perf_adv.clicked.connect(self._toggle_perf_adv)
+        preset_row.addWidget(self.btn_toggle_perf_adv)
+        pfl.addLayout(preset_row)
+
+        self.cb_high_performance = DiamondCheck(
+            "高配加速：高性能识别模式（4 路并行 OCR / 60fps 捕获 / 极速操作，低配档位会自动关闭）"
         )
-        for cap_key, cap_lbl in CAPTURE_MODES:
-            self.combo_capture_mode.addItem(cap_lbl, cap_key)
-        cidx_cap = self.combo_capture_mode.findData(self._initial_capture_mode)
-        if cidx_cap >= 0:
-            self.combo_capture_mode.setCurrentIndex(cidx_cap)
-        self.combo_capture_mode.currentIndexChanged.connect(self._on_capture_mode_changed)
-        row_cap.addWidget(self.combo_capture_mode)
-        row_cap.addStretch(1)
-        vl_vis.addLayout(row_cap)
-
-        self.cb_liquid_glass = DiamondCheck("启用液态玻璃视觉效果")
-        self.cb_liquid_glass.setToolTip("默认关闭；开启后将切换为半透明液银玻璃卡片、镜面折射高光与棱镜亮边，实时生效")
-        self.cb_liquid_glass.setChecked(self._initial_liquid_glass)
-        self.cb_liquid_glass.toggled.connect(self._on_liquid_glass_toggled)
-        vl_vis.addWidget(self.cb_liquid_glass)
-        vis_tip = _label(
-            "说明：默认采用经典午夜蓝 × 液银古铜卷宗风格；开启液态玻璃后将切换为通透弧面水晶材质与液银折射光影，随时可一键切换。",
-            "sans", 8.8, T.MIST,
+        self.cb_high_performance.setToolTip(
+            "启用后开启多线程并行 RapidOCR 推理池、60fps WGC 捕获与极速点击/转向节奏，可显著缩短希尔伯特与全局识别延迟；\n"
+            "关闭或切换至「低配极速」时将立即释放并行 OCR 线程池以回收内存。"
         )
-        vis_tip.setWordWrap(True)
-        vl_vis.addWidget(vis_tip)
-        lay.addWidget(visual_card)
+        self.cb_high_performance.setChecked(self._initial_high_performance_mode)
+        self.cb_high_performance.toggled.connect(self._on_high_performance_toggled)
+        pfl.addWidget(self.cb_high_performance)
+        lay_perf.addWidget(perf_card)
 
-        lay.addStretch(1)
-        scroll.setWidget(page)
-        outer_lay.addWidget(scroll)
+        # 折叠式高级算力/渲染节流细项卡片（微调任意一项自动标记为 custom）
+        self.perf_adv_panel = OrnateCard(notch=False, alpha=165, variant="silver")
+        adv_l = QVBoxLayout(self.perf_adv_panel)
+        adv_l.setContentsMargins(20, 14, 20, 14)
+        adv_l.setSpacing(9)
+        adv_l.addWidget(_label("高级算力与渲染微调（自定义后档位自动切为 custom）", "serif", 10.6, T.GOLD_HI, bold=True))
+
+        self.cb_perf_disable_anim = DiamondCheck("强制关闭切页 / 侧边栏 / 抽屉动效（瞬切零开销）")
+        self.cb_perf_disable_glass = DiamondCheck("关闭液态玻璃与窗口微透明（保持 WindowOpacity=1.0）")
+        self.cb_perf_pause_repaint = DiamondCheck("实机运行期间暂停主窗口高频日志富文本重绘（日志照常完整写盘，结束后立现）")
+        self.cb_perf_below_normal = DiamondCheck("实机运行期间将本进程调至 BELOW_NORMAL 优先级，CPU 优先让给 UE5 游戏防掉帧")
+        self.cb_perf_remote_low_bw = DiamondCheck("手机远程看板开启省流压缩档（5 秒刷新 + 640px 紧凑 JPEG，降低老 CPU 编码开销）")
+        for cb in (
+            self.cb_perf_disable_anim,
+            self.cb_perf_disable_glass,
+            self.cb_perf_pause_repaint,
+            self.cb_perf_below_normal,
+            self.cb_perf_remote_low_bw,
+        ):
+            cb.toggled.connect(self._on_perf_adv_changed)
+            adv_l.addWidget(cb)
+
+        grid_adv = QGridLayout()
+        grid_adv.setHorizontalSpacing(14)
+        grid_adv.setVerticalSpacing(8)
+
+        grid_adv.addWidget(_label("OCR / OpenCV 线程上限", "sans", 8.9, T.IVORY), 0, 0)
+        self.combo_perf_ocr_threads = QComboBox()
+        for t_cnt, t_lbl in ((1, "1 线程（低配最省核）"), (2, "2 线程（均衡推荐）"), (3, "3 线程"), (4, "4 线程")):
+            self.combo_perf_ocr_threads.addItem(t_lbl, t_cnt)
+        self.combo_perf_ocr_threads.currentIndexChanged.connect(self._on_perf_adv_changed)
+        grid_adv.addWidget(self.combo_perf_ocr_threads, 0, 1)
+
+        grid_adv.addWidget(_label("非实时轮询倍率（QTE豁免）", "sans", 8.9, T.IVORY), 0, 2)
+        self.combo_perf_poll_scale = QComboBox()
+        for sc_val, sc_lbl in ((1.0, "1.0x（0.25s 原速）"), (1.3, "1.3x（~0.33s 轻省）"), (1.7, "1.7x（~0.42s 低配推荐）"), (2.0, "2.0x（0.50s 极省）")):
+            self.combo_perf_poll_scale.addItem(sc_lbl, sc_val)
+        self.combo_perf_poll_scale.currentIndexChanged.connect(self._on_perf_adv_changed)
+        grid_adv.addWidget(self.combo_perf_poll_scale, 0, 3)
+
+        grid_adv.addWidget(_label("悬浮日志合帧节流", "sans", 8.9, T.IVORY), 1, 0)
+        self.spin_perf_overlay_throttle = QSpinBox()
+        self.spin_perf_overlay_throttle.setRange(0, 1000)
+        self.spin_perf_overlay_throttle.setSingleStep(40)
+        self.spin_perf_overlay_throttle.setSuffix(" ms")
+        self.spin_perf_overlay_throttle.setSpecialValueText("0 ms（即时）")
+        self.spin_perf_overlay_throttle.valueChanged.connect(self._on_perf_adv_changed)
+        grid_adv.addWidget(self.spin_perf_overlay_throttle, 1, 1)
+
+        grid_adv.addWidget(_label("空闲卸载 OCR 释放内存", "sans", 8.9, T.IVORY), 1, 2)
+        self.spin_perf_idle_unload = QSpinBox()
+        self.spin_perf_idle_unload.setRange(0, 60)
+        self.spin_perf_idle_unload.setSuffix(" 分钟")
+        self.spin_perf_idle_unload.setSpecialValueText("不卸载")
+        self.spin_perf_idle_unload.valueChanged.connect(self._on_perf_adv_changed)
+        grid_adv.addWidget(self.spin_perf_idle_unload, 1, 3)
+
+        grid_adv.addWidget(_label("地图雷达推荐帧率档", "sans", 8.9, T.IVORY), 2, 0)
+        self.combo_perf_radar_fps = QComboBox()
+        for tier_key, (tier_lbl, _iv) in RADAR_FPS_TIERS.items():
+            self.combo_perf_radar_fps.addItem(tier_lbl, tier_key)
+        self.combo_perf_radar_fps.currentIndexChanged.connect(self._on_perf_adv_changed)
+        grid_adv.addWidget(self.combo_perf_radar_fps, 2, 1)
+
+        adv_l.addLayout(grid_adv)
+        self.perf_adv_panel.setVisible(False)
+        lay_perf.addWidget(self.perf_adv_panel)
+        self._sync_perf_widgets_from_config(self._perf_config)
+        lay_perf.addStretch(1)
+        self.settings_tabs_stack.addWidget(tab_perf)
+
+        # ==================== Tab 3：定时与联动 ====================
+        tab_link, lay_link = self._make_settings_tab_scroll()
+
+        sched_card = OrnateCard(notch=False, alpha=170, variant="silver")
+        schl = QVBoxLayout(sched_card)
+        schl.setContentsMargins(20, 14, 20, 14)
+        schl.setSpacing(8)
+        schl.addWidget(_label("定时自动运行 & AUTO-MAS 聚合调度", "serif", 11.2, T.GOLD_HI, bold=True))
+        row_sch = QHBoxLayout()
+        row_sch.setSpacing(10)
+        self.lbl_schedule_hint = _label("", "sans", 8.8, T.SILVER)
+        self.lbl_schedule_hint.setWordWrap(True)
+        self.btn_schedule_task = GoldButton("管理定时计划 / AUTO-MAS", compact=True)
+        self.btn_schedule_task.setMinimumWidth(168)
+        self.btn_schedule_task.setToolTip("管理每天或每周的自动运行时间、试跑验证，以及一键复制 AUTO-MAS 接入参数")
+        self.btn_schedule_task.clicked.connect(self.open_schedule_task_dialog)
+        row_sch.addWidget(self.lbl_schedule_hint, 1)
+        row_sch.addWidget(self.btn_schedule_task)
+        schl.addLayout(row_sch)
+        self._refresh_schedule_summary()
+        lay_link.addWidget(sched_card)
+
+        notify_card = OrnateCard(notch=False, alpha=170, variant="silver")
+        nl = QVBoxLayout(notify_card)
+        nl.setContentsMargins(20, 14, 20, 14)
+        nl.setSpacing(8)
+        nl.addWidget(_label("手机通知提醒（远程战报推送）", "serif", 11.2, T.GOLD_HI, bold=True))
+        row_ntf = QHBoxLayout()
+        row_ntf.setSpacing(10)
+        self.lbl_notifier_summary = _label(self._notifier_config.summary_text(), "sans", 8.8, T.SILVER)
+        self.lbl_notifier_summary.setWordWrap(True)
+        self.btn_notifier_config = GoldButton("设置手机通知", compact=True)
+        self.btn_notifier_config.setMinimumWidth(118)
+        self.btn_notifier_config.setToolTip("绑定微信、iPhone Bark、飞书、钉钉或企业微信，在手机接收运行结果")
+        self.btn_notifier_config.clicked.connect(self.open_notifier_dialog)
+        self.btn_notifier_test = GoldButton("发送测试消息", compact=True)
+        self.btn_notifier_test.setMinimumWidth(114)
+        self.btn_notifier_test.setToolTip("立即给已启用的接收方式发一条测试通知，确认手机可以收到")
+        self.btn_notifier_test.clicked.connect(self.test_remote_notify)
+        row_ntf.addWidget(self.lbl_notifier_summary, 1)
+        row_ntf.addWidget(self.btn_notifier_config)
+        row_ntf.addWidget(self.btn_notifier_test)
+        nl.addLayout(row_ntf)
+        lay_link.addWidget(notify_card)
+
+        rv_card = OrnateCard(notch=False, alpha=170, variant="silver")
+        rvl = QVBoxLayout(rv_card)
+        rvl.setContentsMargins(20, 14, 20, 14)
+        rvl.setSpacing(8)
+        rvl.addWidget(_label("手机远程查看（只读网页看板）", "serif", 11.2, T.GOLD_HI, bold=True))
+        row_rv = QHBoxLayout()
+        row_rv.setSpacing(10)
+        self.lbl_remote_view_summary = _label(
+            "未开启 · 开启后可用手机浏览器随时查看实时进度与游戏画面（只读不可操控，左下角 UID 自动遮挡）",
+            "sans",
+            8.8,
+            T.SILVER,
+        )
+        self.lbl_remote_view_summary.setWordWrap(True)
+        self.btn_remote_view = GoldButton("手机远程查看", compact=True)
+        self.btn_remote_view.setMinimumWidth(132)
+        self.btn_remote_view.setToolTip("开启或管理本地只读手机查看网页与 6 位配对码")
+        self.btn_remote_view.clicked.connect(self.open_remote_view_dialog)
+        row_rv.addWidget(self.lbl_remote_view_summary, 1)
+        row_rv.addWidget(self.btn_remote_view)
+        rvl.addLayout(row_rv)
+        lay_link.addWidget(rv_card)
+        lay_link.addStretch(1)
+        self.settings_tabs_stack.addWidget(tab_link)
+
+        # ==================== Tab 4：更新与诊断 ====================
+        tab_diag, lay_diag = self._make_settings_tab_scroll()
+
+        update_card = OrnateCard(notch=False, alpha=170, variant="silver")
+        ul = QVBoxLayout(update_card)
+        ul.setContentsMargins(20, 14, 20, 14)
+        ul.setSpacing(9)
+        ul.addWidget(_label("版本更新与镜像加速", "serif", 11.2, T.GOLD_HI, bold=True))
+        update_row = QHBoxLayout()
+        update_row.setSpacing(10)
+        self.btn_check_update = GoldButton("检查更新", compact=True)
+        self.btn_check_update.setMinimumWidth(104)
+        self.btn_check_update.setToolTip("只读查询 GitHub 最新 Release（不上传任何设备或用户信息）")
+        self.btn_check_update.clicked.connect(lambda: self.start_update_check(manual=True))
+        self.lbl_update_status = _label(f"当前版本 v{__version__}", "sans", 9.0, T.SILVER)
+        self.lbl_update_status.setWordWrap(True)
+        self.btn_error_codes = GoldButton("错误码速查", compact=True)
+        self.btn_error_codes.setMinimumWidth(108)
+        self.btn_error_codes.setToolTip(f"对照 SR-xxxx 错误码查询原因与自救步骤：{ERROR_CODES_DOC_URL}")
+        self.btn_error_codes.clicked.connect(self.open_error_codes_doc)
+        self.btn_open_github = GoldButton("项目主页 (GitHub)", compact=True)
+        self.btn_open_github.setMinimumWidth(154)
+        self.btn_open_github.setToolTip(f"在默认浏览器打开官方开源仓库：{GITHUB_REPO_URL}")
+        self.btn_open_github.clicked.connect(self.open_github_repo_page)
+        update_row.addWidget(self.btn_check_update)
+        update_row.addWidget(self.lbl_update_status, 1)
+        update_row.addWidget(self.btn_error_codes)
+        update_row.addWidget(self.btn_open_github)
+        ul.addLayout(update_row)
+
+        mirror_row = QHBoxLayout()
+        mirror_row.setSpacing(10)
+        mirror_row.addWidget(_label("下载加速镜像（选填）", "sans", 8.8, T.MIST))
+        self.edit_update_mirror = QLineEdit()
+        self.edit_update_mirror.setPlaceholderText(
+            "可选 HTTPS 加速前缀或模板，例如 https://your-mirror.example.com/（留空自动多源回退，强制校验 SHA-256）"
+        )
+        self.edit_update_mirror.setText(self._initial_update_mirror_url)
+        self.edit_update_mirror.setClearButtonEnabled(True)
+        self.edit_update_mirror.editingFinished.connect(self._on_update_mirror_edited)
+        mirror_row.addWidget(self.edit_update_mirror, 1)
+        ul.addLayout(mirror_row)
+        lay_diag.addWidget(update_card)
+
+        diag_card = OrnateCard(notch=False, alpha=170, variant="silver")
+        dl = QVBoxLayout(diag_card)
+        dl.setContentsMargins(20, 14, 20, 14)
+        dl.setSpacing(10)
+        dl.addWidget(_label("数据备份与傻瓜式排障诊断", "serif", 11.2, T.GOLD_HI, bold=True))
+        dl.addWidget(
+            _label(
+                "导出脱敏诊断包会自动剔除 notifier.json、AI API Key、UID 与 Windows 用户名路径，仅保留体检报告、脱敏日志与已遮挡 UID 的最近快照。",
+                "sans",
+                8.6,
+                T.MIST,
+            )
+        )
+        diag_row = QHBoxLayout()
+        diag_row.setSpacing(8)
+        btn_s_env = GoldButton("一键环境体检", compact=True)
+        btn_s_env.clicked.connect(self.open_environment_check_dialog)
+        btn_s_bundle = GoldButton("一键导出诊断包", primary=True, compact=True)
+        btn_s_bundle.clicked.connect(lambda: self.export_diagnostic_bundle_ui())
+        btn_s_backup = GoldButton("一键备份 data/", compact=True)
+        btn_s_backup.clicked.connect(self.prompt_backup_data)
+        btn_s_restore = GoldButton("还原备份", compact=True)
+        btn_s_restore.clicked.connect(self.prompt_restore_data)
+        btn_s_disc = GoldButton("查看免责声明", compact=True)
+        btn_s_disc.clicked.connect(lambda: self.show_disclaimer_dialog(startup=False))
+        for b in (btn_s_env, btn_s_bundle, btn_s_backup, btn_s_restore, btn_s_disc):
+            diag_row.addWidget(b)
+        diag_row.addStretch(1)
+        dl.addLayout(diag_row)
+        lay_diag.addWidget(diag_card)
+        lay_diag.addStretch(1)
+        self.settings_tabs_stack.addWidget(tab_diag)
+
         self._sync_sub_q_checks()
         self._loading_prefs = False
         self._sync_stamina_card_copy()
@@ -1505,6 +2154,10 @@ class LauncherWindow(QMainWindow):
         self.btn_copy_diag.setMinimumWidth(104)
         self.btn_copy_diag.setToolTip("汇总已脱敏的版本、错误码、分辨率体检、最近失败快照与日志尾部到剪贴板，便于提交 GitHub Issue")
         self.btn_copy_diag.clicked.connect(self.copy_diagnostic_summary)
+        self.btn_export_diag_bundle = GoldButton("一键导出诊断包", compact=True)
+        self.btn_export_diag_bundle.setMinimumWidth(116)
+        self.btn_export_diag_bundle.setToolTip("一键导出脱敏诊断包（.zip），包含环境体检、脱敏日志、最近失败快照与脱敏配置，绝不含推送密钥与 API Key")
+        self.btn_export_diag_bundle.clicked.connect(lambda: self.export_diagnostic_bundle_ui())
         self.btn_backup_data = GoldButton("一键备份", compact=True)
         self.btn_backup_data.setMinimumWidth(82)
         self.btn_backup_data.setToolTip("将 data/ 下的排班、预设、雷达进度与账本打包导出为 .zip 备份")
@@ -1525,6 +2178,7 @@ class LauncherWindow(QMainWindow):
         row.addWidget(self.btn_restore_data)
         row.addStretch(1)
         row.addWidget(self.btn_copy_diag)
+        row.addWidget(self.btn_export_diag_bundle)
         row.addWidget(self.btn_open_diag)
         row.addWidget(self.btn_open_data)
         btn = GoldButton("清空卷宗", compact=True)
@@ -1578,41 +2232,23 @@ class LauncherWindow(QMainWindow):
         ul = QVBoxLayout(update_card)
         ul.setContentsMargins(24, 14, 24, 14)
         ul.setSpacing(8)
-        ul.addWidget(_label("版本更新与开源仓库", "serif", 11.5, T.GOLD_HI, bold=True))
-        update_row = QHBoxLayout()
-        update_row.setSpacing(10)
-        self.btn_check_update = GoldButton("检查更新", compact=True)
-        self.btn_check_update.setMinimumWidth(112)
-        self.btn_check_update.setToolTip("只读查询 GitHub 最新 Release（不上传任何设备或用户信息）")
-        self.btn_check_update.clicked.connect(lambda: self.start_update_check(manual=True))
-        self.lbl_update_status = _label(f"当前版本 v{__version__}", "sans", 9.0, T.SILVER)
-        self.lbl_update_status.setWordWrap(True)
-        self.btn_error_codes = GoldButton("错误码速查", compact=True)
-        self.btn_error_codes.setMinimumWidth(116)
-        self.btn_error_codes.setToolTip(f"对照 SR-xxxx 错误码查询原因与自救步骤：{ERROR_CODES_DOC_URL}")
-        self.btn_error_codes.clicked.connect(self.open_error_codes_doc)
-        self.btn_open_github = GoldButton("项目主页 (GitHub)", compact=True)
-        self.btn_open_github.setMinimumWidth(164)
-        self.btn_open_github.setToolTip(f"在默认浏览器打开官方开源仓库：{GITHUB_REPO_URL}")
-        self.btn_open_github.clicked.connect(self.open_github_repo_page)
-        update_row.addWidget(self.btn_check_update)
-        update_row.addWidget(self.lbl_update_status, 1)
-        update_row.addWidget(self.btn_error_codes)
-        update_row.addWidget(self.btn_open_github)
-        ul.addLayout(update_row)
-
-        mirror_row = QHBoxLayout()
-        mirror_row.setSpacing(10)
-        mirror_row.addWidget(_label("下载加速镜像（选填）", "sans", 8.8, T.MIST))
-        self.edit_update_mirror = QLineEdit()
-        self.edit_update_mirror.setPlaceholderText(
-            "可选 HTTPS 加速前缀或模板，例如 https://your-mirror.example.com/（留空自动多源回退，强制校验 SHA-256）"
+        ul.addWidget(_label("社区资源与版本管理", "serif", 11.5, T.GOLD_HI, bold=True))
+        ul.addWidget(
+            _label(
+                "版本更新检查、加速镜像与一键脱敏诊断包已收纳至「设置 → 更新与诊断」，点击下方按钮可快速前往。",
+                "sans",
+                8.8,
+                T.MIST,
+            )
         )
-        self.edit_update_mirror.setText(self._initial_update_mirror_url)
-        self.edit_update_mirror.setClearButtonEnabled(True)
-        self.edit_update_mirror.editingFinished.connect(self._on_update_mirror_edited)
-        mirror_row.addWidget(self.edit_update_mirror, 1)
-        ul.addLayout(mirror_row)
+        codex_row = QHBoxLayout()
+        codex_row.setSpacing(10)
+        btn_go_update = GoldButton("前往更新与诊断 ›", compact=True)
+        btn_go_update.setMinimumWidth(148)
+        btn_go_update.clicked.connect(lambda: (self._switch_page(_PAGE_SETTINGS), self.settings_tab_bar.setCurrentIndex(4)))
+        codex_row.addWidget(btn_go_update)
+        codex_row.addStretch(1)
+        ul.addLayout(codex_row)
         il.addWidget(update_card)
 
         action_row = QHBoxLayout()
@@ -1796,8 +2432,11 @@ class LauncherWindow(QMainWindow):
 
     # ---------- 状态与交互 ----------
     def _sync_idle_power_mode(self) -> None:
-        """窗口隐藏/最小化时降低后台轮询频率并暂停装饰呼吸灯，切回前台立刻恢复。"""
+        """窗口隐藏/最小化或低配运行减绘期间降低后台轮询频率并暂停装饰呼吸灯，切回前台立刻恢复。"""
         active_ui = self.isVisible() and not self.isMinimized()
+        pause_anim = (not active_ui) or (
+            self._is_running() and self._perf_config.pause_ui_repaint_while_running
+        )
         if hasattr(self, "_timer"):
             target_ms = 2500 if active_ui else 15000
             if self._timer.interval() != target_ms:
@@ -1805,7 +2444,9 @@ class LauncherWindow(QMainWindow):
         if hasattr(self, "step_cards"):
             for card in self.step_cards.values():
                 if hasattr(card, "set_animation_paused"):
-                    card.set_animation_paused(not active_ui)
+                    card.set_animation_paused(pause_anim)
+        if active_ui and not self._is_running():
+            self._flush_deferred_logs()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -1825,9 +2466,28 @@ class LauncherWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        if hasattr(self, "config_drawer"):
+            self.config_drawer.sync_to_parent()
         if hasattr(self, "_grip"):
             root = self.centralWidget()
             self._grip.move(root.width() - self._grip.width() - 2, root.height() - self._grip.height() - 2)
+        if (
+            not self._loading_prefs
+            and self.isVisible()
+            and not self.isMaximized()
+            and not self.isMinimized()
+            and hasattr(self, "_resize_save_timer")
+        ):
+            self._saved_window_w = self.width()
+            self._saved_window_h = self.height()
+            self._resize_save_timer.start()
+
+    def _persist_window_geometry(self) -> None:
+        if self.isMaximized() or self.isMinimized():
+            return
+        self._saved_window_w = self.width()
+        self._saved_window_h = self.height()
+        self._on_prefs_changed()
 
     def selected_step_ids(self) -> list[str]:
         return [s.id for s in DAILY_STEPS if self.step_cards[s.id].isChecked()]
@@ -1954,23 +2614,306 @@ class LauncherWindow(QMainWindow):
     def _on_high_performance_toggled(self, enabled: bool) -> None:
         high = bool(enabled)
         set_performance_mode(high)
+        if not high:
+            release_default_ocr_pool()
+            apply_perf_to_ocr(self._perf_config.ocr_threads)
         self._on_prefs_changed()
         self._append_log(
             "已切换为「高性能识别模式」（多线程并行 OCR / 60fps 捕获 / 极速界面判定与操作）。"
             if high
-            else "已切换为「均衡识别模式」（低占用后台线程）。"
+            else "已关闭「高性能识别模式」并释放并行 OCR 池，恢复当前性能档位线程上限。"
         )
 
     def _on_liquid_glass_toggled(self, enabled: bool) -> None:
         glass = bool(enabled)
         T.set_liquid_glass(glass)
-        self.setStyleSheet(T.stylesheet(liquid_glass=glass))
+        self.setStyleSheet(T.stylesheet(liquid_glass=glass, theme_id=self._theme_id))
         self.setWindowOpacity(0.96 if glass else 1.0)
+        if hasattr(self, "_root_backdrop"):
+            self._root_backdrop.invalidate_cache()
+        if hasattr(self, "_log_overlay") and self._log_overlay is not None:
+            self._log_overlay.update()
         # 触发窗口与全部子控件即时重绘，零重启无缝切换材质
         self.update()
         for child in self.findChildren(QWidget):
+            refresh_fn = getattr(child, "refresh_theme", None)
+            if callable(refresh_fn):
+                try:
+                    refresh_fn()
+                except Exception:
+                    pass
             child.update()
         self._on_prefs_changed()
+
+    def selected_theme_id(self) -> str:
+        return T.normalize_theme_id(getattr(self, "_theme_id", T.DEFAULT_THEME_ID))
+
+    def apply_theme(self, theme_id: str, *, save: bool = True) -> None:
+        """运行期零重启热切换主题：同步色板 Token、QSS、全树标签/富文本、抽屉、悬浮窗与已开子弹窗。"""
+        old_spec = T.current_theme()
+        new_id = T.normalize_theme_id(theme_id)
+        new_spec = T.set_theme(new_id)
+        self._theme_id = new_id
+
+        # 构造旧主题 -> 新主题十六进制色值替换表（用于无损刷新全树 inline style 与富文本）
+        token_fields = (
+            "gold_hi", "gold", "gold_lo", "ivory", "mist", "silver", "silver_lo",
+            "jade", "amber", "crimson", "azure", "royal", "navy", "night", "ink",
+            "log_error", "log_warn", "log_section", "log_live", "log_dry",
+        )
+        hex_map: dict[str, str] = {}
+        for fld in token_fields:
+            old_v = str(getattr(old_spec, fld)).lower()
+            new_v = str(getattr(new_spec, fld))
+            if old_v and old_v not in hex_map:
+                hex_map[old_v] = new_v
+
+        def _remap_hex_colors(text: str) -> str:
+            if not text or "#" not in text or not hex_map:
+                return text
+            import re
+
+            return re.sub(
+                r"#[0-9a-fA-F]{6}",
+                lambda m: hex_map.get(m.group(0).lower(), m.group(0)),
+                text,
+            )
+
+        qss = T.stylesheet(liquid_glass=T.is_liquid_glass(), theme_id=new_id)
+        self.setStyleSheet(qss)
+        if hasattr(self, "_root_backdrop"):
+            self._root_backdrop.invalidate_cache()
+        if hasattr(self, "_title_bar"):
+            self._title_bar.refresh_theme()
+        if hasattr(self, "config_drawer"):
+            self.config_drawer.refresh_theme()
+
+        # 刷新全部主题预览卡片勾选态
+        for tid, card in getattr(self, "theme_cards", {}).items():
+            card.blockSignals(True)
+            card.setChecked(tid == new_id)
+            card.blockSignals(False)
+            card.update()
+
+        # 遍历全窗口树刷新带语义 token 或旧十六进制色值的 QLabel（防止浅色主题残留浅底白字）
+        for lbl in self.findChildren(QLabel):
+            tok = lbl.property("_svhp_color_token")
+            if isinstance(tok, str) and tok:
+                new_col = getattr(T, tok, "")
+                if new_col:
+                    lbl.setStyleSheet(f"color:{new_col}; background: transparent;")
+            else:
+                ss = lbl.styleSheet()
+                if ss and "#" in ss:
+                    new_ss = _remap_hex_colors(ss)
+                    if new_ss != ss:
+                        lbl.setStyleSheet(new_ss)
+            txt = lbl.text()
+            if txt and "color:" in txt and "#" in txt:
+                new_txt = _remap_hex_colors(txt)
+                if new_txt != txt:
+                    lbl.setText(new_txt)
+
+        # 刷新动态状态文字与已打开的悬浮窗 / 子弹窗
+        self._sync_simplified_guard_label()
+        if hasattr(self, "_log_overlay") and self._log_overlay is not None:
+            self._log_overlay.update()
+        if self._env_check_dlg is not None and self._env_check_dlg.isVisible():
+            self._env_check_dlg.setStyleSheet(qss)
+            self._env_check_dlg.update()
+
+        self.update()
+        for child in self.findChildren(QWidget):
+            refresh_fn = getattr(child, "refresh_theme", None)
+            if callable(refresh_fn):
+                try:
+                    refresh_fn()
+                except Exception:
+                    pass
+            child.update()
+        if save and not self._loading_prefs:
+            self._on_prefs_changed()
+
+    def selected_transition_style(self) -> str:
+        if hasattr(self, "combo_transition_style"):
+            return normalize_transition_style(self.combo_transition_style.currentData())
+        return normalize_transition_style(getattr(self, "_transition_style", DEFAULT_TRANSITION_STYLE))
+
+    def _on_transition_style_changed(self) -> None:
+        style = self.selected_transition_style()
+        self._transition_style = style
+        set_global_transition_style(style)
+        if not self._loading_prefs:
+            self._on_prefs_changed()
+
+    def selected_perf_config(self) -> PerfConfig:
+        return normalize_perf_config(getattr(self, "_perf_config", PERF_PRESETS["balanced"]))
+
+    def _toggle_perf_adv(self) -> None:
+        if not hasattr(self, "perf_adv_panel"):
+            return
+        vis = not self.perf_adv_panel.isVisible()
+        self.perf_adv_panel.setVisible(vis)
+        self.btn_toggle_perf_adv.setText("收起高级微调 ▴" if vis else "高级性能微调 ▾")
+
+    def _sync_perf_widgets_from_config(self, cfg: PerfConfig) -> None:
+        if not hasattr(self, "cb_perf_disable_anim"):
+            return
+        prev_loading = self._loading_prefs
+        self._loading_prefs = True
+        try:
+            self.cb_perf_disable_anim.setChecked(cfg.disable_animations)
+            self.cb_perf_disable_glass.setChecked(cfg.disable_glass)
+            self.cb_perf_pause_repaint.setChecked(cfg.pause_ui_repaint_while_running)
+            self.cb_perf_below_normal.setChecked(cfg.below_normal_priority)
+            self.cb_perf_remote_low_bw.setChecked(cfg.remote_view_low_bandwidth)
+            self.spin_perf_overlay_throttle.setValue(cfg.overlay_throttle_ms)
+            self.spin_perf_idle_unload.setValue(cfg.idle_unload_ocr_min)
+
+            ti = self.combo_perf_ocr_threads.findData(cfg.ocr_threads)
+            if ti >= 0:
+                self.combo_perf_ocr_threads.setCurrentIndex(ti)
+            pi = min(
+                range(self.combo_perf_poll_scale.count()),
+                key=lambda i: abs(float(self.combo_perf_poll_scale.itemData(i)) - cfg.poll_interval_scale),
+            )
+            self.combo_perf_poll_scale.setCurrentIndex(pi)
+            ri = self.combo_perf_radar_fps.findData(cfg.radar_fps_tier)
+            if ri >= 0:
+                self.combo_perf_radar_fps.setCurrentIndex(ri)
+
+            name_map = dict(PERF_PROFILE_LABELS)
+            name_map["custom"] = "自定义微调"
+            self.lbl_perf_profile_badge.setText(f"当前档位：{name_map.get(cfg.profile, cfg.profile)} ({cfg.profile})")
+            for pkey, btn in getattr(self, "perf_profile_btns", {}).items():
+                btn.primary = pkey == cfg.profile
+                btn.update()
+            if hasattr(self, "low_spec_hint_bar"):
+                self.low_spec_hint_bar.setVisible(bool(getattr(self, "_hw_is_low_spec", False)) and cfg.profile != "low_spec")
+        finally:
+            self._loading_prefs = prev_loading
+
+    def apply_perf_profile(self, profile: str, *, save: bool = True) -> PerfConfig:
+        """一键套用三档性能预设（quality / balanced / low_spec）并即时下发生效。"""
+        cfg = perf_preset(profile)
+        return self.apply_perf_config(cfg, save=save)
+
+    def apply_perf_config(self, cfg: PerfConfig, *, save: bool = True) -> PerfConfig:
+        """即时应用性能配置（零功能删减：同步渲染、动效、悬浮窗节流、OCR 线程、空闲回收、远程省流与雷达帧率）。"""
+        norm = normalize_perf_config(cfg)
+        self._perf_config = norm
+        self._sync_perf_widgets_from_config(norm)
+
+        # 1) 动效与液态玻璃联动
+        if norm.disable_animations:
+            self._transition_style = "none"
+            set_global_transition_style("none")
+            if hasattr(self, "combo_transition_style"):
+                idx = self.combo_transition_style.findData("none")
+                if idx >= 0:
+                    self.combo_transition_style.blockSignals(True)
+                    self.combo_transition_style.setCurrentIndex(idx)
+                    self.combo_transition_style.blockSignals(False)
+        elif self._transition_style == "none" and norm.profile in ("quality", "balanced"):
+            self._transition_style = DEFAULT_TRANSITION_STYLE
+            set_global_transition_style(DEFAULT_TRANSITION_STYLE)
+            if hasattr(self, "combo_transition_style"):
+                idx = self.combo_transition_style.findData(DEFAULT_TRANSITION_STYLE)
+                if idx >= 0:
+                    self.combo_transition_style.blockSignals(True)
+                    self.combo_transition_style.setCurrentIndex(idx)
+                    self.combo_transition_style.blockSignals(False)
+
+        if norm.disable_glass and T.is_liquid_glass():
+            T.set_liquid_glass(False)
+            self.setWindowOpacity(1.0)
+            self.setStyleSheet(T.stylesheet(liquid_glass=False, theme_id=self._theme_id))
+            if hasattr(self, "cb_liquid_glass"):
+                self.cb_liquid_glass.blockSignals(True)
+                self.cb_liquid_glass.setChecked(False)
+                self.cb_liquid_glass.blockSignals(False)
+            if hasattr(self, "_root_backdrop"):
+                self._root_backdrop.invalidate_cache()
+
+        # 2) 低配极速自动关闭高配并行 OCR 池，避免抢占核心与常驻内存
+        if norm.profile == "low_spec":
+            if is_high_performance_mode():
+                set_performance_mode(False)
+                release_default_ocr_pool()
+            if hasattr(self, "cb_high_performance") and self.cb_high_performance.isChecked():
+                self.cb_high_performance.blockSignals(True)
+                self.cb_high_performance.setChecked(False)
+                self.cb_high_performance.blockSignals(False)
+
+        # 3) OCR/OpenCV 线程限流、悬浮窗节流、远程看板省流、雷达推荐帧率
+        apply_perf_to_ocr(norm.ocr_threads)
+        if hasattr(self, "_log_overlay") and self._log_overlay is not None:
+            self._log_overlay.set_throttle_ms(norm.overlay_throttle_ms)
+        if hasattr(self, "_remote_view_server") and self._remote_view_server is not None:
+            self._remote_view_server.set_low_bandwidth(norm.remote_view_low_bandwidth)
+        if hasattr(self, "_activities_page"):
+            radar_panel = self._activities_page.get_panel("map_radar")
+            if radar_panel is not None and hasattr(radar_panel, "controller"):
+                try:
+                    radar_panel.controller.radar_fps_tier = norm.radar_fps_tier
+                    if hasattr(radar_panel, "combo_radar_fps"):
+                        fi = radar_panel.combo_radar_fps.findData(norm.radar_fps_tier)
+                        if fi >= 0:
+                            radar_panel.combo_radar_fps.blockSignals(True)
+                            radar_panel.combo_radar_fps.setCurrentIndex(fi)
+                            radar_panel.combo_radar_fps.blockSignals(False)
+                except Exception:
+                    pass
+
+        self._reschedule_idle_ocr_timer()
+        self._sync_idle_power_mode()
+        if save and not self._loading_prefs:
+            self._on_prefs_changed()
+        return norm
+
+    def _on_perf_adv_changed(self) -> None:
+        if self._loading_prefs or not hasattr(self, "cb_perf_disable_anim"):
+            return
+        raw = PerfConfig(
+            profile="custom",
+            disable_animations=self.cb_perf_disable_anim.isChecked(),
+            disable_glass=self.cb_perf_disable_glass.isChecked(),
+            pause_ui_repaint_while_running=self.cb_perf_pause_repaint.isChecked(),
+            overlay_throttle_ms=int(self.spin_perf_overlay_throttle.value()),
+            below_normal_priority=self.cb_perf_below_normal.isChecked(),
+            ocr_threads=int(self.combo_perf_ocr_threads.currentData() or 2),
+            poll_interval_scale=float(self.combo_perf_poll_scale.currentData() or 1.0),
+            idle_unload_ocr_min=int(self.spin_perf_idle_unload.value()),
+            radar_fps_tier=str(self.combo_perf_radar_fps.currentData() or "balanced"),
+            remote_view_low_bandwidth=self.cb_perf_remote_low_bw.isChecked(),
+        )
+        self.apply_perf_config(raw, save=True)
+
+    def _reschedule_idle_ocr_timer(self) -> None:
+        if not hasattr(self, "_idle_ocr_timer"):
+            return
+        mins = int(self._perf_config.idle_unload_ocr_min)
+        if mins > 0 and not self._is_running():
+            self._idle_ocr_timer.start(mins * 60 * 1000)
+        else:
+            self._idle_ocr_timer.stop()
+
+    def _on_idle_unload_ocr(self) -> None:
+        if self._is_running() or int(self._perf_config.idle_unload_ocr_min) <= 0:
+            return
+        if unload_default_ocr():
+            self._append_log("空闲超时已自动卸载 OCR 实例回收内存（下次执行任务将自动秒级重载）。")
+
+    def _flush_deferred_logs(self) -> None:
+        if not getattr(self, "_deferred_log_html", None):
+            return
+        batch = list(self._deferred_log_html)
+        self._deferred_log_html.clear()
+        for view in (self.log_brief, self.log_full):
+            for html_line in batch:
+                view.appendHtml(html_line)
+            sb = view.verticalScrollBar()
+            sb.setValue(sb.maximum())
 
     def _sync_simplified_guard_label(self) -> None:
         if not hasattr(self, "lbl_simplified_guard"):
@@ -2074,6 +3017,12 @@ class LauncherWindow(QMainWindow):
                 if hasattr(self, "cb_high_performance")
                 else self._initial_high_performance_mode
             ),
+            theme_id=self.selected_theme_id(),
+            transition_style=self.selected_transition_style(),
+            window_width=self._saved_window_w,
+            window_height=self._saved_window_h,
+            sidebar_collapsed=bool(self._sidebar_collapsed),
+            perf=self.selected_perf_config(),
         )
 
     def selected_capture_mode(self) -> str:
@@ -2143,6 +3092,9 @@ class LauncherWindow(QMainWindow):
 
         self._check_stamina_overflow_warning(rec, now=now)
         self._update_tray_tooltip(rec)
+        if hasattr(self, "lbl_side_stamina_now") and hasattr(self, "lbl_side_stamina_full"):
+            self.lbl_side_stamina_now.setText(self.tile_stamina_now.value)
+            self.lbl_side_stamina_full.setText(self.tile_stamina_full.value)
         with self._rv_lock:
             self._rv_state["stamina_now"] = self.tile_stamina_now.lbl_val.text() if hasattr(self.tile_stamina_now, "lbl_val") else (
                 f"约 {rec.estimated_now} / {rec.cap}" if rec.has_record else "待记录"
@@ -2177,6 +3129,30 @@ class LauncherWindow(QMainWindow):
         else:
             self.lbl_resume.setText(f"今日已完成 {done_count} 项日常，可跳过已完成项继续")
         self.resume_bar.setVisible(True)
+
+    def refresh_weekly_progress_bar(self) -> None:
+        if not hasattr(self, "weekly_task_checks"):
+            return
+        rh = self.selected_daily_reset_hour() if hasattr(self, "combo_daily_reset_hour") else DEFAULT_DAILY_RESET_HOUR
+        prog = load_weekly_progress(self._weekly_progress_path, reset_hour=rh)
+        if hasattr(self, "lbl_weekly_prog_title"):
+            done_n = sum(1 for k, _ in WEEKLY_TASK_SPECS if prog.is_done(k))
+            self.lbl_weekly_prog_title.setText(f"本周周常 {prog.week_key}（{done_n}/{len(WEEKLY_TASK_SPECS)}）")
+        for wk_key, cb in self.weekly_task_checks.items():
+            cb.blockSignals(True)
+            cb.setChecked(prog.is_done(wk_key))
+            cb.blockSignals(False)
+
+    def _on_weekly_task_toggled(self, weekly_key: str, checked: bool) -> None:
+        rh = self.selected_daily_reset_hour() if hasattr(self, "combo_daily_reset_hour") else DEFAULT_DAILY_RESET_HOUR
+        mark_weekly_task_done(weekly_key, done=bool(checked), path=self._weekly_progress_path, reset_hour=rh)
+        self.refresh_weekly_progress_bar()
+
+    def reset_weekly_progress_ui(self) -> None:
+        rh = self.selected_daily_reset_hour() if hasattr(self, "combo_daily_reset_hour") else DEFAULT_DAILY_RESET_HOUR
+        reset_weekly_progress(self._weekly_progress_path, reset_hour=rh)
+        self.refresh_weekly_progress_bar()
+        self._append_log("已重置本周周常完成进度。")
 
     def reset_today_progress(self) -> None:
         if self._is_running():
@@ -2386,7 +3362,12 @@ class LauncherWindow(QMainWindow):
         checked = (
             list(items)
             if items is not None
-            else run_environment_check(launcher_path=self._launcher_path or None)
+            else run_environment_check(
+                launcher_path=self._launcher_path or None,
+                capture_mode=self.selected_capture_mode() if hasattr(self, "selected_capture_mode") else "auto",
+                perf_profile=self.selected_perf_config().profile,
+                theme_id=getattr(self, "_theme_id", "victorian_gold"),
+            )
         )
         if self._env_check_dlg is not None:
             try:
@@ -2423,6 +3404,65 @@ class LauncherWindow(QMainWindow):
             cb.setText(summary)
         self._append_log("已复制脱敏诊断摘要到剪贴板（不含 UID 与用户名路径），可直接粘贴至 GitHub Issue。")
         return summary
+
+    def export_diagnostic_bundle_ui(
+        self,
+        *,
+        output_path: Path | None = None,
+        prompt_open: bool = True,
+    ) -> Path | None:
+        """一键导出脱敏诊断包（.zip），完成后可选在资源管理器中定位该文件。"""
+        capture_mode = self.selected_capture_mode() if hasattr(self, "selected_capture_mode") else "auto"
+        theme_id = getattr(self, "_theme_id", "victorian_gold")
+        logs_dir = getattr(self._session_log, "_dir", None)
+        try:
+            env_items = run_environment_check(
+                launcher_path=self._launcher_path or None,
+                capture_mode=capture_mode,
+                perf_profile=self.selected_perf_config().profile,
+                theme_id=theme_id,
+            )
+            bundle_path = export_diagnostic_bundle(
+                output_path=output_path,
+                data_dir=self._prefs_path.parent,
+                logs_dir=logs_dir,
+                diagnostics_dir=DIAGNOSTICS_DIR,
+                env_items=env_items,
+                extra_summary={
+                    "捕获模式": capture_mode,
+                    "性能档位": self.selected_perf_config().profile,
+                    "当前主题": theme_id,
+                    "液态玻璃": "开启" if T.is_liquid_glass() else "关闭",
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._append_log(f"导出脱敏诊断包失败：{exc}", logging.ERROR)
+            if prompt_open and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                show_warning(self, "导出诊断包失败", f"未能生成脱敏诊断包：{exc}")
+            return None
+
+        self._append_log(f"已导出脱敏诊断包（不含推送密钥与 API Key）：{bundle_path}")
+        if prompt_open and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            if show_confirm(
+                self,
+                "脱敏诊断包已导出",
+                f"已生成脱敏诊断包：\n{bundle_path}\n\n"
+                "包内仅含环境体检、脱敏日志、已遮挡 UID 的最近快照及脱敏配置摘要（不含推送密钥与 API Key）。\n"
+                "是否在资源管理器中打开并定位该文件？",
+                ok_text="打开所在位置",
+                cancel_text="稍后再看",
+                tone="info",
+            ):
+                if sys.platform == "win32":
+                    import subprocess
+
+                    try:
+                        subprocess.Popen(["explorer", f"/select,{bundle_path}"])
+                    except OSError:
+                        QDesktopServices.openUrl(QUrl.fromLocalFile(str(bundle_path.parent)))
+                else:
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(str(bundle_path.parent)))
+        return bundle_path
 
     def _sync_sub_q_checks(self) -> None:
         main_slot = int(self.combo_main_slot.currentData() or 1)
@@ -3219,9 +4259,13 @@ class LauncherWindow(QMainWindow):
         self._switch_page(_PAGE_ACTIVITIES)
 
     def quit_application(self) -> None:
-        """彻底关闭并退出程序（绕过「关闭时最小化到托盘」拦截）。"""
+        """彻底关闭并退出程序（绕过「关闭时最小化到托盘」拦截，确保隐藏/托盘态也能退出事件循环）。"""
         self._force_quit = True
         self.close()
+        self._session_log.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _update_tray_tooltip(self, rec=None) -> None:
         if self._tray is None:
@@ -3611,13 +4655,13 @@ class LauncherWindow(QMainWindow):
         exit_after = self._cli_exit_after
         self._cli_exit_after = False
         self._cli_no_countdown = False
+        self._cli_close_game_on_error = False
         run_label = self._active_run_label or "日常"
         is_trial = self._active_run_is_trial
         skip_notify = self._active_run_skip_notify
         self._active_run_label = "日常"
         self._active_run_is_trial = False
         self._active_run_skip_notify = False
-        self._append_log(f"命令行自动启动中止：{message}", logging.ERROR)
         self._dispatch_remote_run_report(
             ok=False,
             msg=message,
@@ -3627,6 +4671,8 @@ class LauncherWindow(QMainWindow):
             skip_notify=skip_notify,
             sync_wait=bool(exit_after),
         )
+        # 在远程战报推送完毕后再写入 [SVHP:ERROR] 终结哨兵，避免 AUTO-MAS 提前强杀中断推送
+        self._append_log(f"=== [SVHP:ERROR] 命令行自动启动中止：{message} ===", logging.ERROR)
         if exit_after:
             QTimer.singleShot(300, self.quit_application)
 
@@ -3646,6 +4692,7 @@ class LauncherWindow(QMainWindow):
         self._cli_run_active = True
         self._cli_exit_after = bool(opts.exit_after)
         self._cli_no_countdown = bool(opts.no_countdown)
+        self._cli_close_game_on_error = bool(opts.close_game_on_error)
         self._active_run_is_trial = bool(opts.is_trial)
         self._active_run_skip_notify = bool(opts.skip_notify)
         self._active_run_label = (
@@ -3678,6 +4725,7 @@ class LauncherWindow(QMainWindow):
             self._auto_start_timer = timer
             timer.start()
         else:
+            self._append_log(f"检测到命令行自动启动参数：立即执行 {target_desc}…")
             QTimer.singleShot(0, lambda o=opts: self.start_cli_auto_run(o))
 
     def start_cli_auto_run(self, opts: LaunchOptions) -> bool:
@@ -3691,44 +4739,51 @@ class LauncherWindow(QMainWindow):
         self._cli_run_active = True
         self._cli_exit_after = bool(opts.exit_after)
         self._cli_no_countdown = bool(opts.no_countdown)
+        self._cli_close_game_on_error = bool(opts.close_game_on_error)
         self._active_run_is_trial = bool(opts.is_trial)
         self._active_run_skip_notify = bool(opts.skip_notify)
         self._active_run_label = (
             f"方案「{opts.pipeline}」" if opts.run_mode == "pipeline" and opts.pipeline else ("任务编排" if opts.run_mode == "pipeline" else "日常")
         )
 
-        if opts.run_mode == "pipeline":
-            self._switch_page(_PAGE_PIPELINE)
-            if opts.pipeline:
-                matched = self.pipeline_panel.select_profile_by_query(opts.pipeline)
-                if matched is None:
-                    avail = "、".join(self.pipeline_panel.profile_names())
-                    self._finish_cli_preflight_error(
-                        f"未找到名为「{opts.pipeline}」的任务编排方案（当前可用：{avail}）",
-                        code=EXIT_BAD_ARGS,
-                    )
-                    return False
-            return self.start_pipeline_run(
+        try:
+            if opts.run_mode == "pipeline":
+                self._switch_page(_PAGE_PIPELINE)
+                if opts.pipeline:
+                    matched = self.pipeline_panel.select_profile_by_query(opts.pipeline)
+                    if matched is None:
+                        avail = "、".join(self.pipeline_panel.profile_names())
+                        self._finish_cli_preflight_error(
+                            f"未找到名为「{opts.pipeline}」的任务编排方案（当前可用：{avail}）",
+                            code=EXIT_BAD_ARGS,
+                        )
+                        return False
+                return self.start_pipeline_run(
+                    unattended=True,
+                    no_launch=opts.no_launch,
+                    post_action_override=opts.after,
+                    no_countdown=opts.no_countdown,
+                    exit_after=opts.exit_after,
+                    close_game_on_error=opts.close_game_on_error,
+                    is_trial=opts.is_trial,
+                    skip_notify=opts.skip_notify,
+                )
+
+            self._switch_page(_PAGE_ITINERARY)
+            return self.start_run(
+                resume=opts.resume,
                 unattended=True,
                 no_launch=opts.no_launch,
                 post_action_override=opts.after,
                 no_countdown=opts.no_countdown,
                 exit_after=opts.exit_after,
+                close_game_on_error=opts.close_game_on_error,
                 is_trial=opts.is_trial,
                 skip_notify=opts.skip_notify,
             )
-
-        self._switch_page(_PAGE_ITINERARY)
-        return self.start_run(
-            resume=opts.resume,
-            unattended=True,
-            no_launch=opts.no_launch,
-            post_action_override=opts.after,
-            no_countdown=opts.no_countdown,
-            exit_after=opts.exit_after,
-            is_trial=opts.is_trial,
-            skip_notify=opts.skip_notify,
-        )
+        except Exception as exc:  # noqa: BLE001
+            self._finish_cli_preflight_error(f"自动启动预检异常：{exc}", code=EXIT_ERROR)
+            return False
 
     def _is_running(self) -> bool:
         return self._worker is not None and self._worker.is_alive()
@@ -3824,6 +4879,10 @@ class LauncherWindow(QMainWindow):
             card.setEnabled(not running)
         if hasattr(self, "_activities_page"):
             self._activities_page.set_auto_busy(running)
+        if not running:
+            self._flush_deferred_logs()
+        self._reschedule_idle_ocr_timer()
+        self._sync_idle_power_mode()
 
     def start_run(
         self,
@@ -3834,6 +4893,7 @@ class LauncherWindow(QMainWindow):
         post_action_override: str | None = None,
         no_countdown: bool = False,
         exit_after: bool = False,
+        close_game_on_error: bool = False,
         is_trial: bool = False,
         skip_notify: bool = False,
     ) -> bool:
@@ -3914,6 +4974,7 @@ class LauncherWindow(QMainWindow):
         self._cli_run_active = bool(unattended)
         self._cli_exit_after = bool(exit_after)
         self._cli_no_countdown = bool(no_countdown)
+        self._cli_close_game_on_error = bool(unattended and close_game_on_error)
         orig_fg = get_foreground_window()
         launcher_path = self._launcher_path or None
         post_action = (
@@ -3998,42 +5059,46 @@ class LauncherWindow(QMainWindow):
         source = None
         gw = None
         succeeded = False
+        perf = self.selected_perf_config()
         try:
-            stop_check = lambda: self._stop_event.is_set() or is_stop_hotkey_pressed()
-            gw = self._acquire_game_window(launcher_path, no_launch=no_launch, stop_check=stop_check)
-            source = open_window_source(gw.hwnd, prefer=self._preferred_capture_backend(), guard_dir=self._prefs_path.parent)
-            backend = Win32Input(hwnd=gw.hwnd, auto_foreground=True, background_keys=True)
-            ctx = BotContext(
-                source,
-                input_backend=backend,
-                dry_run=False,
-                stop_check=stop_check,
-                ensure_foreground=lambda: bring_to_foreground(gw.hwnd),
-            )
-            self._active_bot_ctx = ctx
-            summary = run_daily_steps(
-                ctx,
-                step_ids=step_ids,
-                on_step=self._bridge.step_state.emit,
-                on_world_ready=self._bridge.world_ready.emit,
-                auto_enter_world=True,
-                stamina_target=stamina_target,
-                stamina_queue=stamina_queue or None,
-                combat_config=combat_cfg,
-                gift_config=gift_cfg,
-                progress_path=self._progress_path,
-                ledger_path=self._ledger_path,
-                resume=resume,
-                ensure_simplified_setup=need_simplified_check,
-                on_simplified_checked=self._bridge.simplified_checked.emit,
-                retry_failed_step=retry_failed_step,
-                daily_reset_hour=daily_reset_hour,
-            )
-            succeeded = True
-            if close_after:
-                self._bridge.log_line.emit("日常已完成，正在按设置关闭《白银之城》游戏窗口……", logging.INFO)
-                close_window_gracefully(gw.hwnd, pid=gw.pid)
-            self._bridge.finished.emit(True, summary)
+            with process_priority_guard(below_normal=perf.below_normal_priority):
+                stop_check = lambda: self._stop_event.is_set() or is_stop_hotkey_pressed()
+                gw = self._acquire_game_window(launcher_path, no_launch=no_launch, stop_check=stop_check)
+                source = open_window_source(gw.hwnd, prefer=self._preferred_capture_backend(), guard_dir=self._prefs_path.parent)
+                backend = Win32Input(hwnd=gw.hwnd, auto_foreground=True, background_keys=True)
+                ctx = BotContext(
+                    source,
+                    input_backend=backend,
+                    dry_run=False,
+                    stop_check=stop_check,
+                    ensure_foreground=lambda: bring_to_foreground(gw.hwnd),
+                    poll_interval_scale=perf.poll_interval_scale,
+                )
+                self._active_bot_ctx = ctx
+                summary = run_daily_steps(
+                    ctx,
+                    step_ids=step_ids,
+                    on_step=self._bridge.step_state.emit,
+                    on_world_ready=self._bridge.world_ready.emit,
+                    auto_enter_world=True,
+                    stamina_target=stamina_target,
+                    stamina_queue=stamina_queue or None,
+                    combat_config=combat_cfg,
+                    gift_config=gift_cfg,
+                    progress_path=self._progress_path,
+                    weekly_progress_path=self._weekly_progress_path,
+                    ledger_path=self._ledger_path,
+                    resume=resume,
+                    ensure_simplified_setup=need_simplified_check,
+                    on_simplified_checked=self._bridge.simplified_checked.emit,
+                    retry_failed_step=retry_failed_step,
+                    daily_reset_hour=daily_reset_hour,
+                )
+                succeeded = True
+                if close_after:
+                    self._bridge.log_line.emit("日常已完成，正在按设置关闭《白银之城》游戏窗口……", logging.INFO)
+                    close_window_gracefully(gw.hwnd, pid=gw.pid)
+                self._bridge.finished.emit(True, summary)
         except (StopRequested, TaskTimeoutError, CaptureError, RuntimeError) as exc:
             self._bridge.finished.emit(
                 False,
@@ -4065,6 +5130,7 @@ class LauncherWindow(QMainWindow):
         post_action_override: str | None = None,
         no_countdown: bool = False,
         exit_after: bool = False,
+        close_game_on_error: bool = False,
         is_trial: bool = False,
         skip_notify: bool = False,
     ) -> bool:
@@ -4145,6 +5211,7 @@ class LauncherWindow(QMainWindow):
         self._cli_run_active = bool(unattended)
         self._cli_exit_after = bool(exit_after)
         self._cli_no_countdown = bool(no_countdown)
+        self._cli_close_game_on_error = bool(unattended and close_game_on_error)
         orig_fg = get_foreground_window()
         launcher_path = self._launcher_path or None
         post_action = (
@@ -4239,44 +5306,48 @@ class LauncherWindow(QMainWindow):
         source = None
         gw = None
         succeeded = False
+        perf = self.selected_perf_config()
         try:
-            stop_check = lambda: self._stop_event.is_set() or is_stop_hotkey_pressed()
-            gw = self._acquire_game_window(launcher_path, no_launch=no_launch, stop_check=stop_check)
-            source = open_window_source(gw.hwnd, prefer=self._preferred_capture_backend(), guard_dir=self._prefs_path.parent)
-            backend = Win32Input(hwnd=gw.hwnd, auto_foreground=True, background_keys=True)
-            ctx = BotContext(
-                source,
-                input_backend=backend,
-                dry_run=False,
-                stop_check=stop_check,
-                ensure_foreground=lambda: bring_to_foreground(gw.hwnd),
-            )
-            self._active_bot_ctx = ctx
-            summary = run_pipeline(
-                ctx,
-                items,
-                profile_name=profile_name,
-                on_item=self._bridge.pipeline_item_state.emit,
-                on_world_ready=self._bridge.world_ready.emit,
-                auto_enter_world=True,
-                stamina_target=stamina_target,
-                stamina_queue=stamina_queue or None,
-                combat_config=combat_cfg,
-                gift_config=gift_cfg,
-                progress_path=self._progress_path,
-                ledger_path=self._ledger_path,
-                data_dir=self._prefs_path.parent,
-                resume=False,
-                ensure_simplified_setup=need_simplified_check,
-                on_simplified_checked=self._bridge.simplified_checked.emit,
-                retry_failed_step=retry_failed_step,
-                daily_reset_hour=daily_reset_hour,
-            )
-            succeeded = True
-            if close_after:
-                self._bridge.log_line.emit("自由方案已完成，正在按设置关闭《白银之城》游戏窗口……", logging.INFO)
-                close_window_gracefully(gw.hwnd, pid=gw.pid)
-            self._bridge.finished.emit(True, summary)
+            with process_priority_guard(below_normal=perf.below_normal_priority):
+                stop_check = lambda: self._stop_event.is_set() or is_stop_hotkey_pressed()
+                gw = self._acquire_game_window(launcher_path, no_launch=no_launch, stop_check=stop_check)
+                source = open_window_source(gw.hwnd, prefer=self._preferred_capture_backend(), guard_dir=self._prefs_path.parent)
+                backend = Win32Input(hwnd=gw.hwnd, auto_foreground=True, background_keys=True)
+                ctx = BotContext(
+                    source,
+                    input_backend=backend,
+                    dry_run=False,
+                    stop_check=stop_check,
+                    ensure_foreground=lambda: bring_to_foreground(gw.hwnd),
+                    poll_interval_scale=perf.poll_interval_scale,
+                )
+                self._active_bot_ctx = ctx
+                summary = run_pipeline(
+                    ctx,
+                    items,
+                    profile_name=profile_name,
+                    on_item=self._bridge.pipeline_item_state.emit,
+                    on_world_ready=self._bridge.world_ready.emit,
+                    auto_enter_world=True,
+                    stamina_target=stamina_target,
+                    stamina_queue=stamina_queue or None,
+                    combat_config=combat_cfg,
+                    gift_config=gift_cfg,
+                    progress_path=self._progress_path,
+                    weekly_progress_path=self._weekly_progress_path,
+                    ledger_path=self._ledger_path,
+                    data_dir=self._prefs_path.parent,
+                    resume=False,
+                    ensure_simplified_setup=need_simplified_check,
+                    on_simplified_checked=self._bridge.simplified_checked.emit,
+                    retry_failed_step=retry_failed_step,
+                    daily_reset_hour=daily_reset_hour,
+                )
+                succeeded = True
+                if close_after:
+                    self._bridge.log_line.emit("自由方案已完成，正在按设置关闭《白银之城》游戏窗口……", logging.INFO)
+                    close_window_gracefully(gw.hwnd, pid=gw.pid)
+                self._bridge.finished.emit(True, summary)
         except (StopRequested, TaskTimeoutError, CaptureError, RuntimeError) as exc:
             self._bridge.finished.emit(
                 False,
@@ -4356,28 +5427,31 @@ class LauncherWindow(QMainWindow):
         source = None
         gw = None
         ctx = None
+        perf = self.selected_perf_config()
         try:
-            stop_check = lambda: self._stop_event.is_set() or is_stop_hotkey_pressed()
-            gw = ensure_game_running(launcher_path, stop_check=stop_check)
-            source = open_window_source(gw.hwnd, prefer=self._preferred_capture_backend(), guard_dir=self._prefs_path.parent)
-            backend = Win32Input(hwnd=gw.hwnd, auto_foreground=True, background_keys=True)
-            ctx = BotContext(
-                source,
-                input_backend=backend,
-                dry_run=False,
-                stop_check=stop_check,
-                ensure_foreground=lambda: bring_to_foreground(gw.hwnd),
-            )
-            self._active_bot_ctx = ctx
-            with self._rv_lock:
-                self._rv_state["running"] = True
-                self._rv_state["status_text"] = "运行中"
-                self._rv_state["task_label"] = name
-                self._rv_state["started_at"] = self._run_started_at
-                self._rv_state["last_error_code"] = ""
-                self._rv_state["steps"] = [{"id": activity_id, "name": name, "state": "running", "detail": ""}]
-            summary = fn(ctx)
-            self._bridge.auto_activity_done.emit(True, str(summary or "已完成"), on_done)
+            with process_priority_guard(below_normal=perf.below_normal_priority):
+                stop_check = lambda: self._stop_event.is_set() or is_stop_hotkey_pressed()
+                gw = ensure_game_running(launcher_path, stop_check=stop_check)
+                source = open_window_source(gw.hwnd, prefer=self._preferred_capture_backend(), guard_dir=self._prefs_path.parent)
+                backend = Win32Input(hwnd=gw.hwnd, auto_foreground=True, background_keys=True)
+                ctx = BotContext(
+                    source,
+                    input_backend=backend,
+                    dry_run=False,
+                    stop_check=stop_check,
+                    ensure_foreground=lambda: bring_to_foreground(gw.hwnd),
+                    poll_interval_scale=perf.poll_interval_scale,
+                )
+                self._active_bot_ctx = ctx
+                with self._rv_lock:
+                    self._rv_state["running"] = True
+                    self._rv_state["status_text"] = "运行中"
+                    self._rv_state["task_label"] = name
+                    self._rv_state["started_at"] = self._run_started_at
+                    self._rv_state["last_error_code"] = ""
+                    self._rv_state["steps"] = [{"id": activity_id, "name": name, "state": "running", "detail": ""}]
+                summary = fn(ctx)
+                self._bridge.auto_activity_done.emit(True, str(summary or "已完成"), on_done)
         except (StopRequested, TaskTimeoutError, CaptureError, RuntimeError) as exc:
             if ctx is not None and isinstance(exc, (TaskTimeoutError, RuntimeError)) and not isinstance(exc, StopRequested):
                 stats = ctx.ocr.cache_stats() if hasattr(ctx.ocr, "cache_stats") else None
@@ -4462,13 +5536,14 @@ class LauncherWindow(QMainWindow):
             self._cli_run_active = False
             self._cli_exit_after = False
             self._cli_no_countdown = False
+            self._cli_close_game_on_error = False
             self._active_run_is_trial = False
             self._active_run_skip_notify = False
             self._exit_code = EXIT_USER_STOP
             self.btn_stop.setEnabled(False)
             if hasattr(self, "btn_pipeline_stop"):
                 self.btn_pipeline_stop.setEnabled(False)
-            self._append_log("已取消定时自动出发等待。", logging.WARNING)
+            self._append_log("=== [SVHP:STOPPED] 已取消定时自动出发等待。 ===", logging.WARNING)
             return
         self._stop_event.set()
         self._append_log("已请求停止，等待当前步骤安全退出……", logging.WARNING)
@@ -4521,6 +5596,18 @@ class LauncherWindow(QMainWindow):
                 )
             )
 
+    def _close_game_windows_on_error(self) -> int:
+        """按 --close-game-on-error 安全关闭当前检测到的《白银之城》游戏窗口（绝不触发休眠/熄屏）。"""
+        wins = list(find_game_windows(include_minimized=True) or [])
+        closed = 0
+        for gw in wins:
+            try:
+                close_window_gracefully(gw.hwnd, pid=gw.pid)
+                closed += 1
+            except Exception as exc:  # noqa: BLE001
+                self._append_log(f"关闭游戏窗口失败（已忽略）：{exc}", logging.WARNING)
+        return closed
+
     def _on_finished(self, ok: bool, msg: str) -> None:
         elapsed_s = 0.0
         elapsed_suffix = ""
@@ -4530,10 +5617,7 @@ class LauncherWindow(QMainWindow):
             self._run_started_at = None
         is_user_stop = (not ok) and (extract_error_code(msg) == "SR-9001")
         lvl = logging.INFO if ok else (logging.WARNING if is_user_stop else logging.ERROR)
-        self._append_log(
-            f"=== {'行程完成' if ok else '已停止'}{elapsed_suffix}：{msg} ===",
-            lvl,
-        )
+        sentinel = "[SVHP:SUCCESS]" if ok else ("[SVHP:STOPPED]" if is_user_stop else "[SVHP:ERROR]")
         self._log_overlay.end_session(ok, f"{'行程完成' if ok else '已停止'}{elapsed_suffix}：{msg}")
         for card in self.step_cards.values():
             if card.state == "running":
@@ -4555,9 +5639,11 @@ class LauncherWindow(QMainWindow):
         cli_active = self._cli_run_active
         cli_exit_after = self._cli_exit_after
         cli_no_countdown = self._cli_no_countdown
+        cli_close_game_on_error = self._cli_close_game_on_error
         self._cli_run_active = False
         self._cli_exit_after = False
         self._cli_no_countdown = False
+        self._cli_close_game_on_error = False
         self._exit_code = EXIT_OK if ok else (EXIT_USER_STOP if is_user_stop else EXIT_ERROR)
         with self._rv_lock:
             self._rv_state["running"] = False
@@ -4567,9 +5653,10 @@ class LauncherWindow(QMainWindow):
         self._set_running(False)
         self._notify_run_finished(ok, msg, task_label=run_label, elapsed_suffix=elapsed_suffix)
         self.refresh_resume_banner()
+        self.refresh_weekly_progress_bar()
         self.refresh_ledger_stats()
         self.refresh_status()
-        # 若即将执行退出/熄屏/休眠或 --exit-after，在收尾之前同步等待远程推送完成（上限 <= 8s，失败不阻塞）
+        # 若即将执行退出/熄屏/休眠或 --exit-after，在写入终结哨兵与收尾之前同步等待远程推送完成（上限 <= 8s）
         need_sync_notify = bool(
             (ok and post_action in ("close_game_and_app", "turn_off_display", "sleep_pc"))
             or (cli_active and cli_exit_after)
@@ -4587,6 +5674,23 @@ class LauncherWindow(QMainWindow):
             skip_notify=run_skip_notify,
             sync_wait=need_sync_notify,
             sync_deadline_s=max(2.0, 8.0 - waited_progress),
+        )
+        if (not ok) and (not is_user_stop) and cli_active and cli_close_game_on_error:
+            closed_cnt = self._close_game_windows_on_error()
+            if closed_cnt > 0:
+                self._append_log(
+                    f"已按 --close-game-on-error 关闭游戏窗口以释放前台（共处理 {closed_cnt} 个窗口）。",
+                    logging.WARNING,
+                )
+            else:
+                self._append_log(
+                    "已按 --close-game-on-error 检查游戏窗口，当前未发现残留窗口。",
+                    logging.INFO,
+                )
+        # 在远程战报推送与异常关游戏全部完成后再输出终结哨兵，杜绝 AUTO-MAS 读到哨兵后抢跑或强杀导致清理中断
+        self._append_log(
+            f"=== {sentinel} {'行程完成' if ok else '已停止'}{elapsed_suffix}：{msg} ===",
+            lvl,
         )
         triggered_quit = False
         if ok and post_action not in ("none", "close_game"):
@@ -4606,10 +5710,17 @@ class LauncherWindow(QMainWindow):
                 if isinstance(logs_buf, deque):
                     logs_buf.append(text)
         line = log_to_html(text, level)
-        for view in (self.log_brief, self.log_full):
-            view.appendHtml(line)
-            sb = view.verticalScrollBar()
-            sb.setValue(sb.maximum())
+        if self._is_running() and self._perf_config.pause_ui_repaint_while_running:
+            self._deferred_log_html.append(line)
+            if len(self._deferred_log_html) > 1000:
+                self._deferred_log_html = self._deferred_log_html[-1000:]
+        else:
+            if self._deferred_log_html:
+                self._flush_deferred_logs()
+            for view in (self.log_brief, self.log_full):
+                view.appendHtml(line)
+                sb = view.verticalScrollBar()
+                sb.setValue(sb.maximum())
         if hasattr(self, "_log_overlay") and self._log_overlay is not None:
             self._log_overlay.push_log(text, level)
 
@@ -4638,6 +5749,10 @@ class LauncherWindow(QMainWindow):
             self._auto_start_timer.deleteLater()
             self._auto_start_timer = None
         self._timer.stop()
+        if hasattr(self, "_idle_ocr_timer"):
+            self._idle_ocr_timer.stop()
+        if hasattr(self, "_resize_save_timer"):
+            self._resize_save_timer.stop()
         if hasattr(self, "_update_timer"):
             self._update_timer.stop()
         if self._env_check_dlg is not None:
@@ -4709,7 +5824,7 @@ def launch_gui(
             )
             logging.getLogger("svhp").warning(msg)
             try:
-                writer = SessionLogWriter(target_logs)
+                writer = SessionLogWriter(target_logs, mirror_latest=False)
                 writer.write(f"{datetime.now():%H:%M:%S} {msg}")
                 writer.close()
             except Exception:
@@ -4737,6 +5852,7 @@ def launch_gui(
         if not app_icon.isNull():
             app.setWindowIcon(app_icon)
         win = LauncherWindow(
+            logs_dir=logs_dir,
             instance_guard=guard,
             suppress_startup_stamina_notify=bool(opts.is_auto_run),
         )

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import logging
+import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
@@ -17,6 +20,41 @@ from svhp.vision import MatchResult, OcrBox, OcrEngine, find_text, get_default_o
 
 log = logging.getLogger("svhp")
 T = TypeVar("T")
+
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+NORMAL_PRIORITY_CLASS = 0x00000020
+
+
+@contextlib.contextmanager
+def process_priority_guard(below_normal: bool = True) -> Iterator[bool]:
+    """实机任务期间临时将本进程优先级设为 BELOW_NORMAL，把 CPU 调度优先让给 UE5 游戏，结束后恢复原级别。
+
+    非 Windows 或 below_normal=False 时为安全 no-op；任何 Win32 异常均静默吞掉，绝不中断业务。
+    """
+    if not below_normal or os.name != "nt":
+        yield False
+        return
+    prev_cls = NORMAL_PRIORITY_CLASS
+    changed = False
+    handle = None
+    try:
+        k32 = ctypes.windll.kernel32
+        handle = k32.GetCurrentProcess()
+        cur = int(k32.GetPriorityClass(handle) or 0)
+        if cur:
+            prev_cls = cur
+        if prev_cls != BELOW_NORMAL_PRIORITY_CLASS:
+            changed = bool(k32.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS))
+    except Exception:
+        changed = False
+    try:
+        yield changed
+    finally:
+        if changed and handle is not None:
+            try:
+                ctypes.windll.kernel32.SetPriorityClass(handle, prev_cls)
+            except Exception:
+                pass
 
 
 class StopRequested(RuntimeError):
@@ -77,6 +115,7 @@ class BotContext:
         clock_fn: Callable[[], float] = time.monotonic,
         foreground_check: Callable[[], bool] | None = None,
         ensure_foreground: Callable[[], bool] | None = None,
+        poll_interval_scale: float = 1.0,
     ) -> None:
         self.source = source
         self.ocr = ocr or get_default_ocr_engine()
@@ -88,6 +127,7 @@ class BotContext:
         self._clock = clock_fn
         self._foreground_check = foreground_check
         self._ensure_foreground = ensure_foreground
+        self.poll_interval_scale = max(0.5, min(3.0, float(poll_interval_scale or 1.0)))
         self.last_frame: CapturedFrame | None = None
 
     # ---------- 基础控制 ----------
@@ -111,20 +151,29 @@ class BotContext:
             return
         if self._ensure_foreground is not None:
             if need_foreground and not self._ensure_foreground():
-                raise StopRequested("无法将游戏窗口切换至前台，已停止操作")
+                # 偶发前台焦点锁抖动：短停顿后补试一次，期间持续响应 F8 急停
+                self.sleep(0.25)
+                if not self._ensure_foreground():
+                    raise StopRequested("无法将游戏窗口切换至前台，已停止操作")
             return
         if self._foreground_check is not None and not self._foreground_check():
             raise StopRequested("游戏窗口不在前台，已停止发送输入")
 
     def wait_foreground(self, timeout_s: float = 8.0) -> None:
-        """确保游戏窗口就绪（提供自动置前时直接唤醒，不再要求手动点击窗口）。"""
+        """确保游戏窗口就绪（提供自动置前时在超时窗口内多次重试，避免偶发前台焦点锁直接触发 SR-1004）。"""
         if self.dry_run:
             return
         if self._ensure_foreground is not None:
-            self.check_stop()
-            if not self._ensure_foreground():
-                raise TaskTimeoutError("自动将游戏窗口切至前台失败")
-            return
+            deadline = self._clock() + max(0.5, float(timeout_s))
+            for attempt in range(3):
+                self.check_stop()
+                if self._ensure_foreground():
+                    return
+                if attempt >= 2 or self._clock() >= deadline:
+                    break
+                log.info("自动切游戏窗口至前台未立即生效，0.35s 后重试 (%d/3)...", attempt + 2)
+                self.sleep(min(0.35, max(0.05, deadline - self._clock())))
+            raise TaskTimeoutError("自动将游戏窗口切至前台失败")
         if self._foreground_check is None or self._foreground_check():
             return
         log.info("等待游戏窗口切到前台（请在 %.0fs 内点击游戏窗口，按 F8 急停）...", timeout_s)
@@ -199,17 +248,20 @@ class BotContext:
         backoff_after_s: float = 2.0,
         confirm: int = 1,
         desc: str = "目标状态",
+        realtime: bool = False,
     ) -> tuple[CapturedFrame, T]:
         """轮询画面直到 predicate 连续 confirm 帧返回非空结果，否则超时。
 
-        可选传入 max_poll_s 开启静态等待期轮询节拍收敛：未命中且超过 backoff_after_s 后
-        平滑放大间隔至 max_poll_s，命中候选帧立刻恢复 poll_s 快速确认；不传时保持恒定频率。
+        - ``realtime=False``（默认）：遵循 ``self.poll_interval_scale`` 放宽非实时等待轮询节拍，减轻低配 CPU 占用；
+        - ``realtime=True``：显式豁免缩放（用于战斗 QTE / 希尔伯特子弹时间 / 红藤实时读牌等强实时环节）；
+        - 可选传入 ``max_poll_s`` 开启静态等待期轮询节拍收敛。
         """
         start_t = self._clock()
         deadline = start_t + max(0.0, timeout_s)
-        base_poll = max(0.01, float(poll_s))
+        scale = 1.0 if realtime else max(0.5, min(3.0, float(self.poll_interval_scale or 1.0)))
+        base_poll = max(0.01, float(poll_s) * scale)
         cur_poll = base_poll
-        cap_poll = max(base_poll, float(max_poll_s)) if max_poll_s is not None else base_poll
+        cap_poll = max(base_poll, float(max_poll_s) * scale) if max_poll_s is not None else base_poll
         streak = 0
         need = max(1, int(confirm))
         black_logged = False
@@ -243,6 +295,30 @@ class BotContext:
             if streak == 0 and cap_poll > base_poll and (now - start_t) >= backoff_after_s:
                 cur_poll = min(cap_poll, cur_poll * 1.25)
             self.sleep(cur_poll)
+
+    def wait_until(
+        self,
+        predicate: Callable[[CapturedFrame], T | None],
+        *,
+        timeout_s: float = DEFAULT_WAIT_TIMEOUT_S,
+        poll_interval: float = DEFAULT_POLL_INTERVAL_S,
+        max_poll_s: float | None = None,
+        backoff_after_s: float = 2.0,
+        confirm: int = 1,
+        desc: str = "目标状态",
+        realtime: bool = False,
+    ) -> tuple[CapturedFrame, T]:
+        """``wait_for`` 的语义别名，支持 ``realtime=True`` 显式豁免低配轮询放宽。"""
+        return self.wait_for(
+            predicate,
+            timeout_s=timeout_s,
+            poll_s=poll_interval,
+            max_poll_s=max_poll_s,
+            backoff_after_s=backoff_after_s,
+            confirm=confirm,
+            desc=desc,
+            realtime=realtime,
+        )
 
     # ---------- 动作执行（输入坐标统一从 1920×1080 参考画布映射回屏幕） ----------
     def click_match(

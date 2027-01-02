@@ -135,3 +135,85 @@ def test_wait_for_poll_backoff_and_reset_on_candidate():
     assert max(waits) > 0.4
     assert max(waits) <= 1.0
     assert waits[-1] == 0.4
+
+
+def test_wait_foreground_and_guard_retry_transient_failure():
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    attempts = [0]
+
+    def flaky_fg() -> bool:
+        attempts[0] += 1
+        return attempts[0] >= 2
+
+    ctx = BotContext(
+        ImageFileSource(img),
+        input_backend=DryRunInput(),
+        dry_run=False,
+        ensure_foreground=flaky_fg,
+        **_fast_time_kwargs(),
+    )
+    ctx.wait_foreground(timeout_s=5.0)
+    assert attempts[0] == 2
+
+    # 持续失败时在重试 3 次后抛出 TaskTimeoutError
+    always_fail = [0]
+    ctx_fail = BotContext(
+        ImageFileSource(img),
+        input_backend=DryRunInput(),
+        dry_run=False,
+        ensure_foreground=lambda: (always_fail.__setitem__(0, always_fail[0] + 1) or False),
+        **_fast_time_kwargs(),
+    )
+    with pytest.raises(TaskTimeoutError, match="自动将游戏窗口切至前台失败"):
+        ctx_fail.wait_foreground(timeout_s=5.0)
+    assert always_fail[0] == 3
+
+
+def test_bot_context_poll_interval_scale_and_realtime_exemption():
+    """验证低配 poll_interval_scale 放宽常规等待轮询，同时 realtime=True 显式豁免不降速。"""
+    import numpy as np
+    from svhp.capture import ImageFileSource
+    from svhp.engine import BotContext, process_priority_guard
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    src = ImageFileSource(img)
+
+    # 1) 常规非实时 wait_until：按 poll_interval_scale=2.0 放宽轮询节拍
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(dt: float) -> None:
+        sleeps.append(dt)
+        now[0] += dt
+
+    ctx = BotContext(
+        src,
+        dry_run=True,
+        stop_check=lambda: False,
+        sleep_fn=fake_sleep,
+        clock_fn=lambda: now[0],
+        poll_interval_scale=2.0,
+    )
+    calls = [0]
+
+    def _hit_on_third(_f):
+        calls[0] += 1
+        return "ok" if calls[0] >= 3 else None
+
+    _, val = ctx.wait_until(_hit_on_third, timeout_s=5.0, poll_interval=0.2, realtime=False)
+    assert val == "ok"
+    # 2 次未命中各等待 0.2 * 2.0 = 0.4s -> 总睡眠 ~0.8s
+    assert abs(sum(sleeps) - 0.8) < 1e-6
+
+    # 2) realtime=True（战斗 QTE / 子弹时间 / 红藤读牌豁免）：保持原速 0.2s
+    sleeps.clear()
+    calls[0] = 0
+    _, val2 = ctx.wait_until(_hit_on_third, timeout_s=5.0, poll_interval=0.2, realtime=True)
+    assert val2 == "ok"
+    assert abs(sum(sleeps) - 0.4) < 1e-6
+
+    # 3) process_priority_guard：below_normal=False 安全 no-op；True 可安全进入与恢复
+    with process_priority_guard(below_normal=False) as changed_no:
+        assert changed_no is False
+    with process_priority_guard(below_normal=True) as changed_yes:
+        assert isinstance(changed_yes, bool)

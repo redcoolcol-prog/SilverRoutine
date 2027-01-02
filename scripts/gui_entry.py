@@ -13,17 +13,44 @@ from pathlib import Path
 # 确保冻结环境下标准库与日志默认使用 UTF-8
 os.environ.setdefault("PYTHONUTF8", "1")
 
-_VER_CORE_RE = re.compile(r"^\s*[vV]?(\d+(?:\.\d+)*)")
+_VER_RE = re.compile(
+    r"^\s*[vV]?(?P<core>\d+(?:\.\d+)*)"
+    r"(?:[-._]?(?P<pre>[A-Za-z][0-9A-Za-z.-]*))?"
+    r"(?:\+[0-9A-Za-z.-]+)?\s*$"
+)
+_PRE_TOKEN_RE = re.compile(r"\d+|[A-Za-z]+")
+_PRE_STAGE_ORDER: dict[str, int] = {
+    "dev": 0,
+    "a": 1,
+    "alpha": 1,
+    "b": 2,
+    "beta": 2,
+    "rc": 3,
+}
 
 
-def _parse_simple_ver(ver: str) -> tuple[int, ...] | None:
-    m = _VER_CORE_RE.match(str(ver or ""))
+def _parse_simple_ver(ver: str) -> tuple[tuple[int, ...], int, tuple[tuple[int, int | str], ...]] | None:
+    """与 svhp.updater.parse_version() 同口径的版本解析（确保 1.0.34-beta.1 < 1.0.34）。"""
+    m = _VER_RE.match(str(ver or ""))
     if not m:
         return None
-    parts = [int(x) for x in m.group(1).split(".")]
+    parts = [int(x) for x in m.group("core").split(".")]
     while len(parts) > 1 and parts[-1] == 0:
         parts.pop()
-    return tuple(parts)
+    pre_raw = m.group("pre")
+    if not pre_raw:
+        return (tuple(parts), 1, ())
+    tokens: list[tuple[int, int | str]] = []
+    for tok in _PRE_TOKEN_RE.findall(pre_raw):
+        if tok.isdigit():
+            tokens.append((1, int(tok)))
+        else:
+            low = tok.lower()
+            if low in _PRE_STAGE_ORDER:
+                tokens.append((0, _PRE_STAGE_ORDER[low]))
+            else:
+                tokens.append((2, low))
+    return (tuple(parts), 0, tuple(tokens))
 
 
 class _PatchFinder(importlib.abc.MetaPathFinder):

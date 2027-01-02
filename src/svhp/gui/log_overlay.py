@@ -183,10 +183,17 @@ def compute_log_overlay_geometry(
 class FloatingLogOverlay(QWidget):
     """暗金侦探风透明悬浮日志窗（对截屏隐身 + 鼠标穿透 + 自动贴靠游戏窗口）。"""
 
-    def __init__(self, *, mode: str = DEFAULT_LOG_OVERLAY_MODE, max_entries: int = 3) -> None:
+    def __init__(
+        self,
+        *,
+        mode: str = DEFAULT_LOG_OVERLAY_MODE,
+        max_entries: int = 3,
+        throttle_ms: int = 0,
+    ) -> None:
         super().__init__(None)
         self._mode = normalize_log_overlay_mode(mode)
         self._max_entries = max(2, min(5, int(max_entries)))
+        self._throttle_ms = max(0, min(1000, int(throttle_ms)))
         self._entries: deque[OverlayLogEntry] = deque(maxlen=self._max_entries)
         self._task_title = "自动化运行中"
         self._running = False
@@ -213,6 +220,28 @@ class FloatingLogOverlay(QWidget):
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._hide_after_finish)
+
+        self._repaint_timer = QTimer(self)
+        self._repaint_timer.setSingleShot(True)
+        self._repaint_timer.timeout.connect(self.update)
+
+    @property
+    def throttle_ms(self) -> int:
+        return self._throttle_ms
+
+    def set_throttle_ms(self, ms: int) -> None:
+        """设置悬浮窗合帧刷新节流间隔（0=即时，低配极速默认 400ms）。"""
+        self._throttle_ms = max(0, min(1000, int(ms)))
+        if self._throttle_ms <= 0 and self._repaint_timer.isActive():
+            self._repaint_timer.stop()
+            self.update()
+
+    def _schedule_repaint(self) -> None:
+        if self._throttle_ms <= 0:
+            self.update()
+            return
+        if not self._repaint_timer.isActive():
+            self._repaint_timer.start(self._throttle_ms)
 
     @property
     def mode(self) -> str:
@@ -276,12 +305,13 @@ class FloatingLogOverlay(QWidget):
         if self._entries and self._entries[-1].message == entry.message:
             return False
         self._entries.append(entry)
-        self.update()
+        self._schedule_repaint()
         return True
 
     def shutdown(self) -> None:
         self._dock_timer.stop()
         self._hide_timer.stop()
+        self._repaint_timer.stop()
         self._running = False
         self.hide()
         self.close()
@@ -376,10 +406,10 @@ class FloatingLogOverlay(QWidget):
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
 
         if T.is_liquid_glass():
-            paint_liquid_glass(p, r, radius=10.0, highlight=self._running, tint_alpha=178)
+            paint_liquid_glass(p, r, radius=10.0, highlight=self._running, tint_alpha=215 if T.is_light_theme() else 178)
         else:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(qc(T.INK, 212))
+            p.setBrush(qc(T.NAVY, 240) if T.is_light_theme() else qc(T.INK, 212))
             p.drawRoundedRect(r, 8.0, 8.0)
             if self._running:
                 paint_ornate_frame(p, r, qc(T.GOLD, 185), corner=8.0, notch=False)
@@ -422,8 +452,8 @@ class FloatingLogOverlay(QWidget):
         tone_map = {
             "info": T.IVORY,
             "accent": T.GOLD_HI,
-            "warn": "#F0B35A",
-            "error": "#F06A5A",
+            "warn": T.LOG_WARN,
+            "error": T.LOG_ERROR,
         }
         for idx, entry in enumerate(items):
             is_latest = idx == len(items) - 1

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QMimeData, QPoint, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QDrag, QMouseEvent, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QDrag, QGuiApplication, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 
 from svhp.config import PIPELINES_PATH
 from svhp.gui import theme as T
-from svhp.gui.dialogs import PromptTextDialog, show_confirm, show_info
+from svhp.gui.dialogs import PromptTextDialog, show_confirm, show_info, show_warning
 from svhp.gui.theme import font, qc
 from svhp.gui.widgets import (
     DiamondCheck,
@@ -45,19 +45,25 @@ from svhp.pipeline import (
     MAX_PROFILES,
     PIPELINE_CATALOG,
     PIPELINE_CATEGORIES,
+    RUN_CONDITION_WEEKDAYS,
     PipelineItem,
     PipelineProfile,
     PipelineStore,
     build_default_profiles,
+    export_pipeline_profile_share,
     format_item_summary,
+    format_run_condition_badge,
     get_pipeline_task,
+    import_pipeline_profile_share,
     list_pipeline_tasks,
     load_pipeline_store,
     new_item_uid,
     new_profile_id,
     normalize_item_params,
+    normalize_run_condition,
     save_pipeline_store,
 )
+from svhp.progress import WEEKLY_TASK_SPECS
 from svhp.tasks.gift_data import (
     BUY_PRIORITIES,
     DAILY_PERSON_LIMIT,
@@ -100,10 +106,10 @@ _HILBERT_CARD_STRATEGIES: tuple[tuple[str, str], ...] = (
 )
 
 
-def _lbl(text: str, role: str = "sans", size: float = 9.2, color: str = T.IVORY, *, bold: bool = False) -> QLabel:
+def _lbl(text: str, role: str = "sans", size: float = 9.2, color: str | None = None, *, bold: bool = False) -> QLabel:
     w = QLabel(text)
     w.setFont(font(role, size, bold=bold))
-    w.setStyleSheet(f"color:{color}; background: transparent; border: none;")
+    w.setStyleSheet(f"color:{color or T.IVORY}; background: transparent; border: none;")
     return w
 
 
@@ -118,10 +124,10 @@ def _fit_combo(cb: QComboBox, *, min_chars: int = 8) -> QComboBox:
 class _TaskIconBadge(QWidget):
     """小任务矢量图标徽记（20×20 高 DPI 锐利绘制）。"""
 
-    def __init__(self, icon_id: str, color: str = T.GOLD, parent: QWidget | None = None) -> None:
+    def __init__(self, icon_id: str, color: str | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._icon_id = icon_id
-        self._color = color
+        self._color = color or T.GOLD
         self.setFixedSize(22, 22)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
@@ -215,6 +221,7 @@ class PipelineItemRow(QFrame):
 
     toggled = Signal(str, bool)           # uid, enabled
     params_changed = Signal(str, dict)    # uid, normalized params
+    condition_changed = Signal(str, dict)  # uid, normalized run_condition
     move_requested = Signal(str, int)     # uid, delta (-1 / +1)
     duplicate_requested = Signal(str)     # uid
     delete_requested = Signal(str)        # uid
@@ -270,6 +277,11 @@ class PipelineItemRow(QFrame):
         self.lbl_name = _lbl(self._spec.name, "serif", 10.2, T.IVORY if item.enabled else T.MIST, bold=True)
         top.addWidget(self.lbl_name)
 
+        self.lbl_cond_badge = QLabel("")
+        self.lbl_cond_badge.setFont(font("sans", 7.8, bold=True))
+        self._refresh_cond_badge(item.run_condition)
+        top.addWidget(self.lbl_cond_badge)
+
         self.lbl_summary = _lbl(summary_text, "sans", 8.5, T.SILVER if item.enabled else T.MIST)
         self.lbl_summary.setMinimumWidth(40)
         self.lbl_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -287,12 +299,13 @@ class PipelineItemRow(QFrame):
         top.addWidget(self.btn_up)
         top.addWidget(self.btn_down)
 
-        self.btn_expand: _MiniActionButton | None = None
-        if self._spec.configurable:
-            self.btn_expand = _MiniActionButton("配置 ›", "展开或收起该条任务的独立参数覆盖")
-            self.btn_expand.setMinimumWidth(56)
-            self.btn_expand.clicked.connect(self.toggle_expanded)
-            top.addWidget(self.btn_expand)
+        self.btn_expand: _MiniActionButton | None = _MiniActionButton(
+            "配置 ›" if self._spec.configurable else "条件 ›",
+            "展开或收起该条任务的执行条件与独立参数覆盖",
+        )
+        self.btn_expand.setMinimumWidth(56)
+        self.btn_expand.clicked.connect(self.toggle_expanded)
+        top.addWidget(self.btn_expand)
 
         self.btn_dup = _MiniActionButton("复制", "复制当前条目并插入下方（可改为不同副本或轮数）")
         self.btn_dup.setMinimumWidth(42)
@@ -303,14 +316,12 @@ class PipelineItemRow(QFrame):
         top.addWidget(self.btn_del)
         outer.addLayout(top)
 
-        # ---- 内联可折叠参数面板 ----
-        self.param_panel: QWidget | None = None
-        if self._spec.configurable:
-            self.param_panel = self._build_param_panel(item.params)
-            self.param_panel.setVisible(False)
-            outer.addWidget(self.param_panel)
-            if expanded:
-                self.set_expanded(True)
+        # ---- 内联可折叠参数与条件执行面板 ----
+        self.param_panel: QWidget | None = self._build_expand_panel(item.params, item.run_condition)
+        self.param_panel.setVisible(False)
+        outer.addWidget(self.param_panel)
+        if expanded:
+            self.set_expanded(True)
 
         self._apply_visual_tone()
 
@@ -357,7 +368,107 @@ class PipelineItemRow(QFrame):
             return
         self._expanded = bool(expanded)
         self.param_panel.setVisible(self._expanded)
-        self.btn_expand.setText("收起 ∨" if self._expanded else "配置 ›")
+        base_lbl = "配置 ›" if self._spec.configurable else "条件 ›"
+        self.btn_expand.setText("收起 ∨" if self._expanded else base_lbl)
+
+    def _refresh_cond_badge(self, raw_cond: dict[str, Any]) -> None:
+        txt = format_run_condition_badge(raw_cond, task_id=self.task_id)
+        if not txt:
+            self.lbl_cond_badge.setText("")
+            self.lbl_cond_badge.setVisible(False)
+            return
+        self.lbl_cond_badge.setText(txt)
+        bg = T.ROYAL if T.is_light_theme() else "rgba(92, 225, 211, 30)" if T.current_theme_id() == "celadon_ink" else "rgba(201, 169, 97, 36)"
+        self.lbl_cond_badge.setStyleSheet(
+            f"QLabel {{ color: {T.GOLD_HI}; background: {bg}; border: 1px solid {T.GOLD}; "
+            f"border-radius: 4px; padding: 1px 6px; }}"
+        )
+        self.lbl_cond_badge.setVisible(True)
+
+    def _build_expand_panel(self, raw_params: dict[str, Any], raw_cond: dict[str, Any]) -> QWidget:
+        """构建折叠区：包含统一的「执行条件」编辑器以及可选的任务独立参数面板。"""
+        wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
+        vl = QVBoxLayout(wrap)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(6)
+
+        cond = normalize_run_condition(raw_cond, task_id=self.task_id)
+        cond_box = QFrame()
+        cond_box.setStyleSheet(
+            f"QFrame {{ background: {'rgba(233, 238, 236, 180)' if T.is_light_theme() else 'rgba(10, 16, 30, 145)'}; "
+            f"border: 1px solid {T.SILVER_LO}; border-radius: 5px; }}"
+        )
+        cl = QVBoxLayout(cond_box)
+        cl.setContentsMargins(10, 7, 10, 7)
+        cl.setSpacing(6)
+
+        row_c = QHBoxLayout()
+        row_c.setSpacing(8)
+        row_c.addWidget(_lbl("执行条件", "sans", 8.6, T.GOLD_HI, bold=True))
+        self.combo_cond_mode = QComboBox()
+        self.combo_cond_mode.addItem("每次都执行（默认）", "always")
+        self.combo_cond_mode.addItem("仅指定星期执行", "weekdays")
+        self.combo_cond_mode.addItem("本周周常未完成时执行", "until_weekly_done")
+        c_idx = self.combo_cond_mode.findData(cond["mode"])
+        if c_idx >= 0:
+            self.combo_cond_mode.setCurrentIndex(c_idx)
+        self.combo_cond_mode.currentIndexChanged.connect(self._on_cond_ui_changed)
+        row_c.addWidget(self.combo_cond_mode)
+
+        self.combo_cond_weekly = QComboBox()
+        for wk_key, wk_lbl in WEEKLY_TASK_SPECS:
+            self.combo_cond_weekly.addItem(wk_lbl, wk_key)
+        wk_init = str(cond.get("weekly_key") or WEEKLY_TASK_SPECS[0][0])
+        wk_idx = self.combo_cond_weekly.findData(wk_init)
+        if wk_idx >= 0:
+            self.combo_cond_weekly.setCurrentIndex(wk_idx)
+        self.combo_cond_weekly.currentIndexChanged.connect(self._on_cond_ui_changed)
+        row_c.addWidget(self.combo_cond_weekly)
+        row_c.addStretch(1)
+        cl.addLayout(row_c)
+
+        self._cond_days_host = QWidget()
+        self._cond_days_host.setStyleSheet("background: transparent;")
+        dl = QHBoxLayout(self._cond_days_host)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(6)
+        self._cond_day_checks: dict[str, QCheckBox] = {}
+        active_days = set(cond.get("weekdays") or ("MON", "SAT"))
+        for code, cn in RUN_CONDITION_WEEKDAYS:
+            cb = QCheckBox(cn)
+            cb.setChecked(code in active_days)
+            cb.toggled.connect(self._on_cond_ui_changed)
+            self._cond_day_checks[code] = cb
+            dl.addWidget(cb)
+        dl.addStretch(1)
+        cl.addWidget(self._cond_days_host)
+
+        self._cond_days_host.setVisible(cond["mode"] == "weekdays")
+        self.combo_cond_weekly.setVisible(cond["mode"] == "until_weekly_done")
+        vl.addWidget(cond_box)
+
+        if self._spec.configurable:
+            vl.addWidget(self._build_param_panel(raw_params))
+        return wrap
+
+    def _on_cond_ui_changed(self) -> None:
+        if self._syncing_form:
+            return
+        mode = str(self.combo_cond_mode.currentData() or "always")
+        self._cond_days_host.setVisible(mode == "weekdays")
+        self.combo_cond_weekly.setVisible(mode == "until_weekly_done")
+        if mode == "weekdays":
+            days = [code for code, cb in self._cond_day_checks.items() if cb.isChecked()]
+            cond = normalize_run_condition({"mode": "weekdays", "weekdays": days}, task_id=self.task_id)
+        elif mode == "until_weekly_done":
+            wk = str(self.combo_cond_weekly.currentData() or WEEKLY_TASK_SPECS[0][0])
+            cond = normalize_run_condition({"mode": "until_weekly_done", "weekly_key": wk}, task_id=self.task_id)
+        else:
+            cond = {"mode": "always"}
+        self._item = replace(self._item, run_condition=cond)
+        self._refresh_cond_badge(cond)
+        self.condition_changed.emit(self.uid, cond)
 
     def toggle_expanded(self) -> None:
         self.set_expanded(not self._expanded)
@@ -1064,7 +1175,22 @@ class PipelinePanel(QWidget):
         self.btn_del_profile.setMinimumWidth(52)
         self.btn_del_profile.setToolTip("删除当前方案（至少保留 1 套方案）")
         self.btn_del_profile.clicked.connect(self._confirm_delete_profile)
-        for b in (self.btn_new_profile, self.btn_dup_profile, self.btn_rename_profile, self.btn_del_profile):
+        self.btn_export_profile = GoldButton("导出抄作业", compact=True)
+        self.btn_export_profile.setMinimumWidth(86)
+        self.btn_export_profile.setToolTip("将当前方案脱敏导出为紧凑分享 JSON 并复制到剪贴板，方便发给群友抄作业")
+        self.btn_export_profile.clicked.connect(self.export_active_profile_to_clipboard)
+        self.btn_import_profile = GoldButton("导入方案", compact=True)
+        self.btn_import_profile.setMinimumWidth(78)
+        self.btn_import_profile.setToolTip("从分享文本/JSON 严格校验并导入为新方案（绝不覆写已有同名方案）")
+        self.btn_import_profile.clicked.connect(self._prompt_import_profile)
+        for b in (
+            self.btn_new_profile,
+            self.btn_dup_profile,
+            self.btn_rename_profile,
+            self.btn_export_profile,
+            self.btn_import_profile,
+            self.btn_del_profile,
+        ):
             pl_top.addWidget(b)
         pl_v.addLayout(pl_top)
 
@@ -1260,7 +1386,13 @@ class PipelinePanel(QWidget):
         cur = self.active_profile()
         new_name = str(name or f"{cur.name} 副本").strip()[:28]
         cloned_items = tuple(
-            PipelineItem(uid=new_item_uid(), task_id=it.task_id, enabled=it.enabled, params=dict(it.params))
+            PipelineItem(
+                uid=new_item_uid(),
+                task_id=it.task_id,
+                enabled=it.enabled,
+                params=dict(it.params),
+                run_condition=dict(it.run_condition),
+            )
             for it in cur.items
         )
         return self.create_profile(new_name, items=cloned_items)
@@ -1419,6 +1551,101 @@ class PipelinePanel(QWidget):
         self._save_and_notify()
         return True
 
+    def set_item_condition(self, uid: str, raw_cond: dict[str, Any]) -> bool:
+        if self._running:
+            return False
+        cur = self.active_profile()
+        new_items: list[PipelineItem] = []
+        changed = False
+        for it in cur.items:
+            if it.uid == uid:
+                norm_c = normalize_run_condition(raw_cond, task_id=it.task_id)
+                new_items.append(replace(it, run_condition=norm_c))
+                changed = True
+            else:
+                new_items.append(it)
+        if not changed:
+            return False
+        self._update_active_profile(replace(cur, items=tuple(new_items)))
+        self._save_and_notify()
+        return True
+
+    def export_active_profile_to_clipboard(self, *, show_dialog: bool = True) -> str:
+        """导出当前方案的脱敏分享 JSON 到剪贴板并返回分享字符串。"""
+        prof = self.active_profile()
+        share_text = export_pipeline_profile_share(prof)
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(share_text)
+        if show_dialog:
+            show_info(
+                self,
+                "方案已脱敏导出",
+                f"方案「{prof.name}」（共 {len(prof.items)} 项任务）的脱敏分享 JSON 已复制到剪贴板。\n"
+                "可直接发给其他玩家在「任务编排 → 导入方案」中一键抄作业。",
+            )
+        return share_text
+
+    def import_profile_from_text(self, raw_text: str) -> PipelineProfile:
+        """校验并导入分享 JSON 为新方案（同名自动加后缀，绝不覆写已有方案）。"""
+        if len(self._store.profiles) >= MAX_PROFILES:
+            raise ValueError(f"方案数量已达上限（最多 {MAX_PROFILES} 套），请先删除不需要的方案后再导入。")
+        prof = import_pipeline_profile_share(raw_text, existing_names=self.profile_names())
+        self._store = PipelineStore(active_profile_id=prof.id, profiles=(*self._store.profiles, prof))
+        self._expanded_uids.clear()
+        self._rebuild_profile_tabs()
+        self._rebuild_queue_rows()
+        self._save_and_notify()
+        return prof
+
+    def _prompt_import_profile(self) -> None:
+        if self._running:
+            return
+        cb = QGuiApplication.clipboard()
+        clip_txt = (cb.text() or "").strip() if cb is not None else ""
+        default_txt = clip_txt if ("SilverRoutine.PipelineShare" in clip_txt or '"items"' in clip_txt) else ""
+        raw_text, ok = PromptTextDialog.get_text(
+            self,
+            "导入分享方案（抄作业）",
+            "粘贴好友分享的方案 JSON 文本（将执行严格 Schema 校验并先预览任务清单，绝不覆盖同名已有方案）：",
+            default_text=default_txt,
+            ok_text="校验并预览",
+            placeholder='{"format":"SilverRoutine.PipelineShare",...}',
+        )
+        if not ok or not raw_text:
+            return
+        try:
+            preview_prof = import_pipeline_profile_share(raw_text, existing_names=self.profile_names())
+        except ValueError as exc:
+            show_warning(self, "方案校验未通过", str(exc))
+            return
+        item_lines = []
+        for idx, it in enumerate(preview_prof.items[:12], 1):
+            sp = get_pipeline_task(it.task_id)
+            badge = format_run_condition_badge(it.run_condition, task_id=it.task_id)
+            badge_s = f" [{badge}]" if badge else ""
+            state_s = "" if it.enabled else "（默认跳过）"
+            item_lines.append(f"  {idx:02d}. {sp.name}{badge_s}{state_s}")
+        if len(preview_prof.items) > 12:
+            item_lines.append(f"  … 共 {len(preview_prof.items)} 项")
+        if not show_confirm(
+            self,
+            "确认导入任务方案",
+            f"即将导入方案「{preview_prof.name}」（共 {len(preview_prof.items)} 项任务）：\n"
+            + "\n".join(item_lines)
+            + "\n\n确认导入并切换为此方案？",
+            ok_text="确认导入",
+            cancel_text="取 消",
+            tone="info",
+        ):
+            return
+        try:
+            imported = self.import_profile_from_text(raw_text)
+        except ValueError as exc:
+            show_warning(self, "导入失败", str(exc))
+            return
+        show_info(self, "导入成功", f"已成功导入方案「{imported.name}」（{len(imported.items)} 项任务）。")
+
     def select_all(self, checked: bool) -> None:
         if self._running:
             return
@@ -1437,6 +1664,8 @@ class PipelinePanel(QWidget):
             self.btn_new_profile,
             self.btn_dup_profile,
             self.btn_rename_profile,
+            self.btn_export_profile,
+            self.btn_import_profile,
             self.btn_select_all,
             self.btn_select_none,
             self.btn_reset_default,
@@ -1539,6 +1768,7 @@ class PipelinePanel(QWidget):
             row.set_index(idx + 1, can_up=(idx > 0), can_down=(idx < n - 1))
             row.toggled.connect(self.set_item_enabled)
             row.params_changed.connect(self.set_item_params)
+            row.condition_changed.connect(self.set_item_condition)
             row.move_requested.connect(self._on_row_move_requested)
             row.duplicate_requested.connect(self.duplicate_item)
             row.delete_requested.connect(self.remove_item)

@@ -31,6 +31,7 @@ RADAR_CLICKTHROUGH_HOTKEY_VK = 0x7A  # VK_F11（雷达穿透 ↔ 可交互）
 RADAR_STATE_HOTKEY_VK = 0x7B  # VK_F12（雷达三态循环）
 RADAR_PREVIEW_DIST_PX = 70.0  # 靠近宝箱/追踪目标 <= 70px 自动弹出点位截图预览
 RADAR_FPS_TIERS: dict[str, tuple[str, float]] = {
+    "ultra_power": ("超省电 (8 FPS)", 0.125),
     "power": ("省电 (10 FPS)", 0.10),
     "balanced": ("均衡 (16 FPS)", 0.0625),
     "smooth": ("流畅 (20 FPS)", 0.05),
@@ -103,11 +104,13 @@ APP_ROOT = _resolve_app_root()
 REPO_ROOT = APP_ROOT
 DATA_DIR = APP_ROOT / "data"
 LOGS_DIR = DATA_DIR / "logs"
+LATEST_LOG_PATH = LOGS_DIR / "latest.log"
 LAUNCHER_PREFS_PATH = DATA_DIR / "launcher_prefs.json"
 PIPELINES_PATH = DATA_DIR / "pipelines.json"
 NOTIFIER_CONFIG_PATH = DATA_DIR / "notifier.json"
 SCHEDULES_PATH = DATA_DIR / "schedules.json"
 DAILY_PROGRESS_PATH = DATA_DIR / "daily_progress.json"
+WEEKLY_PROGRESS_PATH = DATA_DIR / "weekly_progress.json"
 DAILY_LEDGER_PATH = DATA_DIR / "daily_ledger.jsonl"
 RADAR_PROGRESS_PATH = DATA_DIR / "radar_progress.json"
 STAMINA_TARGETS_OVERRIDE_PATH = DATA_DIR / "stamina_targets.json"

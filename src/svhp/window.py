@@ -26,9 +26,13 @@ else:
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _DWMWA_EXTENDED_FRAME_BOUNDS = 9
 _GA_ROOT = 2
+_SW_SHOW = 5
 _SW_MINIMIZE = 6
 _SW_RESTORE = 9
 _WM_CLOSE = 0x0010
+_VK_MENU = 0x12
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+_KEYEVENTF_KEYUP = 0x0002
 _MONITOR_DEFAULTTONEAREST = 2
 _SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
@@ -484,8 +488,42 @@ def minimize_window(hwnd: int) -> None:
     user32.ShowWindow(wintypes.HWND(hwnd), _SW_MINIMIZE)
 
 
+def _attempt_set_foreground(hwnd: int, *, pulse_alt: bool = False) -> bool:
+    """执行单次标准 Win32 置前尝试（可选轻触 Alt 释放 Windows 前台焦点锁）。"""
+    h = wintypes.HWND(hwnd)
+    if user32.IsIconic(h):
+        user32.ShowWindow(h, _SW_RESTORE)
+        time.sleep(0.10)
+    else:
+        user32.ShowWindow(h, _SW_SHOW)
+
+    fg = get_foreground_window()
+    cur_tid = int(kernel32.GetCurrentThreadId())
+    fg_tid = int(user32.GetWindowThreadProcessId(wintypes.HWND(fg), None)) if fg else 0
+    tgt_tid = int(user32.GetWindowThreadProcessId(h, None))
+
+    attached_fg = False
+    attached_tgt = False
+    try:
+        if pulse_alt:
+            user32.keybd_event(_VK_MENU, 0, _KEYEVENTF_EXTENDEDKEY, 0)
+            user32.keybd_event(_VK_MENU, 0, _KEYEVENTF_EXTENDEDKEY | _KEYEVENTF_KEYUP, 0)
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        if tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid:
+            attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
+        user32.BringWindowToTop(h)
+        user32.SetForegroundWindow(h)
+    finally:
+        if attached_tgt:
+            user32.AttachThreadInput(cur_tid, tgt_tid, False)
+        if attached_fg:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+    return get_foreground_window() == int(hwnd)
+
+
 def bring_to_foreground(hwnd: int, *, wait_s: float = 1.5, settle_s: float = 0.28) -> bool:
-    """平稳将指定窗口恢复并切换至前台（仅发生切窗时留出短暂停顿供 UE5/Slate 恢复焦点）。"""
+    """平稳将指定窗口恢复并切换至前台（含 Windows 前台焦点锁兜底与重试，仅切窗时留出 UE5 焦点稳定停顿）。"""
     if not is_window(hwnd):
         return False
     if get_foreground_window() == int(hwnd):
@@ -501,32 +539,27 @@ def bring_to_foreground(hwnd: int, *, wait_s: float = 1.5, settle_s: float = 0.2
             time.sleep(settle_s)
         return True
 
-    fg = get_foreground_window()
-    cur_tid = int(kernel32.GetCurrentThreadId())
-    fg_tid = int(user32.GetWindowThreadProcessId(wintypes.HWND(fg), None)) if fg else 0
-    tgt_tid = int(user32.GetWindowThreadProcessId(h, None))
-
-    attached_fg = False
-    attached_tgt = False
-    try:
-        if fg_tid and fg_tid != cur_tid:
-            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
-        if tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid:
-            attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
-        user32.BringWindowToTop(h)
-        user32.SetForegroundWindow(h)
-    finally:
-        if attached_tgt:
-            user32.AttachThreadInput(cur_tid, tgt_tid, False)
-        if attached_fg:
-            user32.AttachThreadInput(cur_tid, fg_tid, False)
+    if _attempt_set_foreground(hwnd, pulse_alt=False):
+        if settle_s > 0:
+            time.sleep(settle_s)
+        return True
 
     deadline = time.monotonic() + max(0.0, float(wait_s))
+    retry_alt = True
+    last_retry = time.monotonic()
     while time.monotonic() < deadline:
         if get_foreground_window() == int(hwnd):
             if settle_s > 0:
                 time.sleep(settle_s)
             return True
+        now = time.monotonic()
+        if (now - last_retry) >= 0.25:
+            last_retry = now
+            if _attempt_set_foreground(hwnd, pulse_alt=retry_alt):
+                if settle_s > 0:
+                    time.sleep(settle_s)
+                return True
+            retry_alt = not retry_alt
         time.sleep(0.05)
     ok = get_foreground_window() == int(hwnd)
     if ok and settle_s > 0:
@@ -675,6 +708,7 @@ def close_window_gracefully(hwnd: int, *, pid: int = 0, wait_s: float = 5.0) -> 
                 capture_output=True,
                 check=False,
                 timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return True
         except Exception:

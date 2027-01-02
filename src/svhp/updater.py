@@ -218,6 +218,18 @@ def is_valid_sha256(value: str) -> bool:
     return bool(_SHA256_HEX_RE.match(str(value or "").strip()))
 
 
+_UV_LOCK_SELF_VER_RE = re.compile(
+    r'(\[\[package\]\]\nname\s*=\s*"svhp"\nversion\s*=\s*")[^"]+(")',
+)
+LAST_UPDATE_ERROR_LOG_REL = Path(".tmp") / "update" / "last_update_error.log"
+
+
+def _normalize_uv_lock_for_runtime_hash(text: str) -> str:
+    """剔除 uv.lock 中本包 svhp 自身的版本号变更，仅对真实第三方依赖与打包配置敏感。"""
+    normalized = text.replace("\r\n", "\n")
+    return _UV_LOCK_SELF_VER_RE.sub(r"\1<self>\2", normalized, count=1)
+
+
 def compute_runtime_hash(
     lock_path: Path,
     spec_path: Path,
@@ -231,8 +243,10 @@ def compute_runtime_hash(
     for label, path in (("uv.lock", Path(lock_path)), ("svhp.spec", Path(spec_path))):
         h.update(f"---{label}---\n".encode("utf-8"))
         if path.is_file():
-            # 统一换行符，保证 Windows 与 Linux 环境下指纹完全一致
+            # 统一换行符，且 uv.lock 忽略 svhp 自身版本号，保证纯代码发版可稳定命中 <1MB 轻量补丁
             raw = path.read_bytes().replace(b"\r\n", b"\n")
+            if label == "uv.lock":
+                raw = _normalize_uv_lock_for_runtime_hash(raw.decode("utf-8", errors="replace")).encode("utf-8")
             h.update(raw)
     return h.hexdigest()[:16]
 
@@ -1503,37 +1517,67 @@ for ($i = 0; $i -lt 80; $i++) {{
     if (-not $proc) {{ break }}
     Start-Sleep -Milliseconds 250
 }}
-Start-Sleep -Milliseconds 350
+Start-Sleep -Milliseconds 450
+
+function Move-WithRetry([string]$Src, [string]$Dst, [int]$Retries = 15, [int]$DelayMs = 400) {{
+    for ($attempt = 1; $attempt -le $Retries; $attempt++) {{
+        try {{
+            Move-Item -LiteralPath $Src -Destination $Dst -Force
+            return
+        }} catch {{
+            if ($attempt -ge $Retries) {{ throw }}
+            Start-Sleep -Milliseconds $DelayMs
+        }}
+    }}
+}}
 
 try {{
-    if (Test-Path -LiteralPath $OldExe) {{ Remove-Item -LiteralPath $OldExe -Force -ErrorAction SilentlyContinue }}
-    if (Test-Path -LiteralPath $OldInternal) {{ Remove-Item -LiteralPath $OldInternal -Recurse -Force -ErrorAction SilentlyContinue }}
+    if (Test-Path -LiteralPath $ErrorLog) {{ Remove-Item -LiteralPath $ErrorLog -Force -ErrorAction SilentlyContinue }}
+    if (Test-Path -LiteralPath $OldExe) {{ Remove-Item -LiteralPath $OldExe -Force -ErrorAction Stop }}
+    if (Test-Path -LiteralPath $OldInternal) {{ Remove-Item -LiteralPath $OldInternal -Recurse -Force -ErrorAction Stop }}
+
+    $MovedNewExe = $false
+    $MovedNewInternal = $false
 
     if (Test-Path -LiteralPath $CurExe) {{
-        Move-Item -LiteralPath $CurExe -Destination $OldExe -Force
+        Move-WithRetry $CurExe $OldExe
     }}
     if (Test-Path -LiteralPath $CurInternal) {{
-        Move-Item -LiteralPath $CurInternal -Destination $OldInternal -Force
+        Move-WithRetry $CurInternal $OldInternal
     }}
 
-    Move-Item -LiteralPath $NewExe -Destination $CurExe -Force
-    Move-Item -LiteralPath $NewInternal -Destination $CurInternal -Force
-
-    Start-Process -FilePath $CurExe -WorkingDirectory $AppRoot
+    Move-WithRetry $NewExe $CurExe
+    $MovedNewExe = $true
+    Move-WithRetry $NewInternal $CurInternal
+    $MovedNewInternal = $true
 }} catch {{
-    $msg = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] 便携版覆盖更新失败，正在回滚: $($_.Exception.Message)"
+    $msg = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] 便携版覆盖更新失败，已自动回滚至旧版本: $($_.Exception.Message)"
     try {{ Set-Content -LiteralPath $ErrorLog -Value $msg -Encoding UTF8 }} catch {{}}
     try {{
+        if ($MovedNewInternal -and (Test-Path -LiteralPath $CurInternal) -and -not (Test-Path -LiteralPath $NewInternal)) {{
+            Move-WithRetry $CurInternal $NewInternal 8 300
+        }}
+        if ($MovedNewExe -and (Test-Path -LiteralPath $CurExe) -and -not (Test-Path -LiteralPath $NewExe)) {{
+            Move-WithRetry $CurExe $NewExe 8 300
+        }}
         if ((Test-Path -LiteralPath $OldExe) -and -not (Test-Path -LiteralPath $CurExe)) {{
-            Move-Item -LiteralPath $OldExe -Destination $CurExe -Force
+            Move-WithRetry $OldExe $CurExe 8 300
         }}
         if ((Test-Path -LiteralPath $OldInternal) -and -not (Test-Path -LiteralPath $CurInternal)) {{
-            Move-Item -LiteralPath $OldInternal -Destination $CurInternal -Force
+            Move-WithRetry $OldInternal $CurInternal 8 300
         }}
         if (Test-Path -LiteralPath $CurExe) {{
             Start-Process -FilePath $CurExe -WorkingDirectory $AppRoot
         }}
     }} catch {{}}
+    exit 1
+}}
+
+try {{
+    Start-Process -FilePath $CurExe -WorkingDirectory $AppRoot
+}} catch {{
+    $msg = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] 便携版文件已完成替换，但自动重启失败，请手动启动软件: $($_.Exception.Message)"
+    try {{ Set-Content -LiteralPath $ErrorLog -Value $msg -Encoding UTF8 }} catch {{}}
     exit 1
 }}
 """
@@ -1586,15 +1630,30 @@ def launch_update_handover(
     )
 
     launcher = spawn_process or subprocess.Popen
-    creationflags = 0
+    ps_creationflags = 0
+    installer_creationflags = 0
     if sys.platform == "win32":
-        creationflags = (
+        # Windows PowerShell 5.1 为控制台宿主程序：传入 DETACHED_PROCESS 会导致无控制台句柄而以退出码 0 静默空跑；
+        # 必须使用 CREATE_NO_WINDOW 分配不可见虚拟控制台（同样不弹黑框），脚本才能在父 GUI 退出后正常执行。
+        ps_creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        installer_creationflags = (
             getattr(subprocess, "DETACHED_PROCESS", 0)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         )
 
     ps_exe = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
     cur_pid = os.getpid() if pid is None else int(pid)
+    ps_spawn_kwargs: dict[str, Any] = {
+        "creationflags": ps_creationflags,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "cwd": str(update_work_dir),
+        "close_fds": True,
+    }
 
     # 1) 轻量纯代码补丁模式（安装版与便携版通用，不触碰被锁定的 EXE/DLL，1 秒重启）
     if downloaded.asset.kind == "patch":
@@ -1622,7 +1681,7 @@ def launch_update_handover(
             str(script_path),
         ]
         try:
-            launcher(cmd, creationflags=creationflags, close_fds=True)
+            launcher(cmd, **ps_spawn_kwargs)
         except OSError as exc:
             raise UpdateError(f"轻量补丁已就绪但未能自动重启，请手动重新打开软件：{exc}") from exc
         return UpdateLaunchResult(
@@ -1638,7 +1697,7 @@ def launch_update_handover(
     if mode == "installer":
         cmd = build_installer_command(downloaded.file_path, root)
         try:
-            launcher(cmd, creationflags=creationflags, close_fds=True)
+            launcher(cmd, creationflags=installer_creationflags, close_fds=True)
         except OSError as exc:
             raise UpdateError(f"无法启动安装程序进行覆盖安装：{exc}") from exc
         return UpdateLaunchResult(
@@ -1667,7 +1726,7 @@ def launch_update_handover(
         str(script_path),
     ]
     try:
-        launcher(cmd, creationflags=creationflags, close_fds=True)
+        launcher(cmd, **ps_spawn_kwargs)
     except OSError as exc:
         raise UpdateError(f"无法启动便携版更新替换脚本：{exc}") from exc
     return UpdateLaunchResult(
@@ -1677,6 +1736,22 @@ def launch_update_handover(
         staging_dir=staging_root,
         script_path=script_path,
     )
+
+
+def consume_last_update_error(app_root: Path = APP_ROOT) -> str | None:
+    """读取并消费上次便携版更新失败回滚留下的错误日志（无错误返回 None）。"""
+    log_path = Path(app_root) / LAST_UPDATE_ERROR_LOG_REL
+    if not log_path.is_file():
+        return None
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        text = ""
+    try:
+        log_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return text or None
 
 
 def cleanup_old_update_artifacts(app_root: Path = APP_ROOT, *, exe_name: str = EXE_NAME) -> list[str]:

@@ -60,21 +60,30 @@ class _HotkeyCaptureButton(QPushButton):
         self._apply_style()
 
     def _apply_style(self) -> None:
+        is_light = T.is_light_theme()
         if self._capturing:
             self.setText("请按键… (Esc取消)")
+            cap_bg = T.ROYAL if is_light else T.ROYAL
+            cap_fg = T.GOLD_HI if is_light else T.GOLD_HI
             self.setStyleSheet(
-                "QPushButton { background: rgba(34, 72, 96, 230); color: #8EF0FF; "
-                "border: 1px solid #6CE8FF; border-radius: 4px; font-weight: bold; font-size: 9pt; }"
+                f"QPushButton {{ background: {cap_bg}; color: {cap_fg}; "
+                f"border: 1px solid {T.GOLD}; border-radius: 4px; font-weight: bold; font-size: 9pt; }}"
             )
         else:
             txt = self._binding.display_text()
             self.setText(txt)
             fg = T.GOLD_HI if self._binding.is_valid() else T.MIST
+            bg = T.NAVY if is_light else T.NIGHT
+            hover_bg = T.ROYAL if is_light else T.NAVY
+            border = T.SILVER_LO if is_light else T.GOLD_LO
             self.setStyleSheet(
-                f"QPushButton {{ background: rgba(16, 22, 43, 225); color: {fg}; "
-                f"border: 1px solid {T.GOLD_LO}; border-radius: 4px; font-size: 9pt; }}"
-                f"QPushButton:hover {{ border: 1px solid {T.GOLD}; background: rgba(34, 42, 70, 230); }}"
+                f"QPushButton {{ background: {bg}; color: {fg}; "
+                f"border: 1px solid {border}; border-radius: 4px; font-size: 9pt; }}"
+                f"QPushButton:hover {{ border: 1px solid {T.GOLD}; background: {hover_bg}; }}"
             )
+
+    def refresh_theme(self) -> None:
+        self._apply_style()
 
     def _end_capture(self) -> None:
         if self._capturing:
@@ -289,12 +298,7 @@ class MapRadarPanel(QWidget):
         self.sl_radar_opacity = QSlider(Qt.Orientation.Horizontal)
         self.sl_radar_opacity.setRange(45, 100)
         self.sl_radar_opacity.setValue(int(round(self.controller.radar_opacity * 100)))
-        self.sl_radar_opacity.setStyleSheet(
-            "QSlider::groove:horizontal { height: 4px; background: rgba(122, 103, 64, 110); border-radius: 2px; }"
-            f"QSlider::sub-page:horizontal {{ background: {T.GOLD}; border-radius: 2px; }}"
-            f"QSlider::handle:horizontal {{ width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; "
-            f"background: {T.GOLD_HI}; border: 1px solid {T.GOLD_LO}; }}"
-        )
+        self._apply_slider_style()
         self.lbl_radar_opacity = _label(f"{int(round(self.controller.radar_opacity * 100))}%", "mono", 9.5, T.GOLD_HI)
         self.lbl_radar_opacity.setFixedWidth(48)
         self.sl_radar_opacity.valueChanged.connect(self._on_display_controls_changed)
@@ -534,6 +538,24 @@ class MapRadarPanel(QWidget):
             self._sync_hotkey_controls()
         finally:
             self._syncing_controls = False
+
+    def _apply_slider_style(self) -> None:
+        if not hasattr(self, "sl_radar_opacity"):
+            return
+        groove_bg = T.SILVER_LO if T.is_light_theme() else "rgba(122, 103, 64, 110)"
+        self.sl_radar_opacity.setStyleSheet(
+            f"QSlider::groove:horizontal {{ height: 4px; background: {groove_bg}; border-radius: 2px; }}"
+            f"QSlider::sub-page:horizontal {{ background: {T.GOLD}; border-radius: 2px; }}"
+            f"QSlider::handle:horizontal {{ width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; "
+            f"background: {T.GOLD_HI}; border: 1px solid {T.GOLD_LO}; }}"
+        )
+
+    def refresh_theme(self) -> None:
+        """响应主窗口主题热切换：刷新热键捕获按钮与透明度滑块配色。"""
+        self._apply_slider_style()
+        for btn in self.hotkey_buttons.values():
+            btn.refresh_theme()
+        self.update()
 
     def shutdown(self) -> None:
         self.controller.shutdown()

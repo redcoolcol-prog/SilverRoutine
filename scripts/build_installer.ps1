@@ -32,6 +32,8 @@ try {
         throw "未能从 $InitFile 解析 __version__"
     }
     $Version = $VersionMatch.Matches[0].Groups[1].Value
+    $CoreVerMatch = [regex]::Match($Version, '^\s*[vV]?(\d+\.\d+\.\d+)')
+    $FileVersion = if ($CoreVerMatch.Success) { "$($CoreVerMatch.Groups[1].Value).0" } else { "$Version.0" }
 
     # 定位 Inno Setup 6 编译器 ISCC.exe
     $IsccCandidates = @(
@@ -65,7 +67,7 @@ try {
     [System.IO.File]::WriteAllText($IssPath, $IssText, (New-Object System.Text.UTF8Encoding($true)))
 
     Write-Host "[SilverRoutine] 正在使用 Inno Setup 编译安装程序（版本 v$Version）..." -ForegroundColor Cyan
-    & $Iscc "/DAppVersion=$Version" $IssPath
+    & $Iscc "/DAppVersion=$Version" "/DAppFileVersion=$FileVersion" $IssPath
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC 编译失败（退出码 $LASTEXITCODE）"
     }

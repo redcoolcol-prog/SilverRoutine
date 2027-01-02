@@ -9,9 +9,16 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from svhp.config import DAILY_PROGRESS_PATH
+from svhp.config import DAILY_PROGRESS_PATH, WEEKLY_PROGRESS_PATH
 
 log = logging.getLogger("svhp")
+
+WEEKLY_TASK_SPECS: tuple[tuple[str, str], ...] = (
+    ("hilbert_weekly", "希尔伯特周报酬"),
+    ("battle_pass_weekly", "行令周经验"),
+    ("coffee_weekly", "咖啡周清票"),
+)
+WEEKLY_TASK_LABELS: dict[str, str] = dict(WEEKLY_TASK_SPECS)
 
 
 def logical_date_str(now: datetime | None = None, *, reset_hour: int = 0) -> str:
@@ -130,3 +137,104 @@ def last_interrupted_step(progress: DailyProgress) -> str | None:
         if st == "failed":
             return sid
     return None
+
+
+# ---------- 轻量周常进度存储（周一 reset_hour 准时跨周复位） ----------
+def logical_week_key(now: datetime | None = None, *, reset_hour: int = 4) -> str:
+    """按逻辑跨日刷新时刻计算 ISO 周键（如 ``2027-W01``；周一 reset_hour 准时跨周复位）。"""
+    day_iso = logical_date_str(now, reset_hour=reset_hour)
+    iso = date.fromisoformat(day_iso).isocalendar()
+    return f"{iso.year}-W{iso.week:02d}"
+
+
+@dataclass
+class WeeklyProgress:
+    """本周周常任务完成进度（不含任何隐私信息）。"""
+
+    week_key: str
+    done: dict[str, str] = field(default_factory=dict)  # weekly_key -> ISO timestamp
+    updated_at: str = ""
+
+    def is_done(self, weekly_key: str) -> bool:
+        return str(weekly_key or "").strip() in self.done
+
+
+def load_weekly_progress(
+    path: Path = WEEKLY_PROGRESS_PATH,
+    *,
+    week_key: str | None = None,
+    now: datetime | None = None,
+    reset_hour: int = 4,
+) -> WeeklyProgress:
+    """读取本周周常进度；跨周、缺失或文件损坏时自动返回新一周空进度。"""
+    cur_week = str(week_key or "").strip() or logical_week_key(now, reset_hour=reset_hour)
+    try:
+        if not path.exists():
+            return WeeklyProgress(week_key=cur_week)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or str(raw.get("week_key") or "") != cur_week:
+            return WeeklyProgress(week_key=cur_week)
+        done_raw = raw.get("done")
+        done_map: dict[str, str] = {}
+        if isinstance(done_raw, dict):
+            for k, v in done_raw.items():
+                ks = str(k).strip()
+                if ks and v:
+                    done_map[ks] = str(v)
+        return WeeklyProgress(
+            week_key=cur_week,
+            done=done_map,
+            updated_at=str(raw.get("updated_at") or ""),
+        )
+    except Exception:
+        return WeeklyProgress(week_key=cur_week)
+
+
+def save_weekly_progress(progress: WeeklyProgress, path: Path = WEEKLY_PROGRESS_PATH) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "week_key": progress.week_key,
+            "done": dict(progress.done),
+            "updated_at": progress.updated_at or datetime.now().isoformat(timespec="seconds"),
+        }
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        log.warning("保存本周周常进度失败（已忽略）：%s", exc)
+
+
+def mark_weekly_task_done(
+    weekly_key: str,
+    *,
+    done: bool = True,
+    path: Path = WEEKLY_PROGRESS_PATH,
+    week_key: str | None = None,
+    now: datetime | None = None,
+    reset_hour: int = 4,
+) -> WeeklyProgress:
+    """标记或取消某项周常任务在本周的完成状态。"""
+    key = str(weekly_key or "").strip()
+    prog = load_weekly_progress(path, week_key=week_key, now=now, reset_hour=reset_hour)
+    if not key:
+        return prog
+    if done:
+        prog.done[key] = (now or datetime.now()).isoformat(timespec="seconds")
+    else:
+        prog.done.pop(key, None)
+    prog.updated_at = (now or datetime.now()).isoformat(timespec="seconds")
+    save_weekly_progress(prog, path)
+    return prog
+
+
+def reset_weekly_progress(
+    path: Path = WEEKLY_PROGRESS_PATH,
+    *,
+    week_key: str | None = None,
+    now: datetime | None = None,
+    reset_hour: int = 4,
+) -> WeeklyProgress:
+    """清空本周周常进度。"""
+    cur_week = str(week_key or "").strip() or logical_week_key(now, reset_hour=reset_hour)
+    prog = WeeklyProgress(week_key=cur_week, done={}, updated_at=(now or datetime.now()).isoformat(timespec="seconds"))
+    save_weekly_progress(prog, path)
+    return prog
