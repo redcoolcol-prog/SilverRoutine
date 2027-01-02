@@ -101,11 +101,12 @@ def test_gui_window_constructs_offscreen():
             assert win.step_cards["todo"].index == 5
             assert win.selected_step_ids()[-1] == "todo"
 
-            # 模拟当天中断失败 -> 显示断点续跑提示条
+            # 模拟当天中断失败 -> 显示断点续跑提示条（对齐窗口当前 daily_reset_hour，避免 UTC 00:00~03:59 跨日差异）
             from svhp.progress import record_step_progress
 
-            record_step_progress("stamina", "done", progress)
-            record_step_progress("estate", "failed", progress)
+            rh = win.selected_daily_reset_hour()
+            record_step_progress("stamina", "done", progress, reset_hour=rh)
+            record_step_progress("estate", "failed", progress, reset_hour=rh)
             win.refresh_resume_banner()
             assert not win.resume_bar.isHidden()
             assert "城市地产收益" in win.lbl_resume.text()
