@@ -2,7 +2,7 @@
 
 设计目标：
 1. 统一驱动「补给商店智能选购」与「三选一选卡」，避免无脑乱买或误踩负收益陷阱；
-2. 内置主流角色/流派构筑模板（灰姑娘、重击蓄力/侦探、高频奇袭/千金、持续异常/流血、通用均衡）；
+2. 内置主流角色/流派构筑模板（灰姑娘、侦探、重击蓄力、高频奇袭/千金、持续异常/流血、通用均衡）；
 3. 支持零代码外部 JSON 热扩展，后续版本新增角色/催化剂/礼宾卡/纪念品无需改源码：
    - 单文件覆盖/新增：``data/activities/hilbert_profiles.json``
    - 分文件目录扩展：``data/activities/hilbert_profiles.d/*.json``（按文件名升序加载）
@@ -329,12 +329,13 @@ class ShopItemEvaluation:
     buy: bool
     reason: str
     detail_text: str = ""
+    level: int | None = None
 
 
 BUILTIN_BUILD_PROFILES: dict[str, CharacterBuildProfile] = {
     "cinderella": CharacterBuildProfile(
         id="cinderella",
-        display_name="灰姑娘 · 燃烧普攻/重击/淬火直伤",
+        display_name="灰姑娘 · 普攻与重击",
         combat_preset="cinderella",
         description="围绕普攻/重击、淬火爆发、燃烧/暴击/最终伤害/攻速构筑；跳过纯治疗低收益催化剂与负收益陷阱。",
         preferred_keywords=(
@@ -445,9 +446,23 @@ BUILTIN_BUILD_PROFILES: dict[str, CharacterBuildProfile] = {
         early_economy_bonus=3.0,
         save_for_gold_penalty=1.8,
     ),
+    "detective": CharacterBuildProfile(
+        id="detective",
+        display_name="侦探 · 重力技能与贯穿射击",
+        combat_preset="detective",
+        description="优先强化重力属性、技能伤害、暴击和贯穿射击。",
+        favorite_items=(("猎狼时节", 6.0), ("猎鹿时节", 6.0)),
+        preferred_keywords=(
+            ("重力", 4.8), ("技能伤害", 4.6), ("蓄力射击", 4.6),
+            ("最终伤害", 4.5), ("暴击伤害", 4.2), ("暴击率", 4.0),
+            ("无视防御", 3.8), ("攻击力", 3.6), ("易伤", 3.6),
+            ("伤害提高", 3.5), ("伤害提升", 3.5), ("绝技", 3.0),
+        ),
+        avoid_keywords=COMMON_TRAP_KEYWORDS,
+    ),
     "heavy_loop": CharacterBuildProfile(
         id="heavy_loop",
-        display_name="重击蓄力爆发 · 如侦探/重力势能流",
+        display_name="重击蓄力爆发 · 重击与低频伤害",
         combat_preset="heavy_loop",
         description="偏向重击/蓄力/低频增势、重力势能、失衡破韧与暴伤核爆。",
         preferred_keywords=(
@@ -886,6 +901,7 @@ def evaluate_shop_item(
             buy=True,
             reason="无文本兜底可购",
             detail_text="",
+            level=getattr(item, "level", None),
         )
 
     cat_w = profile.category_weight(item.category)
@@ -912,6 +928,7 @@ def evaluate_shop_item(
             buy=False,
             reason=f"避坑负收益({hit_hard_trap})",
             detail_text=detail_desc.strip(),
+            level=getattr(item, "level", None),
         )
 
     # 攒券守卫：若店内有当前买不起的金色商品，对低契合非金商品抬高门槛
@@ -948,4 +965,5 @@ def evaluate_shop_item(
         buy=buy,
         reason=reason,
         detail_text=detail_desc.strip(),
+        level=getattr(item, "level", None),
     )

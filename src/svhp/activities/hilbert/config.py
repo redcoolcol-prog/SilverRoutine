@@ -7,12 +7,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
+from .combat import COMBAT_PRESETS
+
 StartMode = Literal["navigate", "in_game"]
 PlayMode = Literal["full_run", "floor1_farm"]
 DoorPreset = Literal["combat_steady", "combat_high", "supply_fast"]
 CardStrategy = Literal["smart_damage", "smart", "smart_survival", "first"]
 IncentiveMode = Literal["skip", "single", "double"]
-CombatPreset = Literal["general", "cinderella", "heavy_loop"]
 
 VALID_START_MODES: tuple[str, ...] = ("navigate", "in_game")
 VALID_PLAY_MODES: tuple[str, ...] = ("full_run", "floor1_farm")
@@ -20,13 +21,8 @@ VALID_TIERS: tuple[str, ...] = ("辉煌岁月层级", "窃语与秘辛层级", "
 VALID_DOOR_PRESETS: tuple[str, ...] = ("combat_steady", "combat_high", "supply_fast")
 VALID_CARD_STRATEGIES: tuple[str, ...] = ("smart_damage", "smart", "smart_survival", "first")
 VALID_INCENTIVE_MODES: tuple[str, ...] = ("skip", "single", "double")
-VALID_COMBAT_PRESETS: tuple[str, ...] = ("general", "cinderella", "heavy_loop")
-
-COMBAT_PRESET_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("general", "通用主控（普攻 + E/Q 常规循环）"),
-    ("cinderella", "灰姑娘（高覆盖平A+重击；开Q 22s 锁防提前退出，不乱按E）"),
-    ("heavy_loop", "重击型主控（3A + 长按重击 + E/Q 循环）"),
-)
+VALID_COMBAT_PRESETS = tuple(COMBAT_PRESETS)
+COMBAT_PRESET_OPTIONS = tuple((key, role.label) for key, role in COMBAT_PRESETS.items())
 
 PLAY_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("full_run", "完整爬塔通关（1/12 → 12/12 退房离店连刷）"),

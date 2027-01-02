@@ -21,6 +21,7 @@ _SKIP_ORT_PACKAGES = ("transformers", "quantization", "tools")
 
 datas: list[tuple[str, str]] = [
     ("assets/icon/silver_routine.ico", "assets/icon"),
+    ("src/svhp/activities/hilbert/shop_*.csv", "svhp/activities/hilbert"),
 ]
 binaries: list[tuple[str, str]] = []
 hiddenimports: list[str] = [

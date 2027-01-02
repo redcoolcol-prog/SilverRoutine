@@ -13,6 +13,7 @@ from svhp.activities.hilbert.vision import (
     DoorMarker,
     _parse_room_progress_from_lines,
     find_blue_checkout_portal,
+    is_still_door_select,
 )
 from svhp.vision import OcrBox, OcrEngine
 
@@ -86,6 +87,41 @@ def test_packed_ocr_maps_rows_to_screen_and_only_selects_labels(monkeypatch):
     assert calls == [(128, 272, 3)]
     assert sorted(d.center for d in doors) == [(618, 345), (1418, 480)]
     assert select_best_door(doors, ("战斗", "补给商店")).kind == "战斗"
+
+
+@pytest.mark.parametrize("task_visible", [True, False])
+def test_door_task_reads_single_line_first_then_rechecks_hud(monkeypatch, task_visible):
+    ocr = OcrEngine()
+    calls = []
+
+    def read(image, *, roi, use_cache, **kwargs):
+        assert not use_cache
+        calls.append(roi)
+        if task_visible or roi == DEFAULT_LAYOUT.roi_run_hud:
+            return [_box("选择一扇门", 120, 305)]
+        return []
+
+    monkeypatch.setattr(ocr, "read", read)
+    assert is_still_door_select(_canvas(), ocr)
+    expected = [DEFAULT_LAYOUT.roi_door_task]
+    if not task_visible:
+        expected.append(DEFAULT_LAYOUT.roi_run_hud)
+    assert calls == expected
+
+
+def test_fast_scan_skips_hud_but_keeps_door_in_middle(monkeypatch):
+    image = _canvas()
+    for pos in ((100, 890), (1720, 420), (890, 355)):
+        _text(image, pos, 0.91)
+    ocr = OcrEngine()
+
+    def read(strip, **kwargs):
+        assert strip.shape == (64, 272, 3)
+        return [_box("战斗", 136, 32)]
+
+    monkeypatch.setattr(ocr, "read", read)
+    doors = read_nav_labels(image, ocr, DEFAULT_LAYOUT, full_fallback=False)
+    assert len(doors) == 1 and 890 < doors[0].center[0] < 940
 
 
 def test_unusual_label_color_falls_back_to_world_ocr(monkeypatch):

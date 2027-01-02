@@ -149,6 +149,7 @@ class HilbertLayout:
     roi_todo_card_title: NormBox = (0.16, 0.56, 0.44, 0.68)      # 卡片中下部「希尔伯特旅馆」主标题行（物理隔离左上每周积分 y=356 与左下积分兑换 y=766）
     todo_card_enter_pos: tuple[int, int] = (574, 560)            # 左侧大卡片正中大门传送安全点击点
     roi_interact_prompt: NormBox = (0.46, 0.45, 0.68, 0.65)      # 中央 [F] 交互提示（兼容双行/多行滚轮列表）：希尔伯特旅馆 / 开启战斗 / 开启事件 / 恢复生命值 / 购买 / 退房离店
+    roi_quick_interact: NormBox = (0.54, 0.46, 0.62, 0.59)        # 移动中一至两行交互文字，避开浮标、图标和商店页右下角的购买按钮
 
     # ---------- 旅馆主大厅与红点奖励 ----------
     roi_lobby_left: NormBox = (0.01, 0.14, 0.16, 0.48)           # 左侧：会员特权 / 每周报酬 / Lv.x
@@ -206,6 +207,7 @@ class HilbertLayout:
 
     # ---------- 局内左侧 HUD 与战斗判定 ----------
     roi_run_hud: NormBox = (0.01, 0.06, 0.20, 0.35)              # 局内左上：Esc / 进度 x/12 / 货币 / 层级 / 当前任务目标
+    roi_door_task: NormBox = (0.028, 0.259, 0.178, 0.303)         # 选门任务单行，避开上方层级与下方可选奖励
     roi_combat_obj: NormBox = (0.01, 0.21, 0.20, 0.31)           # 战斗左侧目标：击败所有敌人: x/y / 限时击败更多的敌人 / 击败xxx
     roi_combat_hints: NormBox = (0.89, 0.43, 1.00, 0.63)         # 战斗右侧：简化模式 / 锁定 / 化解 / 闪避 Shift
     roi_combat_top: NormBox = (0.40, 0.01, 0.60, 0.19)           # 战斗顶部：倒计时 / 累计击败 / Boss 名称
@@ -228,6 +230,7 @@ class HilbertLayout:
     # ---------- 补给商店 ----------
     roi_shop_list: NormBox = (0.01, 0.10, 0.67, 0.93)            # 左侧商品列表，覆盖全部七列，避开右侧详情
     roi_shop_detail: NormBox = (0.71, 0.11, 0.98, 0.72)          # 右侧详情标题与效果说明区
+    roi_shop_title_item: NormBox = (0.72, 0.126, 0.905, 0.198)  # 只复核选中商品名，跳过长说明
     roi_shop_detail_price: NormBox = (0.78, 0.81, 0.92, 0.87)    # 右侧详情下方价格或「已售罄」
     roi_shop_buy_btn: NormBox = (0.76, 0.88, 0.96, 0.96)         # 右下「购买」按钮（实测 1663, 988）
     # 首屏可见的完整商品格。礼宾卡多于七张时会占用第三行。
@@ -238,6 +241,7 @@ class HilbertLayout:
     # 上沿扩至 y=0.02 以覆盖贴门卡边时门牌升至极顶部（实测 y≈0.037..0.079），左右避开左上 HUD 与右上 [B]
     roi_world_markers: NormBox = (0.18, 0.02, 0.88, 0.58)        # 视野中景与近距门牌/沙漏/事件/住宿激励/退房离店浮标区
     roi_shop_beacon: NormBox = (0.00, 0.01, 0.97, 0.56)         # 进补给房时商人可能与左上角的楼层、任务文字重叠
+    roi_shop_title: NormBox = (0.02, 0.015, 0.135, 0.08)        # 开店动画左上角「商店」，出现即停止连按
     roi_gold_door_scan: NormBox = (0.12, 0.22, 0.88, 0.66)       # 远距纯视觉金光门洞检测区
     roi_incentive_buttons: NormBox = (0.22, 0.64, 0.78, 0.76)    # 住宿激励底部：放弃 / 单倍领取 / 双倍领取
 
@@ -296,6 +300,7 @@ class ShopSlotItem:
     name: str = ""
     rarity: str = "未知"    # "金" | "紫" | "蓝" | "未知"
     rarity_tier: int = 0    # 3=金, 2=紫, 1=蓝, 0=未知
+    level: int | None = None  # 催化剂的独立等级，不能用售价推算
 
 
 def _safe_crop(image: np.ndarray, rect: PixelRect) -> np.ndarray:
@@ -530,6 +535,14 @@ def find_interact_prompt_options(
     return parse_interact_prompt_options(lines, image)
 
 
+def find_quick_interact_options(
+    image: np.ndarray, ocr: OcrEngine, *, layout: HilbertLayout = DEFAULT_LAYOUT,
+) -> list[InteractPromptOption]:
+    """移动中只认交互栏的文字，每帧重读，使用原画面判断哪一行高亮。"""
+    lines = ocr.read(image, roi=layout.roi_quick_interact, use_cache=False)
+    return parse_interact_prompt_options(lines, image)
+
+
 def find_interact_prompt(
     image: np.ndarray,
     ocr: OcrEngine,
@@ -561,10 +574,12 @@ def is_still_door_select(
     *,
     layout: HilbertLayout = DEFAULT_LAYOUT,
 ) -> bool:
-    """寻门热路径轻量保活检查：仅扫描左上小 ROI 判断是否仍处于「选择一扇门进入下一房间」，避免每步重跑 680ms 全页弹窗 OCR。"""
+    """先读选门任务单行，文字偏移或被遮挡时再复核完整任务栏。"""
     if image is None or image.size == 0:
         return False
     if isinstance(ocr, OcrEngine):
+        if has_door_task(ocr.read(image, roi=layout.roi_door_task, use_cache=False)):
+            return True
         hud = ocr.read(image, roi=layout.roi_run_hud, use_cache=False, scale=0.75)
     else:
         hud = ocr.read(image, roi=layout.roi_run_hud)
@@ -634,15 +649,19 @@ def find_world_beacon(
 
 def find_supply_merchant(
     image: np.ndarray, ocr: OcrEngine, *, layout: HilbertLayout = DEFAULT_LAYOUT,
+    heal_fallback: bool = False,
 ) -> MatchResult | None:
-    """仅在补给房内定位商人。边缘被任务栏盖住的残字只用于转向，购买另看 [F] 提示。"""
+    """优先定位商人，可复用同一次识别寻找蛋糕桌。边缘残字只用于转向。"""
     lines = ocr.read(image, roi=layout.roi_shop_beacon, use_cache=False)
     merchant = find_text(lines, "补给商店", min_confidence=0.65)
     if merchant is not None:
         return merchant
     width = image.shape[1]
     edge = [ln for ln in lines if ln.center[0] < width * 0.20 or ln.center[0] > width * 0.88]
-    return find_text(edge, "商店", min_confidence=0.78)
+    partial = find_text(edge, "商店", min_confidence=0.78)
+    if partial is not None or not heal_fallback:
+        return partial
+    return find_text(lines, "恢复生命值", min_confidence=0.68)
 
 
 def _adaptive_gold_thresholds(hsv: np.ndarray) -> dict[str, int]:
@@ -1711,11 +1730,16 @@ def parse_shop_items(
             price: int | None = None
             name = ""
             sold_out = False
+            level = None
             for ln in lines:
                 cx, cy = ln.center
                 if abs(cx - col_x) > 82:
                     continue
                 txt = ln.text.strip()
+                if row_idx == 0 and 160 <= cy <= 220 and ln.confidence >= 0.75:
+                    match = re.fullmatch(r"Lv[.．·]?([1-3])", "".join(txt.split()), flags=re.IGNORECASE)
+                    if match:
+                        level = int(match[1])
                 if sy_band[0] <= cy <= sy_band[1] and "已售罄" in txt:
                     sold_out = True
                 if ny_band[0] <= cy <= ny_band[1] and ln.confidence >= 0.65:
@@ -1738,6 +1762,7 @@ def parse_shop_items(
                         name=name,
                         rarity=rarity_label,
                         rarity_tier=rarity_tier,
+                        level=level,
                     )
                 )
     return items
