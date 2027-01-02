@@ -1,0 +1,40 @@
+{
+    "schema_version":  1,
+    "name":  "SilverRoutine",
+    "version":  "1.0.34",
+    "tag":  "v1.0.34",
+    "runtime_hash":  "b7ea8e5be21daa1f",
+    "min_recommended_version":  "",
+    "repository":  "https://github.com/redcoolcol-prog/SilverRoutine",
+    "release_url":  "https://github.com/redcoolcol-prog/SilverRoutine/releases/tag/v1.0.34",
+    "sha256sums_url":  "https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.34/SHA256SUMS.txt",
+    "mirrors":  [
+
+                ],
+    "assets":  [
+                   {
+                       "kind":  "setup",
+                       "name":  "SilverRoutine-Setup-1.0.34.exe",
+                       "url":  "https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.34/SilverRoutine-Setup-1.0.34.exe",
+                       "size":  92825108,
+                       "sha256":  "da98b0959a49cd2a1b146084f4b98a1d8fe9078f9369ac778a8dd1d2ecc96e02",
+                       "recommended":  true
+                   },
+                   {
+                       "kind":  "portable",
+                       "name":  "SilverRoutine-Portable-1.0.34.zip",
+                       "url":  "https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.34/SilverRoutine-Portable-1.0.34.zip",
+                       "size":  121076654,
+                       "sha256":  "a1db76fcd3611e082ccd6532fe1fafc4cc642768c479b550cd6d4e156e63de03",
+                       "recommended":  false
+                   },
+                   {
+                       "kind":  "patch",
+                       "name":  "SilverRoutine-Patch-1.0.34.zip",
+                       "url":  "https://github.com/redcoolcol-prog/SilverRoutine/releases/download/v1.0.34/SilverRoutine-Patch-1.0.34.zip",
+                       "size":  919476,
+                       "sha256":  "9477c5a2016ba07722e04a779602a92181d3c6858292588780413ee02e874a1d",
+                       "recommended":  false
+                   }
+               ]
+}
